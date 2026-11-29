@@ -1,0 +1,29 @@
+{
+  "name": "build-plus-books",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/ledger.test.mjs",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "deploy:book": "node scripts/deploy-book.mjs",
+    "import:bank": "node scripts/import-bank.mjs",
+    "docs:scenarios": "node --input-type=module -e \"process.env.UPDATE_SCENARIOS='1'; await import('./test/ledger.test.mjs')\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261129.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.169.1"
+  }
+}

@@ -1,0 +1,53 @@
+import { readFile } from 'node:fs/promises'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+
+async function run() {
+	const [csvPath, optionsPath] = process.argv.slice(2)
+	if (!csvPath || !optionsPath || !process.env.LEDGER_URL || !process.env.LEDGER_AGENT_TOKEN) {
+		throw new Error('Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run import:bank -- file.csv options.json.')
+	}
+	const url = new URL('/mcp', process.env.LEDGER_URL)
+	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) {
+		throw new Error('Use an HTTPS Ledger URL.')
+	}
+	const [csv, optionsText] = await Promise.all([readFile(csvPath, 'utf8'), readFile(optionsPath, 'utf8')])
+	const options = JSON.parse(optionsText)
+	const client = new Client({ name: 'ledger-csv-import', version: '0.1.0' })
+	await client.connect(new StreamableHTTPClientTransport(url, {
+		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
+	}))
+	try {
+		const groups = []
+		if (options.rows?.length) {
+			for (let index = 0; index < options.rows.length; index += 5) groups.push(options.rows.slice(index, index + 5))
+		} else groups.push(undefined)
+		const rows = []
+		let currency
+		for (const group of groups) {
+			const response = await client.callTool({
+				name: 'import_bank_csv',
+				arguments: {
+					mode: group ? 'post' : 'preview',
+					csv,
+					accountId: options.accountId,
+					mapping: options.mapping,
+					rows: group,
+				},
+			})
+			if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
+			const result = response.structuredContent?.result
+			currency = result.currency
+			rows.push(...result.rows)
+		}
+		process.stdout.write(JSON.stringify({ currency, rows }, null, 2) + '\n')
+		if (rows.some((row) => row.status === 'needs_review')) process.exitCode = 2
+	} finally {
+		await client.close()
+	}
+}
+
+run().catch((error) => {
+	process.stderr.write(error.message + '\n')
+	process.exitCode = 1
+})

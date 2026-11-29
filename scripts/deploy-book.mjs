@@ -1,0 +1,163 @@
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
+const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>]'
+const databaseId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+function runWrangler(args, env, capture = false) {
+	const result = spawnSync(process.execPath, [wrangler, ...args], {
+		cwd: root,
+		env,
+		encoding: 'utf8',
+		stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+	})
+	if (result.error) throw result.error
+	return result
+}
+
+function requireSuccess(result, operation) {
+	if (result.status === 0) return
+	const reason = (result.stderr || result.stdout || '').trim()
+	throw new Error(`${operation} failed${reason ? `. ${reason}` : '.'}`)
+}
+
+function jsonOutput(args, env) {
+	const result = runWrangler([...args, '--json'], env, true)
+	requireSuccess(result, `wrangler ${args.slice(0, 2).join(' ')}`)
+	return JSON.parse(result.stdout)
+}
+
+function findDatabase(name, env) {
+	const matches = jsonOutput(['d1', 'list'], env).filter((item) => item.name === name)
+	if (matches.length > 1 || (matches.length === 1 && !databaseId.test(matches[0].uuid ?? ''))) {
+		throw new Error(`Cloudflare did not return one valid D1 ID for ${name}.`)
+	}
+	return matches[0]?.uuid
+}
+
+function requireNewWorker(name, env) {
+	const result = runWrangler(['deployments', 'list', '--name', name, '--json'], env, true)
+	if (result.status === 0) throw new Error(`A Worker named ${name} already exists. Select another Books slug.`)
+	if (/\[code:\s*(10007|10090)\]/.test(`${result.stdout}\n${result.stderr}`)) return
+	requireSuccess(result, `Checking the Worker named ${name}`)
+}
+
+function initialConfig(account, name, dbName) {
+	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8'))
+	const binding = base.d1_databases.find((item) => item.binding === 'DB')
+	const fromBookConfig = (path) => relative(join(root, '.books'), resolve(root, path))
+	return {
+		...base,
+		$schema: fromBookConfig(base.$schema),
+		account_id: account,
+		name,
+		main: fromBookConfig(base.main),
+		d1_databases: [{ binding: 'DB', database_name: dbName, migrations_dir: fromBookConfig(binding.migrations_dir) }],
+	}
+}
+
+function saveDatabaseId(path, config, id) {
+	const temporary = `${path}.${randomUUID()}.tmp`
+	try {
+		config.d1_databases[0].database_id = id
+		writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' })
+		renameSync(temporary, path)
+	} finally {
+		rmSync(temporary, { force: true })
+	}
+}
+
+function showWorkerUrls(output, workerName) {
+	let targets
+	try {
+		targets = readFileSync(output, 'utf8').trim().split('\n')
+			.map((line) => JSON.parse(line))
+			.find((event) => event.type === 'deploy' && event.worker_name === workerName)?.targets
+	} catch {
+		// Wrangler prints the Worker URL even if its structured output is unavailable.
+	}
+	const host = targets?.find((target) => typeof target === 'string' && /^(https:\/\/)?[a-z0-9.-]+\.workers\.dev\/?$/i.test(target))
+	if (!host) {
+		console.log('Open the Worker URL shown by Wrangler. Add /mcp for the agent endpoint.')
+		return
+	}
+	const origin = new URL(host.startsWith('https://') ? host : `https://${host}`).origin
+	console.log(`Agent endpoint ${origin}/mcp\nRead-only view ${origin}/ledger`)
+}
+
+function main() {
+	const { values } = parseArgs({ options: {
+		book: { type: 'string' }, account: { type: 'string' },
+		'secrets-file': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+	} })
+	if (values.help) {
+		console.log(usage)
+		return
+	}
+	const account = values.account?.toLowerCase()
+	if (!values.book || !/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(values.book) || !account || !/^[a-f0-9]{32}$/.test(account)) {
+		throw new Error(`${usage}\nUse a 1 to 40 character Books slug and a 32-character Cloudflare account ID.`)
+	}
+	const secretPath = values['secrets-file'] ? resolve(values['secrets-file']) : null
+	if (secretPath && (!existsSync(secretPath) || !statSync(secretPath).isFile())) throw new Error('The supplied secrets file does not exist.')
+	if (!existsSync(wrangler)) throw new Error('Run npm ci before deployment.')
+
+	const name = `ledger-${values.book}`
+	const dbName = `${name}-db`
+	const path = join(root, '.books', `${values.book}.json`)
+	const existing = existsSync(path)
+	const config = existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName)
+	const binding = config.d1_databases?.[0]
+	if (config.account_id !== account || config.name !== name || config.d1_databases?.length !== 1 || binding?.binding !== 'DB' || binding.database_name !== dbName) {
+		throw new Error(`The saved Books configuration at ${relative(root, path)} points to different resources.`)
+	}
+	const env = { ...process.env, CLOUDFLARE_ACCOUNT_ID: account }
+	const identity = jsonOutput(['whoami', '--account', account], env)
+	if (!identity.accounts?.some((member) => member.id === account)) {
+		throw new Error('The active Wrangler login does not list the selected Cloudflare account.')
+	}
+	let remoteId = findDatabase(dbName, env)
+	if (!existing && remoteId) throw new Error(`A D1 database named ${dbName} already exists. Select another Books slug.`)
+	if (!binding.database_id) requireNewWorker(name, env)
+	if (binding.database_id && binding.database_id !== remoteId) {
+		throw new Error('The saved D1 ID does not match the database in this Cloudflare account.')
+	}
+	if (!existing) {
+		mkdirSync(join(root, '.books'), { recursive: true })
+		writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' })
+	}
+	const configArgs = ['--config', path]
+	if (!remoteId) {
+		requireSuccess(runWrangler(['d1', 'create', dbName, '--no-update-config', ...configArgs], env), 'Creating the D1 database')
+		remoteId = findDatabase(dbName, env)
+		if (!remoteId) throw new Error('Cloudflare has not listed the new D1 database yet. Run the same command again.')
+	}
+	if (!binding.database_id) saveDatabaseId(path, config, remoteId)
+
+	requireSuccess(runWrangler(['d1', 'migrations', 'apply', dbName, '--remote', ...configArgs], env), 'Applying D1 migrations')
+	const directory = mkdtempSync(join(tmpdir(), 'ledger-worker-deploy-'))
+	try {
+		const output = join(directory, 'wrangler.ndjson')
+		const secrets = secretPath ? ['--secrets-file', secretPath] : []
+		requireSuccess(runWrangler(['deploy', '--no-experimental-provision', ...configArgs, ...secrets],
+			{ ...env, WRANGLER_OUTPUT_FILE_PATH: output }), 'Deploying the Worker')
+		console.log(`Books configuration ${relative(root, path)}`)
+		showWorkerUrls(output, name)
+	} finally {
+		rmSync(directory, { recursive: true, force: true })
+	}
+}
+
+try {
+	main()
+} catch (error) {
+	console.error(error instanceof Error ? error.message : error)
+	process.exitCode = 1
+}
