@@ -13,6 +13,8 @@ async function run() {
 	}
 	const [csv, optionsText] = await Promise.all([readFile(csvPath, 'utf8'), readFile(optionsPath, 'utf8')])
 	const options = JSON.parse(optionsText)
+	const selectedPreviewRows = new Set(options.previewRows ?? [])
+	const isPreview = !options.rows?.length
 	const client = new Client({ name: 'ledger-csv-import', version: '0.1.0' })
 	await client.connect(new StreamableHTTPClientTransport(url, {
 		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
@@ -24,6 +26,7 @@ async function run() {
 		} else groups.push(undefined)
 		const rows = []
 		let currency
+		let fingerprint
 		for (const group of groups) {
 			const response = await client.callTool({
 				name: 'import_bank_csv',
@@ -38,9 +41,18 @@ async function run() {
 			if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
 			const result = response.structuredContent?.result
 			currency = result.currency
+			fingerprint = result.fingerprint
 			rows.push(...result.rows)
 		}
-		process.stdout.write(JSON.stringify({ currency, rows }, null, 2) + '\n')
+		const counts = Object.create(null)
+		for (const row of rows) {
+			const status = row.status ?? 'invalid'
+			counts[status] = (counts[status] ?? 0) + 1
+		}
+		const visible = !isPreview ? rows : selectedPreviewRows.size
+			? rows.filter((row) => selectedPreviewRows.has(row.rowNumber))
+			: options.reviewOnly ? rows.filter((row) => !['ready', 'already_posted'].includes(row.status)) : rows
+		process.stdout.write(JSON.stringify({ currency, fingerprint, counts, rows: visible }, null, 2) + '\n')
 		if (rows.some((row) => row.status === 'needs_review')) process.exitCode = 2
 	} finally {
 		await client.close()

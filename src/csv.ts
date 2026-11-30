@@ -1,6 +1,9 @@
 import { z } from 'zod'
-import { getBooksConfig, LedgerError, postJournalEntry, postJournalEntrySchema } from './core'
+import { databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntry, postJournalEntrySchema, replaceJournalEntry } from './core'
+import { currentActor } from './actor'
+import { getBillPayable } from './bills'
 import { getInvoiceReceivable } from './documents'
+import { overpaymentLine } from './receivables'
 
 const label = z.string().trim().min(1).max(128)
 export const importBankCsvSchema = z.object({
@@ -21,8 +24,13 @@ export const importBankCsvSchema = z.object({
 		rowNumber: z.number().int().min(2).max(1001),
 		offsetAccountId: label.optional(),
 		invoiceId: label.optional(),
+		billId: label.optional(),
 		coding: z.record(label, label).optional(),
+		postingDate: z.iso.date().optional(),
 		acceptPossibleDuplicate: z.boolean().optional(),
+		postAsSeparate: z.boolean().optional(),
+		matchJournalLineId: label.optional(),
+		replaceJournalEntryId: label.optional(),
 	})).max(5).optional(),
 }).superRefine(({ mode, rows }, ctx) => {
 	if (mode === 'post' && !rows?.length) {
@@ -120,28 +128,162 @@ interface ImportedRow {
 	description: string
 	amount: string
 	file_fingerprint: string
-	has_bank_id: 0 | 1
+	row_number: number
+	bank_identity: string | null
+	row_fingerprint: string | null
+	occurrence: number | null
 	journal_entry_id: string
+	journal_line_id: string
+	supersedes_source_key: string | null
+	is_reversed: 0 | 1
 }
 
-type PreviewRow =
-	| { rowNumber: number; error: string }
-	| {
-			rowNumber: number
-			postingDate: string
-			description: string
-			amount: string
-			sourceKey: string
-			bankId: string
-			status: 'ready' | 'already_posted' | 'possible_duplicate'
-			journalEntryId?: string
-	  }
+type Candidate = {
+	kind: 'duplicate' | 'correction' | 'match'
+	journalEntryId: string
+	journalLineId: string
+	date: string
+	description: string | null
+	amount: string
+}
+
+type ValidRow = {
+	rowNumber: number
+	postingDate: string
+	description: string
+	amount: string
+	sourceKey: string
+	bankIdentity: string | null
+	rowFingerprint: string
+	occurrence: number
+	status: 'ready' | 'already_posted' | 'possible_duplicate' | 'changed_transaction' | 'possible_match' | 'reversed_transaction'
+	candidates: Candidate[]
+	previous?: ImportedRow
+	journalEntryId?: string
+}
+
+type PreviewRow = ValidRow | { rowNumber: number; error: string }
+
+function importedCandidate(kind: 'duplicate' | 'correction', row: ImportedRow): Candidate {
+	return {
+		kind, journalEntryId: row.journal_entry_id, journalLineId: row.journal_line_id,
+		date: row.bank_date, description: row.description, amount: row.amount,
+	}
+}
+
+function addDays(date: string, days: number) {
+	return new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10)
+}
+
+async function classifyRows(db: D1Database, accountId: string, fingerprint: string, rows: ValidRow[]) {
+	if (!rows.length) return
+	const dates = rows.map((row) => row.postingDate).sort()
+	const first = dates[0]
+	const last = dates[dates.length - 1]
+	const { results } = await db.prepare(`
+		SELECT bank_import_rows.*, EXISTS (
+			SELECT 1 FROM journal_entries WHERE reverses_entry_id = bank_import_rows.journal_entry_id AND posted = 1
+		) AS is_reversed FROM bank_import_rows WHERE account_id = ? AND (
+			bank_date BETWEEN ? AND ? OR file_fingerprint = ?
+			OR bank_identity IN (SELECT value FROM json_each(?))
+		)
+	`).bind(accountId, first, last, fingerprint, JSON.stringify(rows.flatMap((row) => row.bankIdentity ?? []))).all<ImportedRow>()
+	const uploaded = new Map(results.filter((row) => row.file_fingerprint === fingerprint).map((row) => [row.row_number, row]))
+	const superseded = new Set(results.map((row) => row.supersedes_source_key))
+	const live = results.filter((row) => !superseded.has(row.source_key))
+	const identities = new Map(live.map((row) => [row.bank_identity, row]))
+	const content = new Map(live.filter((row) => !row.bank_identity && row.row_fingerprint)
+		.map((row) => [JSON.stringify([row.row_fingerprint, row.occurrence]), row]))
+	const byDescription = new Map<string, ImportedRow[]>()
+	const key = (date: string, amount: string, description: string) => JSON.stringify([date, amount, descriptionKey(description)])
+	for (const row of live) {
+		if (row.file_fingerprint === fingerprint) continue
+		const candidateKey = key(row.bank_date, row.amount, row.description)
+		const candidates = byDescription.get(candidateKey) ?? []
+		candidates.push(row)
+		byDescription.set(candidateKey, candidates)
+	}
+	const { results: lines } = await db.prepare(`
+		SELECT journal_entry_id AS journalEntryId, journal_line_id AS journalLineId,
+			match_date AS date, memo AS description, CAST(amount AS TEXT) AS amount
+		FROM unmatched_statement_lines
+		WHERE account_id = ? AND match_date BETWEEN ? AND ?
+			AND amount IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+		ORDER BY match_date, journal_line_id
+	`).bind(accountId, addDays(first, -7), addDays(last, 7), JSON.stringify(rows.map((row) => row.amount)))
+		.all<Omit<Candidate, 'kind'>>()
+	const linesByAmount = new Map<string, typeof lines>()
+	for (const line of lines) {
+		const matches = linesByAmount.get(line.amount) ?? []
+		matches.push(line)
+		linesByAmount.set(line.amount, matches)
+	}
+	const seenBankIds = new Set<string>()
+	for (const row of rows) {
+		const uploadedRow = uploaded.get(row.rowNumber)
+		const exact = uploadedRow ?? (row.bankIdentity ? identities.get(row.bankIdentity) :
+			content.get(JSON.stringify([row.rowFingerprint, row.occurrence])))
+		const repeatedId = row.bankIdentity && seenBankIds.has(row.bankIdentity)
+		if (row.bankIdentity) seenBankIds.add(row.bankIdentity)
+		if (exact) {
+			row.previous = exact
+			row.journalEntryId = exact.journal_entry_id
+			if (exact.bank_date === row.postingDate && exact.amount === row.amount) {
+				row.status = exact.is_reversed && !superseded.has(exact.source_key) ? 'reversed_transaction' : 'already_posted'
+				row.candidates.push(importedCandidate('duplicate', exact))
+			} else {
+				row.status = row.bankIdentity && !uploadedRow && !repeatedId ? 'changed_transaction' : 'possible_duplicate'
+				row.candidates.push(importedCandidate(row.status === 'changed_transaction' ? 'correction' : 'duplicate', exact))
+			}
+			// A correction posts a new amount, so it also shows the lines that the new amount can match.
+			if (row.status !== 'changed_transaction') continue
+		}
+		const overlaps = exact ? [] : byDescription.get(key(row.postingDate, row.amount, row.description)) ?? []
+		for (const candidate of overlaps) {
+			if (!row.bankIdentity || !candidate.bank_identity) row.candidates.push(importedCandidate('duplicate', candidate))
+		}
+		const hasDuplicate = !exact && (repeatedId || row.candidates.length > 0)
+		const after = addDays(row.postingDate, -7)
+		const before = addDays(row.postingDate, 7)
+		for (const line of linesByAmount.get(row.amount) ?? []) {
+			if (line.date >= after && line.date <= before) {
+				row.candidates.push({ kind: 'match', ...line })
+			}
+		}
+		if (exact) continue
+		if (hasDuplicate) row.status = 'possible_duplicate'
+		else if (row.candidates.length) row.status = 'possible_match'
+	}
+}
+
+function saveStatementRow(
+	db: D1Database, row: ValidRow, accountId: string, fingerprint: string, entryId: string,
+	lineId: string | null, prior: ImportedRow | undefined, enforceMatchReview = false,
+) {
+	return db.prepare(`
+		INSERT INTO bank_import_rows (
+			source_key, account_id, bank_date, description, amount, file_fingerprint, row_number,
+			bank_identity, row_fingerprint, occurrence, journal_entry_id, journal_line_id,
+			supersedes_source_key, linked_by
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+			CASE WHEN ? AND EXISTS (
+				SELECT 1 FROM unmatched_statement_lines
+				WHERE account_id = ? AND amount = CAST(? AS INTEGER) AND match_date BETWEEN ? AND ?
+					AND journal_entry_id != ?
+			) THEN NULL ELSE
+				COALESCE(?, (SELECT id FROM journal_lines WHERE entry_id = ? AND line_number = 1))
+			END, ?, ?)
+	`).bind(row.sourceKey, accountId, row.postingDate, row.description, row.amount, fingerprint, row.rowNumber,
+		row.bankIdentity, row.rowFingerprint, row.occurrence, entryId,
+		enforceMatchReview ? 1 : 0, accountId, row.amount, addDays(row.postingDate, -7), addDays(row.postingDate, 7), entryId,
+		lineId, entryId, prior?.source_key ?? null, currentActor().id)
+}
 
 export async function importBankCsv(db: D1Database, input: ImportInput) {
 	const { books, accounts } = await getBooksConfig(db)
 	if (!books) throw new LedgerError('Set up the Books before importing a bank CSV.')
-	if (!accounts.some((account) => account.id === input.accountId && account.classification === 'asset')) {
-		throw new LedgerError('Choose an Asset account for the bank CSV.')
+	if (!accounts.some((account) => account.id === input.accountId && ['asset', 'liability'].includes(account.classification))) {
+		throw new LedgerError('Choose an Asset or Liability account for the statement CSV.')
 	}
 	const { mapping } = input
 	const { names, rows } = readCsv(input.csv)
@@ -157,6 +299,8 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 		? { kind: 'signed', signed: column(mapping.amount.column), sign: mapping.amount.inflowsPositive === false ? -1n : 1n }
 		: { kind: 'separate', moneyIn: column(mapping.amount.moneyIn), moneyOut: column(mapping.amount.moneyOut) }
 	const fingerprint = await hash(input.csv)
+	const columnOrder = names.map((name, index) => ({ name, index }))
+		.sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name))
 	const preview = await Promise.all(rows.map(async (record, index): Promise<PreviewRow> => {
 		const rowNumber = index + 2
 		try {
@@ -169,9 +313,15 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				  minorUnits(record[amountColumns.moneyOut], books.currencyScale, true)
 			if (!amount) throw new LedgerError('The transaction amount must be nonzero.')
 			const bankId = transactionColumn === undefined ? '' : record[transactionColumn].trim()
-			const identity = bankId ? ['id', bankId] : ['row', fingerprint, rowNumber]
-			const sourceKey = await hash(JSON.stringify([input.accountId, identity]))
-			return { rowNumber, postingDate: date, description, amount: String(amount), sourceKey, bankId, status: 'ready' }
+			const [sourceKey, bankIdentity, rowFingerprint] = await Promise.all([
+				hash(JSON.stringify([input.accountId, ['row', fingerprint, rowNumber]])),
+				bankId ? hash(JSON.stringify([input.accountId, ['id', bankId]])) : null,
+				hash(JSON.stringify(columnOrder.map(({ name, index }) => [name, record[index].trim()]))),
+			])
+			return {
+				rowNumber, postingDate: date, description, amount: String(amount), sourceKey, bankIdentity,
+				rowFingerprint, occurrence: 1, status: 'ready', candidates: [],
+			}
 		} catch (error) {
 			if (!(error instanceof LedgerError)) throw error
 			return { rowNumber, error: error.message }
@@ -179,41 +329,16 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 	}))
 
 	const valid = preview.filter((row) => 'sourceKey' in row)
-	if (valid.length) {
-		const dates = valid.map((row) => row.postingDate).sort()
-		const { results } = await db.prepare(
-			'SELECT * FROM bank_import_rows WHERE account_id = ? AND (bank_date BETWEEN ? AND ? OR source_key IN (SELECT value FROM json_each(?)))',
-		).bind(input.accountId, dates[0], dates[dates.length - 1], JSON.stringify(valid.map((row) => row.sourceKey))).all<ImportedRow>()
-		const existing = new Map(results.map((row) => [row.source_key, row]))
-		const byDescription = new Map<string, ImportedRow[]>()
-		const seen = new Set<string>()
-		const key = (date: string, amount: string, description: string) =>
-			JSON.stringify([date, amount, descriptionKey(description)])
-		for (const row of results) {
-			if (row.file_fingerprint === fingerprint) continue
-			const candidateKey = key(row.bank_date, row.amount, row.description)
-			const candidates = byDescription.get(candidateKey) ?? []
-			candidates.push(row)
-			byDescription.set(candidateKey, candidates)
-		}
-		for (const row of valid) {
-			const exact = existing.get(row.sourceKey)
-			if (exact) {
-				row.status = exact.bank_date === row.postingDate && exact.amount === row.amount
-					? 'already_posted' : 'possible_duplicate'
-				row.journalEntryId = exact.journal_entry_id
-			} else if (seen.has(row.sourceKey) || byDescription.get(key(row.postingDate, row.amount, row.description))?.some((entry) =>
-				!row.bankId || !entry.has_bank_id,
-			)) {
-				row.status = 'possible_duplicate'
-			}
-			seen.add(row.sourceKey)
-		}
+	const occurrences = new Map<string, number>()
+	for (const row of valid) {
+		row.occurrence = (occurrences.get(row.rowFingerprint) ?? 0) + 1
+		occurrences.set(row.rowFingerprint, row.occurrence)
 	}
+	await classifyRows(db, input.accountId, fingerprint, valid)
 	if (input.mode === 'preview') return { currency: books.currency, fingerprint, rows: preview.map((row) => {
 		if ('error' in row) return row
-		const { sourceKey, bankId, ...visible } = row
-		return { ...visible, hasBankId: Boolean(bankId) }
+		const { sourceKey, bankIdentity, previous, ...visible } = row
+		return { ...visible, hasBankId: Boolean(bankIdentity) }
 	}) }
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
@@ -227,41 +352,101 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				outcomes.push({ rowNumber: row.rowNumber, status: 'already_posted', journalEntryId: row.journalEntryId })
 				continue
 			}
-			if (row.status === 'possible_duplicate' && (!selection.acceptPossibleDuplicate || row.journalEntryId)) {
+			if (row.status === 'reversed_transaction') {
+				throw new LedgerError('A reversal changed the Journal Entry linked to this row. Review the statement and the reversal.')
+			}
+			if (row.status === 'possible_duplicate' && (!selection.acceptPossibleDuplicate || row.previous)) {
 				throw new LedgerError('Review the existing or possible duplicate before posting.')
 			}
-			if (selection.invoiceId && selection.offsetAccountId) throw new LedgerError('Choose either an Invoice or an offset account.')
-			if (selection.invoiceId && BigInt(row.amount) < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
+			const previous = row.status === 'changed_transaction' ? row.previous : undefined
+			if (selection.replaceJournalEntryId !== previous?.journal_entry_id) {
+				throw new LedgerError('Review the changed bank transaction and confirm the current Journal Entry to replace.')
+			}
+			if (selection.matchJournalLineId) {
+				if (selection.invoiceId || selection.billId || selection.offsetAccountId || previous) {
+					throw new LedgerError('Choose an existing Journal Line or a new posting.')
+				}
+				const match = row.candidates.find((candidate) =>
+					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
+				if (!match) throw new LedgerError('Preview again and choose a current match.')
+				try {
+					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, undefined).run()
+				} catch (error) {
+					await databaseError(db, error)
+				}
+				row.status = 'already_posted'
+				row.journalEntryId = match.journalEntryId
+				outcomes.push({ rowNumber: row.rowNumber, status: 'matched', journalEntryId: match.journalEntryId })
+				continue
+			}
+			if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {
+				throw new LedgerError('Match this row to the existing Journal Line or confirm that this is a separate transaction.')
+			}
+			if ([selection.invoiceId, selection.billId, selection.offsetAccountId].filter(Boolean).length > 1) {
+				throw new LedgerError('Choose one of an Invoice, a Bill, or an offset account.')
+			}
+
+			const amount = BigInt(row.amount)
+			if (selection.invoiceId && amount < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
+			if (selection.billId && amount > 0n) throw new LedgerError('Match a Bill to a money-out transaction.')
 			const receipt = selection.invoiceId ? await getInvoiceReceivable(db, selection.invoiceId) : undefined
-			const offsetAccountId = receipt?.accountId ?? selection.offsetAccountId
+			const payment = selection.billId ? await getBillPayable(db, selection.billId) : undefined
+			const priorEntry = previous ? await getJournalEntry(db, previous.journal_entry_id) : undefined
+			const priorApplication = priorEntry?.lines.reduce((sum, line) => {
+				if ((selection.invoiceId && line.source?.type === 'invoice' && line.source.id === selection.invoiceId) ||
+					(selection.billId && line.source?.type === 'bill' && line.source.id === selection.billId)) {
+					return sum + BigInt(line.amount)
+				}
+				return sum
+			}, 0n) ?? 0n
+			const receivableDue = receipt ? receipt.balanceDue - priorApplication : 0n
+			const payableDue = payment ? payment.balanceDue + priorApplication : 0n
+			if (receipt && receivableDue <= 0n) {
+				throw new LedgerError('The receipt is more than the balance due on the Invoice.')
+			}
+			if (payment && -amount > payableDue) {
+				throw new LedgerError('The payment is more than the balance due on the Bill.')
+			}
+			const offsetAccountId = receipt?.accountId ?? payment?.accountId ?? selection.offsetAccountId
 			if (!offsetAccountId || offsetAccountId === input.accountId) throw new LedgerError('Choose a different offset account.')
-			const entry = await postJournalEntry(db, postJournalEntrySchema.parse({
-				postingDate: row.postingDate,
+			// The part of a receipt above the balance due of its Invoice is a credit of the customer.
+			const excess = receipt && amount > receivableDue ? amount - receivableDue : 0n
+			const document = selection.invoiceId
+				? { type: 'invoice', id: selection.invoiceId }
+				: selection.billId ? { type: 'bill', id: selection.billId } : undefined
+			const journal = postJournalEntrySchema.parse({
+				postingDate: selection.postingDate ?? row.postingDate,
+				eventDate: selection.postingDate ? row.postingDate : undefined,
 				memo: row.description,
 				idempotencyKey: 'bank-csv:' + row.sourceKey,
 				source: { type: 'bank_csv', id: row.sourceKey },
-				contactId: receipt?.contactId,
+				contactId: receipt?.contactId ?? payment?.contactId,
 				lines: [
 					{ accountId: input.accountId, amount: row.amount, coding: selection.coding },
-					{
-						accountId: offsetAccountId,
-						amount: String(-BigInt(row.amount)),
-						coding: selection.coding,
-						source: selection.invoiceId ? { type: 'invoice', id: selection.invoiceId } : undefined,
-					},
+					{ accountId: offsetAccountId, amount: String(excess - amount), coding: selection.coding, source: document },
+					...(excess && receipt ? [await overpaymentLine(db, receipt.contactId, excess)] : []),
 				],
-			}), {
-				after: (entryId) => [db.prepare(
-					'INSERT INTO bank_import_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-				).bind(row.sourceKey, input.accountId, row.postingDate, row.description, row.amount, fingerprint,
-					row.rowNumber, row.bankId ? 1 : 0, entryId)],
 			})
+			const options = {
+				after: (entryId: string) => [
+					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous, !selection.postAsSeparate),
+				],
+			}
+			const entry = previous
+				? await replaceJournalEntry(db, previous.journal_entry_id, journal, options)
+				: await postJournalEntry(db, journal, options)
 			row.status = 'already_posted'
 			row.journalEntryId = entry.id
-			outcomes.push({ rowNumber: row.rowNumber, status: 'posted', journalEntryId: entry.id })
+			outcomes.push({
+				rowNumber: row.rowNumber, status: previous ? 'corrected' : 'posted', journalEntryId: entry.id,
+				...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
+			})
 		} catch (error) {
 			if (!(error instanceof LedgerError || error instanceof z.ZodError)) throw error
-			outcomes.push({ rowNumber: selection.rowNumber, status: 'needs_review', error: error.message })
+			outcomes.push({
+				rowNumber: selection.rowNumber, status: 'needs_review', error: error.message,
+				candidates: row && 'candidates' in row ? row.candidates : [],
+			})
 		}
 	}
 	return { currency: books.currency, fingerprint, rows: outcomes }
