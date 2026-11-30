@@ -302,7 +302,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line.', accountLedgerSchema, (args) => getAccountLedger(db, args))
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
-	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, env.LEDGER_TAX_KEY))
+	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))
 	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
 	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings.', saveInvoiceSchema, (args) => saveInvoice(db, args))
 	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, and each payment, credit, and write-off.', getInvoiceSchema, (args) => getInvoice(db, args.invoiceId))

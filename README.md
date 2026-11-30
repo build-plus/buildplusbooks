@@ -21,13 +21,21 @@ npm run dev
 
 In `.dev.vars`, set `LEDGER_AGENT_TOKEN` and `LEDGER_VIEW_TOKEN` to two
 different values. Generate each with `openssl rand -hex 32`.
-`LEDGER_AGENT_TOKEN` is the owner token. To store tax registration numbers,
-also set `LEDGER_TAX_KEY`. Generate it with `openssl rand -base64 32` and keep
-a backup of it.
+`LEDGER_AGENT_TOKEN` is the owner token. `LEDGER_TAX_KEY` is optional. It
+encrypts tax registration numbers. Without it, a key derived from the owner
+token encrypts them. To keep that key apart from the owner token, generate one
+with `openssl rand -base64 32` and keep a backup of it.
 
 ### Deploy to Cloudflare
 
-Each set of Books gets its own deployment and its own tokens. Before you
+The **Deploy to Cloudflare** button on the website asks for the two tokens
+and copies this repository into your GitHub account. If it reports that your
+GitHub authorization has expired, uninstall the **Cloudflare Workers and
+Pages** app at <https://github.com/settings/installations>, revoke it at
+<https://github.com/settings/apps/authorizations>, and run the button again.
+
+To deploy from the command line instead: each set of Books gets its own
+deployment and its own tokens. Before you
 deploy, confirm the Cloudflare account and the name of the Books. Keep one
 secrets file per Books outside the repository. It uses the same three names as
 `.dev.vars.example`.

@@ -30,7 +30,7 @@ function unusedPort() {
 	})
 }
 
-async function startWorker(t) {
+async function startWorker(t, { withTaxKey = true } = {}) {
 	const storage = await mkdtemp(join(tmpdir(), 'build-plus-ledger-test-'))
 	const port = await unusedPort()
 	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage], { env: localEnv, encoding: 'utf8' })
@@ -40,7 +40,7 @@ async function startWorker(t) {
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
-		'--var', 'LEDGER_TAX_KEY:' + taxKey,
+		...(withTaxKey ? ['--var', 'LEDGER_TAX_KEY:' + taxKey] : []),
 	], { env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] })
 	let logs = ''
 	process.stdout.on('data', (data) => { logs += data })
@@ -1390,4 +1390,28 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal((await viewer.call('list_accounting_scenarios')).scenarios[0].revision, 2)
 	})
 
+})
+
+// A deployment from the Deploy to Cloudflare button has no LEDGER_TAX_KEY.
+// The Worker then encrypts with a key derived from the owner token.
+test('Without LEDGER_TAX_KEY a tax registration number is encrypted with the owner token', { timeout: 120_000 }, async (t) => {
+	const { url, storage } = await startWorker(t, { withTaxKey: false })
+	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
+	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+	}))
+	t.after(() => mcp.close())
+	const result = await mcp.callTool({ name: 'save_contact', arguments: {
+		name: 'Supplier Without Key',
+		tax: { registrationNumber: '987654321' },
+	} })
+	assert.equal(Boolean(result.isError), false, result.content[0]?.text)
+	const contact = result.structuredContent.result
+	assert.equal(JSON.stringify(contact).includes('987654321'), false)
+	const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	t.after(() => database.close())
+	const row = database.prepare('SELECT encrypted_tax_id, tax_last_four FROM contacts WHERE id = ?').get(contact.id)
+	assert.match(row.encrypted_tax_id, /^v1o\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/)
+	assert.equal(row.encrypted_tax_id.includes('987654321'), false)
+	assert.equal(row.tax_last_four, '4321')
 })

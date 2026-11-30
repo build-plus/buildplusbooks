@@ -7,6 +7,19 @@
   "engines": {
     "node": ">=22.13"
   },
+  "cloudflare": {
+    "bindings": {
+      "LEDGER_AGENT_TOKEN": {
+        "description": "The **owner token**: a long random password that lets your agent set up the Books and grant access. Use a password manager to generate one with at least 32 characters, and save it there. You will give it to your agent."
+      },
+      "LEDGER_VIEW_TOKEN": {
+        "description": "A **different** long random password that opens the read-only Ledger in a browser. Generate and save it the same way."
+      },
+      "DB": {
+        "description": "The D1 database that holds the Books."
+      }
+    }
+  },
   "scripts": {
     "dev": "wrangler dev",
     "db:local": "wrangler d1 migrations apply DB --local",

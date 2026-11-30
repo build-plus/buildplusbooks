@@ -212,28 +212,77 @@ export async function findPrivateContact(db: D1Database, contactId: string) {
 	return row
 }
 
-async function encryptTaxIdentifier(
-	secret: string | undefined,
-	contactId: string,
-	value: string,
-) {
-	let bytes: Uint8Array
-	try {
-		if (!secret) throw new Error()
-		bytes = Uint8Array.from(atob(secret), (character) =>
-			character.charCodeAt(0),
-		)
-		if (bytes.length !== 32) throw new Error()
-	} catch {
+/** The secrets of the Worker that can encrypt a tax registration number. */
+export interface TaxKeys {
+	/** LEDGER_TAX_KEY: 32 bytes in base64. */
+	taxKey?: string
+	/** LEDGER_AGENT_TOKEN: the owner token of the deployment. */
+	ownerToken?: string
+}
+
+/**
+ * The AES-GCM key and the version of a new ciphertext. `v1` uses
+ * LEDGER_TAX_KEY. Without it, `v1o` uses a key that HKDF derives from the
+ * owner token, so a deployment needs no extra secret. A set but malformed
+ * LEDGER_TAX_KEY is refused, never replaced by the derived key.
+ */
+async function taxEncryptionKey({ taxKey, ownerToken }: TaxKeys) {
+	const encoder = new TextEncoder()
+	if (taxKey) {
+		let bytes: Uint8Array
+		try {
+			bytes = Uint8Array.from(atob(taxKey), (character) =>
+				character.charCodeAt(0),
+			)
+		} catch {
+			bytes = new Uint8Array()
+		}
+		if (bytes.length !== 32) {
+			throw new LedgerError(
+				'LEDGER_TAX_KEY must be 32 bytes in base64. Fix or remove it before saving an identification number',
+				503,
+			)
+		}
+		const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, [
+			'encrypt',
+		])
+		return { key, version: 'v1' }
+	}
+	if (!ownerToken) {
 		throw new LedgerError(
-			'Configure the tax encryption key before saving an identification number',
+			'Configure the owner token before saving an identification number',
 			503,
 		)
 	}
+	const base = await crypto.subtle.importKey(
+		'raw',
+		encoder.encode(ownerToken),
+		'HKDF',
+		false,
+		['deriveKey'],
+	)
+	const key = await crypto.subtle.deriveKey(
+		{
+			name: 'HKDF',
+			hash: 'SHA-256',
+			salt: encoder.encode('build-plus-books'),
+			info: encoder.encode('tax-identifier-v1'),
+		},
+		base,
+		{ name: 'AES-GCM', length: 256 },
+		false,
+		['encrypt'],
+	)
+	return { key, version: 'v1o' }
+}
+
+async function encryptTaxIdentifier(
+	keys: TaxKeys,
+	contactId: string,
+	value: string,
+) {
+	const { key, version } = await taxEncryptionKey(keys)
 	const encoder = new TextEncoder()
-	const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, [
-		'encrypt',
-	])
 	const iv = crypto.getRandomValues(new Uint8Array(12))
 	const encrypted = await crypto.subtle.encrypt(
 		{ name: 'AES-GCM', iv, additionalData: encoder.encode(contactId) },
@@ -241,7 +290,7 @@ async function encryptTaxIdentifier(
 		encoder.encode(value),
 	)
 	const base64 = (data: Uint8Array) => btoa(String.fromCharCode(...data))
-	return `v1.${base64(iv)}.${base64(new Uint8Array(encrypted))}`
+	return `${version}.${base64(iv)}.${base64(new Uint8Array(encrypted))}`
 }
 
 export function documentWriteError(error: unknown): never {
@@ -289,7 +338,7 @@ export function documentWriteError(error: unknown): never {
 export async function saveContact(
 	db: D1Database,
 	input: SaveContactInput,
-	taxKey?: string,
+	taxKeys: TaxKeys,
 ) {
 	const contactId = input.id ?? crypto.randomUUID()
 	const previous = input.id ? await findPrivateContact(db, input.id) : null
@@ -313,7 +362,7 @@ export async function saveContact(
 	let lastFour = previous?.tax_last_four ?? null
 	if (registrationNumber) {
 		encryptedTaxId = await encryptTaxIdentifier(
-			taxKey,
+			taxKeys,
 			contactId,
 			registrationNumber,
 		)

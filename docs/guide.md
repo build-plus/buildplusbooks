@@ -116,7 +116,10 @@ each read.
 Each Journal Entry records the grant that posted it, and each close and
 reopen records its grant. The database also checks the role at each posting
 and close. To replace the owner token, change the Worker secret. Browser
-sessions end when it changes.
+sessions end when it changes. Without `LEDGER_TAX_KEY`, the Worker encrypts
+tax registration numbers with a key derived from the owner token. Keep the old
+owner token if you replace it, because the numbers saved before stay encrypted
+with its key. Their last four characters still show.
 
 ## Agent tools
 
@@ -289,9 +292,9 @@ npm run backup -- --book my-books
 
 The command writes `backups/my-books-<time>.sql`. Git ignores that directory.
 The file holds the accounting records, the contact details, and the hashes of
-the access tokens. Keep it with your secrets. Keep `LEDGER_TAX_KEY` in a
-separate place. The file holds tax registration numbers only in encrypted
-form.
+the access tokens. Keep it with your secrets. Keep `LEDGER_TAX_KEY`, or the
+owner token when there is no `LEDGER_TAX_KEY`, in a separate place. The file
+holds tax registration numbers only in encrypted form.
 
 To restore, create an empty D1 database and load the file with
 `npx wrangler d1 execute <database> --remote --file <file.sql>`. Then point a
