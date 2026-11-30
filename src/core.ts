@@ -55,6 +55,8 @@ const accountSchema = z.object({
   normalBalance,
   classification,
   description: z.string().max(2000).nullish(),
+  /** Reconcile this Asset or Liability account with bank statements before each close. Left out, it keeps its value. */
+  reconcile: z.boolean().optional(),
 });
 
 const dimensionSchema = z.object({
@@ -215,7 +217,8 @@ const configJson = `
     'books', json((${booksJson})),
     'accounts', json((SELECT json_group_array(json_object(
       'id', id, 'name', name, 'normalBalance', normal_balance,
-      'classification', classification, 'description', description
+      'classification', classification, 'description', description,
+      'reconcile', json(CASE WHEN reconcile = 1 THEN 'true' ELSE 'false' END)
     )) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
     'dimensions', json((SELECT json_group_array(json_object(
       'id', dimension.id, 'name', dimension.name, 'values', json(
@@ -256,6 +259,9 @@ const knownDatabaseErrors = [
   ["bank_import_correction_conflict", "The previous bank posting has changed. Preview the file again.", 409],
   ["UNIQUE constraint failed: bank_import_rows.", "This statement row, transaction, or Journal Line already has an import. Preview the file again.", 409],
   ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
+  ["account_reconcile_class", "Only an Asset or Liability account can be reconciled with bank statements.", 400],
+  ["reconcile_account_class", "Reconcile an Asset or Liability account, such as a bank or card account.", 400],
+  ["reconciliation_actor_invalid", "Your access cannot record a statement balance or complete a reconciliation.", 403],
   ["books_account_class", "Use an Asset account for receivables and Liability accounts for tax payable, payables, and customer credits.", 400],
   ["journal_actor_invalid", "Your access cannot post to the Journal.", 403],
   ["change_actor_invalid", "Your access cannot make this change.", 403],
@@ -307,13 +313,17 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
 
   if (config.accounts?.length) {
     statements.push(db.prepare(`
-      INSERT INTO accounts (id, name, normal_balance, classification, description)
+      INSERT INTO accounts (id, name, normal_balance, classification, description, reconcile)
       SELECT json_extract(value, '$.id'), json_extract(value, '$.name'),
         json_extract(value, '$.normalBalance'), json_extract(value, '$.classification'),
-        json_extract(value, '$.description')
+        json_extract(value, '$.description'),
+        -- An account that leaves out reconcile keeps its value.
+        COALESCE(json_extract(value, '$.reconcile'),
+          (SELECT reconcile FROM accounts WHERE id = json_extract(value, '$.id')), 0)
       FROM json_each(?) WHERE 1
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, normal_balance = excluded.normal_balance,
-        classification = excluded.classification, description = excluded.description
+        classification = excluded.classification, description = excluded.description,
+        reconcile = excluded.reconcile
     `).bind(JSON.stringify(config.accounts)));
   }
 
@@ -398,7 +408,11 @@ function configChange(current: BooksConfig, books: Books, config: BooksInput) {
 
   const accounts = new Map(current.accounts.map((account) => [account.id, account]));
   for (const account of config.accounts ?? []) {
-    accounts.set(account.id, { ...account, description: account.description ?? null });
+    accounts.set(account.id, {
+      ...account,
+      description: account.description ?? null,
+      reconcile: account.reconcile ?? accounts.get(account.id)?.reconcile ?? false,
+    });
   }
   const chart = diffByKey(current.accounts, [...accounts.values()], (account) => account.id);
 

@@ -151,6 +151,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	let profitReports, balanceSheets, matched, overlap, sales, payments, voided
 	let access, accountant, bookkeeper, viewer, bills, settlement, statements
 	const bank = { entries: [], results: [], references: [] }
+	const reconciliation = { runs: [], refusals: [], guards: [], entries: [], references: [] }
 	const close = { refusals: [] }
 	const guards = []
 
@@ -456,7 +457,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(close.december.closedByName, 'Ana Reyes')
 		assert.deepEqual(close.december.checks.map(({ check, passed }) => [check, passed]), [
 			['journal_balances', true], ['draft_invoices', true], ['draft_bills', true],
-			['receivables_match_invoices', true], ['payables_match_bills', true],
+			['receivables_match_invoices', true], ['payables_match_bills', true], ['bank_accounts_reconciled', true],
 		])
 		assert.deepEqual(close.december.snapshot, {
 			currency: 'USD', periodStart: null, periodEnd: '2025-12-31', entryCount: 2, periodEntryCount: 2,
@@ -1329,11 +1330,224 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	})
 
 	let ledgerFile
+	await t.test('A bank reconciliation accounts for each difference and guards the close', async () => {
+		const refuse = async (who, action, name, args, expected) => {
+			reconciliation.refusals.push([action, await who.refused(name, args, expected)])
+		}
+		// The bookkeeping agent of this step has its own grant. The first one is revoked above.
+		const clerk = await connect((await call('grant_access', { name: 'Reconciliation agent', kind: 'agent', role: 'bookkeeper' })).token)
+		// An account to reconcile is an Asset or Liability account.
+		await refuse({ refused }, 'Mark the Office Expense account to reconcile', 'configure_books', {
+			accounts: [{ ...accounts.find(({ id }) => id === 'supplies'), reconcile: true }],
+		}, /Only an Asset or Liability account/)
+		const marked = await call('configure_books', { accounts: [{ ...account('operating', 'Operating Account', 'asset', 'debit'), reconcile: true }] })
+		assert.equal(marked.accounts.find(({ id }) => id === 'operating').reconcile, true)
+		// A later save of the account that leaves out reconcile keeps it.
+		const saved = await call('configure_books', { accounts: [account('operating', 'Operating Account', 'asset', 'debit')] })
+		assert.equal(saved.accounts.find(({ id }) => id === 'operating').reconcile, true)
+
+		const bankCheck = async () => (await call('get_close_status', { periodEnd: '2026-04-30' })).review.checks
+			.find(({ check }) => check === 'bank_accounts_reconciled')
+		assert.deepEqual(await bankCheck(), {
+			check: 'bank_accounts_reconciled', passed: false, count: 1, amount: '0', accountIds: ['operating'],
+		})
+
+		// The bookkeeping agent enters two deposits and a check by hand.
+		const book = (postingDate, memo, lines) => clerk.call('post_journal_entry', { postingDate, memo, idempotencyKey: memo, lines })
+		const firstDeposit = await book('2026-04-13', 'Deposit for job 14', [line('operating', '20000'), line('sales', '-20000')])
+		const secondDeposit = await book('2026-04-18', 'Deposit for job 15', [line('operating', '20000'), line('sales', '-20000')])
+		const check = await book('2026-04-28', 'Check 1001 for supplies', [line('operating', '-6000'), line('supplies', '6000', coding)])
+
+		const statement = {
+			accountId: 'operating',
+			mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+			csv: [
+				'Date,Details,Amount,Id',
+				'2026-04-01,Owner deposit,1000.00,op-1',
+				'2026-04-06,Office supplies,-45.00,op-2',
+				'2026-04-14,Customer deposit,200.00,op-3',
+				'2026-04-30,Monthly fee,-5.00,op-4',
+			].join('\n'),
+		}
+		const importRows = (rows) => clerk.call('import_bank_csv', { ...statement, mode: 'post', rows })
+		const posted = await importRows([
+			{ rowNumber: 2, offsetAccountId: 'capital' },
+			{ rowNumber: 3, offsetAccountId: 'supplies', coding },
+		])
+		assert.deepEqual(posted.rows.map(({ status }) => status), ['posted', 'posted'])
+		const preview = await clerk.call('import_bank_csv', { ...statement, mode: 'preview' })
+		const deposit = preview.rows.find(({ rowNumber }) => rowNumber === 4)
+		assert.equal(deposit.status, 'possible_match')
+		assert.deepEqual(deposit.candidates.map(({ journalEntryId }) => journalEntryId), [firstDeposit.id, secondDeposit.id])
+		// Mistake: the deposit of April 14 is the deposit of April 13, but the agent matches it to the deposit of April 18.
+		const wrong = deposit.candidates.find(({ journalEntryId }) => journalEntryId === secondDeposit.id)
+		assert.equal((await importRows([{ rowNumber: 4, matchJournalLineId: wrong.journalLineId }])).rows[0].status, 'matched')
+		// Mistake: the agent enters the supplies payment again by hand. It also skips the fee of April 30.
+		const duplicate = await book('2026-04-06', 'Office supplies entered by hand', [line('operating', '-4500'), line('supplies', '4500', coding)])
+
+		const balance = { accountId: 'operating', statementDate: '2026-04-30', closingBalance: '115000', periodStart: '2026-04-01', openingBalance: '0' }
+		await refuse(viewer, 'The viewer records a statement balance', 'record_statement_balance', balance, /needs the role bookkeeper/)
+		const recorded = await clerk.call('record_statement_balance', balance)
+		assert.equal(recorded.recordedBy.name, 'Reconciliation agent')
+		assert.equal((await clerk.call('record_statement_balance', balance)).id, recorded.id)
+
+		const reconcile = (who, more = {}) => who.call('reconcile_account', { accountId: 'operating', through: '2026-04-30', ...more })
+		const run = async (step, more = {}) => {
+			const result = await reconcile(viewer, more)
+			reconciliation.runs.push({ step, result })
+			if (result.difference !== null) {
+				const parts = Object.values(result.differenceExplained).reduce((sum, amount) => sum + BigInt(amount), 0n)
+				assert.equal(parts, BigInt(result.difference))
+			}
+			return result
+		}
+		const codes = (findings) => findings.map(({ code }) => code)
+		const lines = (result) => result.outstandingJournalLines.map(({ journalEntryId, amount }) => [journalEntryId, amount])
+
+		const first = await run('After the import with three mistakes')
+		assert.deepEqual([first.status, first.ledgerBalance, first.statementBalance, first.difference], ['not_reconciled', '125000', '115000', '-10000'])
+		assert.deepEqual(first.differenceExplained, {
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-9500', statementRowsMissing: '-500', openingDifference: '0',
+		})
+		assert.deepEqual(codes(first.exceptions), ['statement_rows_missing'])
+		assert.deepEqual(codes(first.warnings), ['possible_wrong_match', 'possible_duplicate'])
+		assert.deepEqual(lines(first), [[duplicate.id, '-4500'], [firstDeposit.id, '20000'], [check.id, '-6000']])
+		const [wrongMatch, twice] = first.warnings
+		assert.deepEqual([wrongMatch.matchedJournalLineId, wrongMatch.closerJournalLineIds], [wrong.journalLineId, [first.outstandingJournalLines[1].journalLineId]])
+		assert.deepEqual(twice.duplicateOf.map(({ journalEntryId, statementRowDate }) => [journalEntryId, statementRowDate]),
+			[[posted.rows[1].journalEntryId, '2026-04-06']])
+		// The daily balance of April 14 from online banking shows the wrong match as a row with no line through that date.
+		await clerk.call('record_statement_balance', { accountId: 'operating', statementDate: '2026-04-14', closingBalance: '115500' })
+		const midMonth = await run('Through April 14, with the daily balance', { through: '2026-04-14' })
+		assert.deepEqual([midMonth.status, midMonth.ledgerBalance, midMonth.difference], ['not_reconciled', '111000', '4500'])
+		assert.deepEqual(midMonth.differenceExplained, {
+			statementRowsWithoutJournalLine: '20000', outstandingJournalLines: '-15500', statementRowsMissing: '0', openingDifference: '0',
+		})
+		assert.deepEqual(midMonth.statementRowsWithoutJournalLine.map(({ reason, bankDate, lineDate, journalEntryId }) => [reason, bankDate, lineDate, journalEntryId]),
+			[['journal_line_after_through_date', '2026-04-14', '2026-04-18', secondDeposit.id]])
+		assert.deepEqual(codes(midMonth.exceptions), ['statement_rows_without_journal_line'])
+		await refuse(viewer, 'The viewer completes the reconciliation', 'reconcile_account',
+			{ accountId: 'operating', through: '2026-04-30', complete: true }, /needs the role bookkeeper/)
+		await refuse(clerk, 'Complete the reconciliation with the fee missing', 'reconcile_account',
+			{ accountId: 'operating', through: '2026-04-30', complete: true, acceptWarnings: true }, /statement_rows_missing/)
+
+		// The agent imports the fee and reverses the payment that it entered twice.
+		const feeImport = (await importRows([{ rowNumber: 5, offsetAccountId: 'supplies', coding }])).rows[0]
+		assert.equal(feeImport.status, 'posted')
+		const reversal = await clerk.call('reverse_journal_entry', {
+			entryId: duplicate.id, postingDate: '2026-04-06', idempotencyKey: 'Reverse the supplies entered by hand',
+		})
+		const second = await run('After the fee import and the reversal')
+		assert.deepEqual([second.status, second.ledgerBalance, second.difference], ['reconciled', '129000', '-14000'])
+		assert.deepEqual(codes(second.exceptions), [])
+		assert.deepEqual(codes(second.warnings), ['possible_wrong_match'])
+		assert.deepEqual(lines(second), [[firstDeposit.id, '20000'], [check.id, '-6000']])
+		await refuse(clerk, 'Complete the reconciliation with the wrong match unreviewed', 'reconcile_account',
+			{ accountId: 'operating', through: '2026-04-30', complete: true }, /possible_wrong_match/)
+		const note = 'The deposits of April 13 and April 18 are both 200.00. The other one clears in May.'
+		const done = await reconcile(clerk, { complete: true, acceptWarnings: true, note })
+		assert.equal(done.reconciliation.completedBy.name, 'Reconciliation agent')
+		assert.deepEqual([done.reconciliation.statementBalance, done.reconciliation.ledgerBalance, done.reconciliation.stale],
+			['115000', '129000', false])
+		assert.deepEqual(done.reconciliation.outstandingLineIds, second.outstandingJournalLines.map(({ journalLineId }) => journalLineId))
+		reconciliation.completed = done
+		// A second request returns the same reconciliation.
+		assert.equal((await reconcile(clerk, { complete: true })).reconciliation.id, done.reconciliation.id)
+		assert.deepEqual(await bankCheck(), { check: 'bank_accounts_reconciled', passed: true, count: 0, amount: '0', accountIds: [] })
+
+		// Mistake: after the reconciliation, the agent enters the April fee again by hand.
+		const handFee = await book('2026-04-30', 'Monthly fee entered by hand', [line('operating', '-500'), line('supplies', '500', coding)])
+		assert.equal((await bankCheck()).passed, false)
+		const third = await run('After a fee entered by hand on April 30')
+		assert.equal(third.reconciliation.stale, true)
+		assert.deepEqual(codes(third.warnings), ['possible_wrong_match', 'possible_duplicate', 'reconciliation_stale'])
+		await refuse(clerk, 'Complete the stale reconciliation again', 'reconcile_account',
+			{ accountId: 'operating', through: '2026-04-30', complete: true, acceptWarnings: true }, /Reopen it with a reason/)
+
+		// The close check fails. The accountant can still close with acceptFailedChecks, and the record keeps the failed check.
+		await refuse(accountant, 'Close April while the reconciliation is stale', 'close_period', { periodEnd: '2026-04-30' }, /bank_accounts_reconciled/)
+		const accepted = await accountant.call('close_period', { periodEnd: '2026-04-30', acceptFailedChecks: true, note: 'Close with the stale reconciliation' })
+		assert.deepEqual(accepted.checks.find(({ check }) => check === 'bank_accounts_reconciled'), {
+			check: 'bank_accounts_reconciled', passed: false, count: 1, amount: '128500', accountIds: ['operating'],
+		})
+		const reopen = { accountId: 'operating', through: '2026-04-30', reason: 'Remove the fee entered by hand and reconcile again' }
+		await refuse(accountant, 'Reopen the reconciliation while April is closed', 'reopen_reconciliation', reopen, /closed through 2026-04-30/)
+		assert.equal((await accountant.call('reopen_period', { periodEnd: '2026-04-30', reason: 'Reconcile April again' })).closedThrough, '2026-01-31')
+		await refuse(clerk, 'The bookkeeping agent reopens the reconciliation', 'reopen_reconciliation', reopen, /needs the role accountant/)
+		await refuse(accountant, 'Reopen the reconciliation with no reason', 'reopen_reconciliation', { ...reopen, reason: ' ' }, /reason/i)
+		const reopened = await accountant.call('reopen_reconciliation', reopen)
+		assert.deepEqual([reopened.reconciledThrough, reopened.reopened.reopenReason, reopened.reopened.reopenedBy.name],
+			[null, reopen.reason, 'Ana Reyes'])
+
+		const feeReversal = await clerk.call('reverse_journal_entry', {
+			entryId: handFee.id, postingDate: '2026-04-30', idempotencyKey: 'Reverse the fee entered by hand',
+		})
+		const fourth = await run('After the reopen and the reversal of the fee')
+		assert.deepEqual([fourth.status, fourth.ledgerBalance, fourth.difference, fourth.reconciliation], ['reconciled', '129000', '-14000', null])
+		const again = await reconcile(clerk, { complete: true, acceptWarnings: true, note })
+		assert.notEqual(again.reconciliation.id, done.reconciliation.id)
+		assert.equal((await bankCheck()).passed, true)
+		const status = await viewer.call('list_reconciliations')
+		assert.deepEqual(status.accounts, [{ accountId: 'operating', name: 'Operating Account', reconcile: true, reconciledThrough: '2026-04-30', stale: false }])
+		assert.deepEqual(status.reconciliations.map(({ id, reopenReason }) => [id, reopenReason]),
+			[[again.reconciliation.id, null], [done.reconciliation.id, reopen.reason]])
+		reconciliation.status = status
+
+		// Mistake: in May the agent reverses the imported fee. Its statement row of April 30 then has no journal line.
+		const feeMistake = await clerk.call('reverse_journal_entry', { entryId: feeImport.journalEntryId, postingDate: '2026-05-04', idempotencyKey: 'Reverse the imported fee' })
+		const may = await run('Through May 31, after the imported fee is reversed', { through: '2026-05-31' })
+		assert.deepEqual(codes(may.exceptions), ['no_statement_balance', 'statement_rows_without_journal_line'])
+		assert.deepEqual(may.statementRowsWithoutJournalLine.map(({ reason, bankDate, amount, reversalEntryId }) => [reason, bankDate, amount, reversalEntryId]),
+			[['entry_reversed', '2026-04-30', '-500', feeMistake.id]])
+		assert.equal(may.start.from, 'previous_reconciliation')
+		// The April reconciliation stays current: the reversal posts after April 30.
+		assert.equal((await reconcile(viewer)).reconciliation.stale, false)
+
+		reconciliation.statementRows = [
+			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
+			['2026-04-06', 'Office supplies', '-4500', 'Posted, then entered again by hand'],
+			['2026-04-14', 'Customer deposit', '20000', 'Matched to the deposit of April 18, not April 13'],
+			['2026-04-30', 'Monthly fee', '-500', 'Skipped, then posted'],
+		]
+		reconciliation.entries.push(
+			await trace('Enter the supplies payment again by hand', 'The bookkeeping agent posts the payment of row 3 a second time. The entry has no statement row.',
+				duplicate.id, '2026-04-06', [['operating', '-4500'], ['supplies', '4500']]),
+			await trace('Reverse the payment entered twice', 'The possible duplicate warning names the imported entry. The agent reverses the entry it entered by hand.',
+				reversal.id, '2026-04-06', [['operating', '4500'], ['supplies', '-4500']]),
+		)
+		reconciliation.references.push([duplicate.id, 'of the supplies entered by hand'])
+		void feeReversal
+
+		// The database keeps each statement balance and reconciliation without the Worker.
+		const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+		try {
+			const attempts = [
+				['Change the statement balance of a reconciliation', 'UPDATE bank_reconciliations SET statement_balance = ledger_balance', /reconciliation_fixed/],
+				['Delete a reconciliation', 'DELETE FROM bank_reconciliations', /reconciliation_fixed/],
+				['Change a recorded statement balance', 'UPDATE bank_statement_balances SET closing_balance = 129000', /bank_statement_balance_fixed/],
+				['Delete the statement balances', 'DELETE FROM bank_statement_balances', /bank_statement_balance_fixed/],
+				['Reopen the reconciliation with no reason', "UPDATE bank_reconciliations SET reopened_at = '2026-05-01T00:00:00.000Z', reopened_by = 'root', reopen_reason = '' WHERE reopened_at IS NULL", /reconciliation_fixed/],
+			]
+			for (const [action, sql, expected] of attempts) {
+				let message = ''
+				try {
+					database.exec(sql)
+				} catch (error) {
+					message = error.message
+				}
+				assert.match(message, expected, action)
+				reconciliation.guards.push([action, sql, message.match(expected)[0]])
+			}
+		} finally {
+			database.close()
+		}
+	})
+
 	await t.test('The scenario documents match the Journal and reports of the Worker', async () => {
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
 		assert.equal(journal.nextCursor, null)
-		assert.equal(journal.entries.length, 37)
+		assert.equal(journal.entries.length, 48)
 		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
 		// Each balance comes from the reports of the Worker, with debits positive.
 		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']
@@ -1368,9 +1582,11 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			[close.late[1].entry.source.id, 'courier row 2'],
 			...payments.map(({ entry }, index) => [entry.source.id, 'row ' + matched.rows[index].rowNumber]),
 			...voided.references, ...bills.references, ...settlement.references, ...bank.references,
+			...reconciliation.references,
 		])
 		await checkScenarioDocument({
 			sales, invoice: issued, profitReports, balanceSheets, references, close, guards, voided, access, bills, settlement, statements, bank,
+			reconciliation,
 			csv: {
 				payments,
 				first: { label: 'First export', rows: matched.rows },
@@ -1526,7 +1742,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			requiredCoding: [],
 		})
 		assert.deepEqual(settings[0].after, {
-			accounts: { courier: { classification: 'expense', description: null, id: 'courier', name: 'Courier Expense', normalBalance: 'debit' } },
+			accounts: { courier: { classification: 'expense', description: null, id: 'courier', name: 'Courier Expense', normalBalance: 'debit', reconcile: false } },
 			dimensions: { project: { id: 'project', name: 'Project', values: ['Courier', 'Office', 'Studio'] } },
 			fiscalYearStartMonth: 4,
 			requiredCoding: [{ accountId: 'courier', dimensionId: 'project' }],

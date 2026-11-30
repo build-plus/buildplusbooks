@@ -73,8 +73,8 @@ Agents get their workflows from the
 [Build Plus Books skill](./.agents/skills/build-plus-books/SKILL.md). The
 Worker also serves it at `/skill.md`. To use it in Claude Code, copy its
 directory to `.claude/skills/`. The [guide](./docs/guide.md) covers roles,
-tools, Invoices and Bills, bank CSV import, period close, backups, and
-verification.
+tools, Invoices and Bills, bank CSV import, bank reconciliation, period
+close, backups, and verification.
 
 ### Stay up to date
 

@@ -69,6 +69,19 @@ const checkNames = {
 	draft_bills: 'no draft Bill has a date in the period',
 	receivables_match_invoices: 'the receivable lines with no Invoice net to zero',
 	payables_match_bills: 'the payable lines with no Bill net to zero',
+	bank_accounts_reconciled: 'each account marked to reconcile has a current reconciliation through the period end',
+}
+
+const findings = (items) => items.map(({ code }) => code.replaceAll('_', ' ')).join(', ') || 'None'
+
+function reconciliationRow({ step, result }) {
+	const parts = result.differenceExplained
+	const shown = (amount) => amount === null ? 'None' : dollars(amount)
+	return [
+		step, result.through, dollars(result.ledgerBalance), shown(result.statementBalance), shown(result.difference),
+		dollars(parts.outstandingJournalLines), dollars(parts.statementRowsWithoutJournalLine), shown(parts.statementRowsMissing),
+		result.status.replaceAll('_', ' '), findings(result.exceptions), findings(result.warnings),
+	]
 }
 
 function closeRow({ periodEnd, note, snapshot, checks, reopenReason }) {
@@ -88,7 +101,7 @@ const side = (amount) => amount === '0' ? '' : dollars(amount)
 
 const code = (text) => '`' + text.replaceAll('|', '\\|') + '`'
 
-export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank }) {
+export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation }) {
 	const january = balanceSheets.find(({ asOf }) => asOf === '2026-01-31')
 	const balanceRows = january.accounts.map(({ accountName, classification, amount }) => [
 		accountName, classification, dollars(amount),
@@ -181,6 +194,26 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		...bank.entries.slice(1).map((action) => showEntry(action, references)),
 		table(['Action', 'Response of the Worker'], bank.results),
 		'A corrected receipt changes the balance due of its Invoice. The receipt for ' + bank.receipt.number + ' first posts as 10.00, and the balance due is ' + dollars(bank.receipt.before) + '. The bank corrects it to 9.00, and the balance due is ' + dollars(bank.receipt.after) + '.',
+		'## Reconcile a bank account',
+		'A reconciliation compares the balance of a bank or card statement with the Ledger balance of the account on the statement date, and gives an account of the whole difference. Its parts are the posted lines with no statement row through the date, the statement rows with no journal line through the date, the statement rows missing from the import, and the difference at the start. The parts add up to the difference. A reconciliation writes nothing until a bookkeeper completes it, and it completes only when the only part left is outstanding lines that wait for the bank.',
+		'The Operating Account is marked to reconcile, so each close needs a current reconciliation of it through the period end. The April statement opens at 0.00 and closes at 1,150.00. The bookkeeping agent enters two deposits of 200.00 and a check of 60.00 by hand, imports the statement, and makes three mistakes.',
+		table(['Bank date', 'Description', 'Amount', 'What the agent did'], reconciliation.statementRows.map(([date, description, amount, action]) => [
+			date, description, dollars(amount), action,
+		])),
+		'Each reconciliation below reads the Journal at a later step. The difference is the statement balance less the ledger balance. An outstanding line counts against the difference, because the Ledger has it and the statement does not yet.',
+		table(['Step', 'Through', 'Ledger', 'Statement', 'Difference', 'Outstanding lines', 'Rows with no line', 'Rows missing', 'Status', 'Exceptions', 'Warnings'],
+			reconciliation.runs.map(reconciliationRow)),
+		'The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. A statement row cannot change, so the agent accepts the wrong match with a note: both deposits are 200.00.',
+		...reconciliation.entries.map((action) => showEntry(action, references)),
+		'The completed reconciliation keeps its outstanding lines. Their sum is the ledger balance less the statement balance, and the database refuses a reconciliation where it is not. A line or statement row dated through April 30 that posts later makes the reconciliation stale, and a stale reconciliation fails the close check. The latest reconciliation of an account reopens with a reason, after its period reopens.',
+		table(['Account', 'Reconciled through', 'Completed by', 'Note', 'Status'], [...reconciliation.status.reconciliations].reverse().map((record) => [
+			'Operating Account', record.through, record.completedBy.name, record.note ?? '',
+			record.reopenReason ? 'Reopened by ' + record.reopenedBy.name + ': ' + record.reopenReason : 'In effect',
+		])),
+		'In May the agent reverses the imported fee by mistake. The reconciliation through May 31 shows the statement row of April 30 with no journal line, and it names the reversal. The April reconciliation stays current, because the reversal posts after April 30.',
+		table(['Action', 'Response of the Worker'], reconciliation.refusals),
+		'The database keeps each statement balance and each reconciliation without the Worker.',
+		table(['Attempt', 'Statement', 'Response of the database'], reconciliation.guards.map(([action, sql, response]) => [action, code(sql), response])),
 		'## Back up the database',
 		'The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row. The test exports the database of the Worker, loads the file in an empty SQLite database, and compares the Journal, the Invoices, the Bills, the close records, the access records, and the statement rows. The triggers of the restored database refuse a change to a posted line.',
 		'## Change a posted record without the Worker',

@@ -1,6 +1,6 @@
 ---
 name: build-plus-books
-description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, accrual reports, period close, and custom accounting scenarios.
+description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, bank reconciliation, accrual reports, period close, and custom accounting scenarios.
 ---
 
 # Build Plus Books
@@ -18,7 +18,7 @@ The browser at `/ledger` shows the Journal, each Ledger Account, the Invoices, t
 
 ## Set up the Books
 
-Use `configure_books` for the name, currency, time zone, fiscal year start month, business details, chart of accounts, and coding. Set the control accounts that the owner uses: `receivableAccountId` for Invoices, `taxPayableAccountId` for Invoice tax, `payableAccountId` for Bills, and `customerCreditAccountId` for overpayments. The receivable account is an Asset. The other three are Liabilities. `business` replaces the business details as a whole, so send each detail to keep.
+Use `configure_books` for the name, currency, time zone, fiscal year start month, business details, chart of accounts, and coding. Set the control accounts that the owner uses: `receivableAccountId` for Invoices, `taxPayableAccountId` for Invoice tax, `payableAccountId` for Bills, and `customerCreditAccountId` for overpayments. The receivable account is an Asset. The other three are Liabilities. `business` replaces the business details as a whole, so send each detail to keep. Set `"reconcile": true` on each bank and card account in `accounts`, so a close needs a reconciliation of it. An account that leaves out `reconcile` keeps its value.
 
 ## Grant and revoke access
 
@@ -79,6 +79,25 @@ source rows and protect against duplicates.
 
 See **Import a bank CSV** in `docs/guide.md` for mapping examples.
 
+## Reconcile a bank or card account
+
+Reconcile each statement after you import its rows, and reconcile each account marked `reconcile` through the period end before a close.
+
+1. Record the balance on the statement with `record_statement_balance`: `accountId`, `statementDate`, `closingBalance`, and for the first statement of an account `periodStart` and `openingBalance`. Copy the values from the statement. Use the sign of the Ledger: a bank balance in funds is positive and a card balance owed is negative. Never record a balance that you computed from the Ledger.
+2. Call `reconcile_account` with `accountId` and `through` (the statement date). It writes nothing. `difference` is the statement balance less the ledger balance, and the four parts of `differenceExplained` add up to it.
+3. Resolve each item in `exceptions`:
+   - `statement_rows_missing`: rows on the statement are not imported, or rows are imported twice. Preview the statement file with the CLI. Post each row that is not `already_posted`.
+   - `statement_rows_without_journal_line`: a statement row is matched to a line dated after `through`, or its entry was reversed. Read the row in `statementRowsWithoutJournalLine`.
+   - `opening_difference` or `opening_balance_mismatch`: the start of the statement does not agree with the Ledger or with the previous reconciliation. Check the statement balances.
+   - `no_statement_balance`: record the balance first.
+4. Read each item in `warnings` and check it against the statement:
+   - `possible_duplicate`: an outstanding line has the amount of another line within seven days. If both record one transaction, reverse the one with no statement row.
+   - `possible_wrong_match`: a statement row is matched to a line, but an outstanding line of the same amount is closer to its date. A match cannot change. Tell the owner.
+   - `reconciliation_stale` or `posted_after_reconciliation`: a line dated through a reconciled date posted after the reconciliation. Find out why before you change anything.
+   - `statement_balance_changed` and `statement_balance_sign`: check the recorded balance against the statement.
+5. Each line left in `outstandingJournalLines` must be a real item that the bank has not shown yet, such as a check that has not cleared. Then complete with `complete: true` and a Bookkeeper grant. Use `acceptWarnings` only for a warning that you checked, and say why in the `note`. Do not post an entry only to make the difference zero.
+6. A completed reconciliation is permanent. Only an accountant reopens the latest one of an account, with `reopen_reconciliation` and a reason, and only when the owner asks. Use `list_reconciliations` to see the date each account is reconciled through and whether it is stale.
+
 ## Run reports
 
 - `get_profit_and_loss` takes inclusive `from` and `to` dates. `get_balance_sheet` and `get_trial_balance` take an inclusive `asOf` date. All use accrual accounting. The Balance Sheet shows profit in Equity as `retainedEarnings` for earlier fiscal years and `currentYearEarnings` for the fiscal year of the cutoff.
@@ -93,6 +112,7 @@ See **Import a bank CSV** in `docs/guide.md` for mapping examples.
 ## Close a period
 
 - Call `get_close_status` to read the closed-through date and the close records. Give it a `periodEnd` to run the close checks without a close.
+- Before a close, reconcile each account marked `reconcile` through the period end. The `bank_accounts_reconciled` check fails for an account with no reconciliation on or after the period end, or with a stale one, and lists it in `accountIds`.
 - Close only when the owner asks. `close_period` needs the accountant role and the last day of a period that has ended in the time zone of the Books. Resolve a failed check first. Issue, approve, or move a draft Invoice or Bill dated in the period. Give each receivable and payable line its document as the source, or reverse a line that has none. Use `acceptFailedChecks` only when the owner accepts the failed check, and say so in the `note`.
 - After a close, no entry, reversal, document, or bank row posts on or before the closed-through date. Post a late event in the open period with the original date as `eventDate`. For a bank CSV row, set `postingDate` on the selected row.
 - Reopen only when the owner asks. `reopen_period` takes the closed-through date and a reason. Post the correction, then close the period again. Each close and reopen stays in the close records with its grant.

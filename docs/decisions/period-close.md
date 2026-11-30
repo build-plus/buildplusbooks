@@ -21,9 +21,12 @@ it. The period end can be any date, so the owner can close by month, quarter,
 or year. Before a close, the Worker checks that the Journal balances, that no
 draft Invoice or Bill has a date in the period, and that the lines of a
 receivable or payable account with no Invoice or Bill as their source net to
-zero. A failed check stops the close unless the request
-accepts it. The close record keeps the result of each check, the Balance Sheet
-totals at the period end, and the profit of the period.
+zero. It also checks that each account marked to reconcile has a
+reconciliation on or after the period end that is not stale. A failed check
+stops the close unless the request accepts it. The close record keeps the
+result of each check, the Balance Sheet totals at the period end, and the
+profit of the period.
+[Bank reconciliation](./bank-reconciliation.md)
 
 Only the latest close can reopen, and a reopen needs a reason. The record
 stays with the time and reason of the reopen. The next close writes a new
@@ -38,4 +41,5 @@ close is later work.
 The lock, the check record, and the reopen of the latest close follow the
 monthly close of the Build Plus unified accounting release. That release also
 checks bank accounts and payments in transit. Build Plus Books has no bank
-connection, so those checks are outside this close.
+connection, so it checks the bank accounts against the statement balances that
+an agent records, and lists the payments in transit as outstanding lines.

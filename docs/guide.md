@@ -57,7 +57,10 @@ The account class stays fixed after its first posting. The currency and its
 scale stay fixed after the first posting.
 
 Each account in `accounts` is added or replaced as a whole, and other accounts
-stay. No tool deletes an account. `dimensions` adds dimensions and coding
+stay. The one exception is `reconcile`: an account that leaves it out keeps
+its value. Set `"reconcile": true` on a bank or card account to require a
+current reconciliation of it before each close. See
+[Reconcile a bank account](#reconcile-a-bank-account). No tool deletes an account. `dimensions` adds dimensions and coding
 values and removes none. `requiredCoding` replaces the full list of rules.
 `business` replaces the business details as a whole.
 
@@ -147,6 +150,9 @@ with its key. Their last four characters still show.
   Balance Sheet compares dates. See [Reports](#reports).
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows.
+- Reconciliation: `record_statement_balance`, `reconcile_account`,
+  `reopen_reconciliation`, `list_reconciliations`. See
+  [Reconcile a bank account](#reconcile-a-bank-account).
 - Close: `get_close_status`, `close_period`, `reopen_period`.
 - Changes: `list_changes` reads who changed a Contact, an Invoice, a Bill, the
   settings and chart, or a scenario, when, and the old and new values. Filter
@@ -321,6 +327,70 @@ the imported entry in place. If you reverse an imported entry with
 `reverse_journal_entry`, the importer does not post that row again. Post
 the replacement with `post_journal_entry`.
 
+## Reconcile a bank account
+
+A reconciliation compares the balance on a bank or card statement with the
+Ledger balance of the account on the statement date, and gives an account of
+the whole difference. Reconcile each statement after you import its rows.
+
+1. Record the statement balance with `record_statement_balance`:
+   `accountId`, `statementDate`, `closingBalance`, and for the first
+   statement of an account its `periodStart` and `openingBalance`. Balances
+   are integer strings in minor units with the sign of the Ledger: a bank
+   balance in funds is positive and a card balance owed is negative. A
+   Bookkeeper records it. The record is permanent. To correct a value, record
+   it again: the latest record of a date counts, and the reconciliation warns
+   that the value changed.
+2. Call `reconcile_account({accountId, through})`. It writes nothing. It
+   returns `ledgerBalance`, `statementBalance`, and `difference` (the
+   statement balance less the ledger balance), and `differenceExplained`,
+   whose four parts add up to the difference:
+   - `outstandingJournalLines`: posted lines through the date with no
+     statement row through the date, listed in `outstandingJournalLines`.
+     They count against the difference: a check that has not cleared, a
+     deposit in transit, or an entry posted twice.
+   - `statementRowsWithoutJournalLine`: imported statement rows through the
+     date whose line is dated after the date, or whose entry was reversed,
+     listed in `statementRowsWithoutJournalLine`.
+   - `statementRowsMissing`: the statement movement that the imported rows
+     do not explain, which is rows not imported or rows imported twice.
+     Preview the statement file with the importer to find them.
+   - `openingDifference`: the difference at the start of the reconciliation.
+3. Resolve each item in `exceptions`, then each item in `warnings`. The
+   warnings name what an agent may have done by mistake: `possible_duplicate`
+   (an outstanding line with the amount of another line within seven days),
+   `possible_wrong_match` (a statement row matched to a line further from its
+   date than an outstanding line of the same amount),
+   `duplicate_statement_rows`, `statement_balance_changed`,
+   `statement_balance_sign`, `posted_after_reconciliation`, and
+   `reconciliation_stale`.
+4. Complete it with `complete: true`. It completes only when no exception is
+   left, so the difference is the outstanding lines alone. Each warning
+   needs `acceptWarnings: true`; say why in the `note`. A Bookkeeper
+   completes. A second call returns the same record.
+
+A reconciliation starts from the previous completed reconciliation of the
+account: its statement balance is the opening, and its outstanding lines stay
+listed until a statement row clears them. The first reconciliation starts from
+the opening balance of the statement. Lines before that date are part of the
+opening. With neither, it starts from the first entry of the account, and
+every statement row must be imported.
+
+A completed reconciliation is permanent. It is stale when a line or a
+statement row of the account dated through its date posts after it. Only the
+latest reconciliation of an account reopens, with `reopen_reconciliation`, a
+reason, and the accountant role. A reconciliation in a closed period reopens
+after the period reopens. `list_reconciliations` shows the accounts to
+reconcile, the date each is reconciled through, and each record.
+
+A statement row cannot change. If a row is matched to the wrong line, the
+reconciliation shows it, and the fix is a note and `acceptWarnings` when the
+amounts agree. If you reverse an imported entry, its row has no journal line,
+and the importer does not post that row again, so a reconciliation through the
+row's date cannot complete. Move an imported amount with an entry between two
+accounts instead, as in [Import a bank CSV](#import-a-bank-csv). To close the
+period anyway, the owner accepts the failed check with `acceptFailedChecks`.
+
 ## Close a period
 
 `close_period({periodEnd})` locks the Journal through that date. After the
@@ -332,7 +402,9 @@ selected row.
 A period closes after it ends in the time zone of the Books, and each close
 ends after the close before it. The Worker checks that the Journal balances, that no draft Invoice
 or Bill has a date in the period, and that the lines of a receivable or
-payable account with no Invoice or Bill as their source net to zero. `get_close_status({periodEnd})` runs the checks and writes nothing. A
+payable account with no Invoice or Bill as their source net to zero. It
+also checks that each account with `reconcile` has a reconciliation on or
+after the period end that is not stale (`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
 failed check stops the close unless the request sets `acceptFailedChecks`.
 
 The close record keeps the result of each check, the Balance Sheet totals at
@@ -434,7 +506,7 @@ temporary checkout of SlowBooks Pro. It needs `git`, `uv`, and network access.
 See [report validation](./plans/cloudflare-ledger-report-validation.md).
 
 Document extraction, provider connectors, a scheduled automatic close,
-supplier credits, refunds, bank reconciliation, and more than one currency
+supplier credits, refunds, and more than one currency
 are later work.
 
 ## The browser Ledger

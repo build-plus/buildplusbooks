@@ -148,7 +148,7 @@ Entry 8. 2026-02-04. Bank CSV row 3. Posted by Owner token of the deployment.
 
 ## Close a period
 
-A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero. The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
+A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end. The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
 
 December closes first. A draft Invoice dated January 25 holds the January close. January closes after the draft moves to February. Then the closed period refuses each action below.
 
@@ -503,6 +503,86 @@ Entry 29. 2026-03-05. Bank CSV row 2 of the later export. Posted by Owner token 
 | Correct the fee and name the entry to replace | corrected |
 
 A corrected receipt changes the balance due of its Invoice. The receipt for INV-CORRECTION first posts as 10.00, and the balance due is 0.00. The bank corrects it to 9.00, and the balance due is 1.00.
+
+## Reconcile a bank account
+
+A reconciliation compares the balance of a bank or card statement with the Ledger balance of the account on the statement date, and gives an account of the whole difference. Its parts are the posted lines with no statement row through the date, the statement rows with no journal line through the date, the statement rows missing from the import, and the difference at the start. The parts add up to the difference. A reconciliation writes nothing until a bookkeeper completes it, and it completes only when the only part left is outstanding lines that wait for the bank.
+
+The Operating Account is marked to reconcile, so each close needs a current reconciliation of it through the period end. The April statement opens at 0.00 and closes at 1,150.00. The bookkeeping agent enters two deposits of 200.00 and a check of 60.00 by hand, imports the statement, and makes three mistakes.
+
+| Bank date | Description | Amount | What the agent did |
+| --- | --- | --- | --- |
+| 2026-04-01 | Owner deposit | 1000.00 | Posted against Contributed Capital |
+| 2026-04-06 | Office supplies | -45.00 | Posted, then entered again by hand |
+| 2026-04-14 | Customer deposit | 200.00 | Matched to the deposit of April 18, not April 13 |
+| 2026-04-30 | Monthly fee | -5.00 | Skipped, then posted |
+
+Each reconciliation below reads the Journal at a later step. The difference is the statement balance less the ledger balance. An outstanding line counts against the difference, because the Ledger has it and the statement does not yet.
+
+| Step | Through | Ledger | Statement | Difference | Outstanding lines | Rows with no line | Rows missing | Status | Exceptions | Warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| After the import with three mistakes | 2026-04-30 | 1250.00 | 1150.00 | -100.00 | -95.00 | 0.00 | -5.00 | not reconciled | statement rows missing | possible wrong match, possible duplicate |
+| Through April 14, with the daily balance | 2026-04-14 | 1110.00 | 1155.00 | 45.00 | -155.00 | 200.00 | 0.00 | not reconciled | statement rows without journal line | possible duplicate, possible duplicate |
+| After the fee import and the reversal | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
+| After a fee entered by hand on April 30 | 2026-04-30 | 1285.00 | 1150.00 | -135.00 | -135.00 | 0.00 | 0.00 | reconciled | None | possible wrong match, possible duplicate, reconciliation stale |
+| After the reopen and the reversal of the fee | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
+| Through May 31, after the imported fee is reversed | 2026-05-31 | 1295.00 | None | None | -140.00 | -5.00 | None | not reconciled | no statement balance, statement rows without journal line | possible duplicate |
+
+The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. A statement row cannot change, so the agent accepts the wrong match with a note: both deposits are 200.00.
+
+### Enter the supplies payment again by hand
+
+The bookkeeping agent posts the payment of row 3 a second time. The entry has no statement row.
+
+Entry 43. 2026-04-06. Manual entry. Posted by Reconciliation agent.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Operating Account |  | 45.00 |  |  |
+| Office Expense | 45.00 |  |  | project = Office |
+
+### Reverse the payment entered twice
+
+The possible duplicate warning names the imported entry. The agent reverses the entry it entered by hand.
+
+Entry 45. 2026-04-06. Reversal of the supplies entered by hand. Posted by Reconciliation agent.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Operating Account | 45.00 |  | Reversal of the supplies entered by hand |  |
+| Office Expense |  | 45.00 | Reversal of the supplies entered by hand | project = Office |
+
+The completed reconciliation keeps its outstanding lines. Their sum is the ledger balance less the statement balance, and the database refuses a reconciliation where it is not. A line or statement row dated through April 30 that posts later makes the reconciliation stale, and a stale reconciliation fails the close check. The latest reconciliation of an account reopens with a reason, after its period reopens.
+
+| Account | Reconciled through | Completed by | Note | Status |
+| --- | --- | --- | --- | --- |
+| Operating Account | 2026-04-30 | Reconciliation agent | The deposits of April 13 and April 18 are both 200.00. The other one clears in May. | Reopened by Ana Reyes: Remove the fee entered by hand and reconcile again |
+| Operating Account | 2026-04-30 | Reconciliation agent | The deposits of April 13 and April 18 are both 200.00. The other one clears in May. | In effect |
+
+In May the agent reverses the imported fee by mistake. The reconciliation through May 31 shows the statement row of April 30 with no journal line, and it names the reversal. The April reconciliation stays current, because the reversal posts after April 30.
+
+| Action | Response of the Worker |
+| --- | --- |
+| Mark the Office Expense account to reconcile | Only an Asset or Liability account can be reconciled with bank statements. |
+| The viewer records a statement balance | Your role is viewer. record_statement_balance needs the role bookkeeper or a higher role. |
+| The viewer completes the reconciliation | Completing a reconciliation needs the role bookkeeper or a higher role. |
+| Complete the reconciliation with the fee missing | The reconciliation cannot complete. These exceptions remain: statement_rows_missing. Read them with reconcile_account. |
+| Complete the reconciliation with the wrong match unreviewed | Review these warnings before the reconciliation completes: possible_wrong_match. Resolve them, or complete with acceptWarnings. |
+| Complete the stale reconciliation again | Operating Account has a reconciliation through 2026-04-30, and its lines or statement rows changed after it. Reopen it with a reason and reconcile again. |
+| Close April while the reconciliation is stale | The period cannot close. These checks failed: draft_invoices, bank_accounts_reconciled. Read them with get_close_status. Resolve them or close with acceptFailedChecks. |
+| Reopen the reconciliation while April is closed | The Books are closed through 2026-04-30. Reopen the period before the reconciliation of 2026-04-30. |
+| The bookkeeping agent reopens the reconciliation | Your role is bookkeeper. reopen_reconciliation needs the role accountant or a higher role. |
+| Reopen the reconciliation with no reason | MCP error -32602: Input validation error: Invalid arguments for tool reopen_reconciliation: Too small: expected string to have >=1 characters at reason |
+
+The database keeps each statement balance and each reconciliation without the Worker.
+
+| Attempt | Statement | Response of the database |
+| --- | --- | --- |
+| Change the statement balance of a reconciliation | `UPDATE bank_reconciliations SET statement_balance = ledger_balance` | reconciliation_fixed |
+| Delete a reconciliation | `DELETE FROM bank_reconciliations` | reconciliation_fixed |
+| Change a recorded statement balance | `UPDATE bank_statement_balances SET closing_balance = 129000` | bank_statement_balance_fixed |
+| Delete the statement balances | `DELETE FROM bank_statement_balances` | bank_statement_balance_fixed |
+| Reopen the reconciliation with no reason | `UPDATE bank_reconciliations SET reopened_at = '2026-05-01T00:00:00.000Z', reopened_by = 'root', reopen_reason = '' WHERE reopened_at IS NULL` | reconciliation_fixed |
 
 ## Back up the database
 

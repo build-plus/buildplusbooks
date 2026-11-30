@@ -68,6 +68,16 @@ import {
 	reopenPeriodSchema,
 } from './close'
 import { importBankCsv, importBankCsvSchema } from './csv'
+import {
+	listReconciliations,
+	listReconciliationsSchema,
+	reconcileAccount,
+	reconcileAccountSchema,
+	recordStatementBalance,
+	recordStatementBalanceSchema,
+	reopenReconciliation,
+	reopenReconciliationSchema,
+} from './reconcile'
 import { balanceSheetReportSchema, getBalanceSheetReport, getProfitAndLossReport, profitAndLossReportSchema } from './reports'
 import { changesOf, listChanges, listChangesSchema } from './changes'
 import {
@@ -118,6 +128,7 @@ const agentInstructions = [
 	'Call get_my_access to read your role and get_books_config to read the Books. Amounts are signed integer strings in minor units. Debits are positive.',
 	'Correct a posted entry with reverse_journal_entry. No tool deletes a posted entry or edits its accounts, amounts, dates, or sources. recode_journal_entry changes its coding and records each change.',
 	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
+	'Before a close, reconcile each account marked reconcile through the period end with record_statement_balance and reconcile_account.',
 	'The Worker serves the full agent skill at /skill.md.',
 	`This deployment runs version ${VERSION}. get_books_config returns it with the address of the latest published release; when a later release exists, tell the owner of the Books.`,
 ].join(' ')
@@ -328,7 +339,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
 	}))
-	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, and postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change). Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
+	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, and postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change). Account classes are fixed after posting. Set reconcile on a bank or card account to require a current reconciliation before each close; an account that leaves out reconcile keeps its value.', configureBooksSchema, (args) => configureBooks(db, args))
 	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => {
 		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
 		const sources = [args.source, ...args.lines.map((line) => line.source)]
@@ -382,8 +393,17 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	}, false)
 	tool('viewer', 'list_changes', 'List the change records of Contacts, Invoices, Bills, the Books settings and chart, and accounting scenarios, latest first. Each record names the grant, the time, the action, and the old and new values of the fields that changed. Filter by entityType, entityId, grantId, and an inclusive UTC date range. Use the returned cursor for the next page. Postings are in the Journal.', listChangesSchema, (args) => listChanges(db, args))
 	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing.', closeStatusSchema, (args) => getCloseStatus(db, args))
-	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true.', closePeriodSchema, (args) => closePeriod(db, args))
+	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true. Reconcile each account marked reconcile through periodEnd first.', closePeriodSchema, (args) => closePeriod(db, args))
 	tool('accountant', 'reopen_period', 'Reopen the latest closed period with a reason. The close record stays for review.', reopenPeriodSchema, (args) => reopenPeriod(db, args))
+	tool('bookkeeper', 'record_statement_balance', 'Record the closing balance of a bank or card statement on its statement date, and optionally its opening balance at the start of periodStart. Balances are integer strings in minor units with the sign of the Ledger: debit positive, so a card balance owed is negative. A record is permanent. To correct a value, record it again: the latest record of a date counts, and the reconciliation warns of the change.', recordStatementBalanceSchema, (args) => recordStatementBalance(db, args))
+	tool('viewer', 'reconcile_account', 'Reconcile a bank or card account through a statement date. Returns the ledger balance, the statement balance, the difference and each part of it: outstanding journal lines with no statement row, statement rows with no journal line, statement rows missing from the import, and an opening difference. Exceptions stop the reconciliation. Warnings show a possible duplicate, a possible wrong match, or a changed statement balance. Writes nothing unless complete is true, which stores the reconciliation and needs the role bookkeeper. A warning needs acceptWarnings.', reconcileAccountSchema, (args) => {
+		if (args.complete && !hasRole(actor, 'bookkeeper')) {
+			throw new LedgerError('Completing a reconciliation needs the role bookkeeper or a higher role.', 403)
+		}
+		return reconcileAccount(db, args)
+	}, false)
+	tool('accountant', 'reopen_reconciliation', 'Reopen the latest completed reconciliation of an account with a reason. The record stays for review. A reconciliation in a closed period reopens after the period reopens.', reopenReconciliationSchema, (args) => reopenReconciliation(db, args))
+	tool('viewer', 'list_reconciliations', 'Read the accounts marked to reconcile with the date each is reconciled through and whether that reconciliation is stale, and the reconciliations and statement balances, latest first.', listReconciliationsSchema, (args) => listReconciliations(db, args))
 	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
 	tool('owner', 'grant_access', 'Grant a role to a person or an agent. The result shows the token of the grant once.', grantAccessSchema, (args) => grantAccess(db, args))
 	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records.', revokeAccessSchema, (args) => revokeAccess(db, args))

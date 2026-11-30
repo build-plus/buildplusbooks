@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, reportTotals } from './core'
+import { unreconciledAccountsSql } from './reconcile'
 
 /**
  * The close of a period of the Books. A close locks the Journal through its
@@ -23,12 +24,15 @@ export const reopenPeriodSchema = z.object({ periodEnd: date, reason: text })
 const checkSchema = z.object({
 	check: z.enum([
 		'journal_balances', 'draft_invoices', 'draft_bills', 'receivables_match_invoices', 'payables_match_bills',
+		'bank_accounts_reconciled',
 	]),
 	passed: z.boolean(),
 	/** The number of items that wait. */
 	count: z.number().int(),
 	/** The amount that waits, in minor units. */
 	amount: z.string(),
+	/** The accounts that fail the check. */
+	accountIds: z.array(z.string()).optional(),
 })
 const snapshotSchema = z.object({
 	currency: z.string(),
@@ -113,10 +117,11 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 						UNION SELECT receivable_account_id FROM invoices WHERE receivable_account_id IS NOT NULL
 					)
 					AND NOT (line.source_type IS 'invoice' AND line.source_id IN (SELECT id FROM invoices))
-			) AS unlinkedReceivables
+			) AS unlinkedReceivables,
+			(${unreconciledAccountsSql}) AS unreconciledAccounts
 	`).bind(periodEnd, periodStart).first<{
 		entryCount: number; periodEntryCount: number; draftInvoices: number; draftBills: number
-		unlinkedReceivables: string; unlinkedPayables: string
+		unlinkedReceivables: string; unlinkedPayables: string; unreconciledAccounts: string
 	}>()
 	if (!counts) throw new Error('The close review query returned no data.')
 	const [sheet, period] = await Promise.all([
@@ -128,6 +133,9 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 	const unlinked = (value: string) => z.tuple([z.number().int(), z.string()]).parse(JSON.parse(value))
 	const [unlinkedCount, unlinkedAmount] = unlinked(counts.unlinkedReceivables)
 	const [unlinkedBillCount, unlinkedBillAmount] = unlinked(counts.unlinkedPayables)
+	// Each account marked to reconcile needs a current reconciliation on or after the period end.
+	const unreconciled = z.array(z.object({ accountId: z.string(), balance: z.string() }))
+		.parse(JSON.parse(counts.unreconciledAccounts))
 	const checks: z.infer<typeof checkSchema>[] = [
 		{ check: 'journal_balances', passed: difference === 0n, count: 0, amount: difference.toString() },
 		{ check: 'draft_invoices', passed: counts.draftInvoices === 0, count: counts.draftInvoices, amount: '0' },
@@ -143,6 +151,14 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 			passed: unlinkedBillAmount === '0',
 			count: unlinkedBillAmount === '0' ? 0 : unlinkedBillCount,
 			amount: unlinkedBillAmount,
+		},
+		{
+			check: 'bank_accounts_reconciled',
+			passed: unreconciled.length === 0,
+			count: unreconciled.length,
+			// The ledger balance at the period end of the accounts with no current reconciliation.
+			amount: unreconciled.reduce((sum, { balance }) => sum + BigInt(balance), 0n).toString(),
+			accountIds: unreconciled.map(({ accountId }) => accountId),
 		},
 	]
 	const snapshot: z.infer<typeof snapshotSchema> = {
