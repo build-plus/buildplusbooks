@@ -1,0 +1,297 @@
+import { z } from 'zod'
+import { currentActor } from './actor'
+import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, reportTotals } from './core'
+
+/**
+ * The close of a period of the Books. A close locks the Journal through its
+ * period end: no Journal Entry posts on or before that date. An event that
+ * arrives later posts in the open period. The database enforces the lock.
+ * See migrations/0001_schema.sql.
+ */
+
+const date = z.iso.date()
+const text = z.string().trim().min(1).max(2000)
+
+export const closeStatusSchema = z.object({ periodEnd: date.optional() })
+export const closePeriodSchema = z.object({
+	periodEnd: date,
+	note: text.optional(),
+	acceptFailedChecks: z.boolean().optional(),
+})
+export const reopenPeriodSchema = z.object({ periodEnd: date, reason: text })
+
+const checkSchema = z.object({
+	check: z.enum([
+		'journal_balances', 'draft_invoices', 'draft_bills', 'receivables_match_invoices', 'payables_match_bills',
+	]),
+	passed: z.boolean(),
+	/** The number of items that wait. */
+	count: z.number().int(),
+	/** The amount that waits, in minor units. */
+	amount: z.string(),
+})
+const snapshotSchema = z.object({
+	currency: z.string(),
+	periodStart: date.nullable(),
+	periodEnd: date,
+	entryCount: z.number().int(),
+	periodEntryCount: z.number().int(),
+	assets: z.string(),
+	liabilities: z.string(),
+	equity: z.string(),
+	revenue: z.string(),
+	expenses: z.string(),
+	netProfit: z.string(),
+})
+
+type CloseRow = {
+	id: string
+	periodEnd: string
+	closedAt: string
+	closedBy: string
+	closedByName: string
+	note: string | null
+	checks: string
+	snapshot: string
+	reopenedAt: string | null
+	reopenedBy: string | null
+	reopenedByName: string | null
+	reopenReason: string | null
+}
+
+const closeSelect = `
+	SELECT id, period_end AS periodEnd, closed_at AS closedAt, closed_by AS closedBy,
+		(SELECT name FROM access_grants WHERE id = closed_by) AS closedByName, note, checks, snapshot,
+		reopened_at AS reopenedAt, reopened_by AS reopenedBy,
+		(SELECT name FROM access_grants WHERE id = reopened_by) AS reopenedByName, reopen_reason AS reopenReason
+	FROM period_closes
+`
+
+function readClose({ checks, snapshot, ...row }: CloseRow) {
+	return {
+		...row,
+		checks: z.array(checkSchema).parse(JSON.parse(checks)),
+		snapshot: snapshotSchema.parse(JSON.parse(snapshot)),
+	}
+}
+
+function nextDay(day: string) {
+	const next = new Date(day + 'T00:00:00.000Z')
+	next.setUTCDate(next.getUTCDate() + 1)
+	return next.toISOString().slice(0, 10)
+}
+
+/**
+ * The checks and totals of a close through `periodEnd`. The period starts on
+ * the day after the closed-through date. The snapshot holds the Balance Sheet
+ * totals at the period end and the profit of the period.
+ */
+async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: string | null) {
+	const periodStart = closedThrough ? nextDay(closedThrough) : null
+	// Read the entry count first. The close writes only when the count is the same.
+	const counts = await db.prepare(`
+		SELECT
+			(SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?1) AS entryCount,
+			(SELECT COUNT(*) FROM journal_entries
+				WHERE posted = 1 AND posting_date <= ?1 AND (?2 IS NULL OR posting_date >= ?2)) AS periodEntryCount,
+			(SELECT COUNT(*) FROM invoices WHERE status = 'draft' AND issue_date <= ?1) AS draftInvoices,
+			(SELECT COUNT(*) FROM bills WHERE status = 'draft' AND bill_date <= ?1) AS draftBills,
+			(SELECT json_array(COUNT(*), CAST(COALESCE(SUM(line.amount), 0) AS TEXT))
+				FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+				WHERE entry.posted = 1 AND entry.posting_date <= ?1
+					AND line.account_id IN (
+						SELECT payable_account_id FROM books WHERE payable_account_id IS NOT NULL
+						UNION SELECT payable_account_id FROM bills WHERE payable_account_id IS NOT NULL
+					)
+					AND NOT (line.source_type IS 'bill' AND line.source_id IN (SELECT id FROM bills))
+			) AS unlinkedPayables,
+			(SELECT json_array(COUNT(*), CAST(COALESCE(SUM(line.amount), 0) AS TEXT))
+				FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+				WHERE entry.posted = 1 AND entry.posting_date <= ?1
+					AND line.account_id IN (
+						SELECT receivable_account_id FROM books WHERE receivable_account_id IS NOT NULL
+						UNION SELECT receivable_account_id FROM invoices WHERE receivable_account_id IS NOT NULL
+					)
+					AND NOT (line.source_type IS 'invoice' AND line.source_id IN (SELECT id FROM invoices))
+			) AS unlinkedReceivables
+	`).bind(periodEnd, periodStart).first<{
+		entryCount: number; periodEntryCount: number; draftInvoices: number; draftBills: number
+		unlinkedReceivables: string; unlinkedPayables: string
+	}>()
+	if (!counts) throw new Error('The close review query returned no data.')
+	const [sheet, period] = await Promise.all([
+		reportTotals(db, null, periodEnd, false),
+		reportTotals(db, periodStart, periodEnd, true),
+	])
+	const { asset, liability, equity, revenue, expense } = sheet.totals
+	const difference = asset + liability + equity + revenue + expense
+	const unlinked = (value: string) => z.tuple([z.number().int(), z.string()]).parse(JSON.parse(value))
+	const [unlinkedCount, unlinkedAmount] = unlinked(counts.unlinkedReceivables)
+	const [unlinkedBillCount, unlinkedBillAmount] = unlinked(counts.unlinkedPayables)
+	const checks: z.infer<typeof checkSchema>[] = [
+		{ check: 'journal_balances', passed: difference === 0n, count: 0, amount: difference.toString() },
+		{ check: 'draft_invoices', passed: counts.draftInvoices === 0, count: counts.draftInvoices, amount: '0' },
+		{ check: 'draft_bills', passed: counts.draftBills === 0, count: counts.draftBills, amount: '0' },
+		{
+			check: 'receivables_match_invoices',
+			passed: unlinkedAmount === '0',
+			count: unlinkedAmount === '0' ? 0 : unlinkedCount,
+			amount: unlinkedAmount,
+		},
+		{
+			check: 'payables_match_bills',
+			passed: unlinkedBillAmount === '0',
+			count: unlinkedBillAmount === '0' ? 0 : unlinkedBillCount,
+			amount: unlinkedBillAmount,
+		},
+	]
+	const snapshot: z.infer<typeof snapshotSchema> = {
+		currency: sheet.currency,
+		periodStart,
+		periodEnd,
+		entryCount: counts.entryCount,
+		periodEntryCount: counts.periodEntryCount,
+		assets: asset.toString(),
+		liabilities: (-liability).toString(),
+		equity: (-equity - revenue - expense).toString(),
+		revenue: (-period.totals.revenue).toString(),
+		expenses: period.totals.expense.toString(),
+		netProfit: (-period.totals.revenue - period.totals.expense).toString(),
+	}
+	return { checks, snapshot }
+}
+
+/** The current day in the time zone of the Books. */
+async function today(db: D1Database) {
+	const books = await currentBooks(db)
+	if (!books) throw new LedgerError('Configure the Books before a close.', 409)
+	return { day: dayIn(books.timeZone), timeZone: books.timeZone }
+}
+
+function notEnded(periodEnd: string, timeZone: string) {
+	return new LedgerError(`The period that ends on ${periodEnd} has not ended. Close it after that date in ${timeZone}.`)
+}
+
+/**
+ * The closed-through date and the close records, latest first. With a
+ * `periodEnd`, it also runs the checks of that close and writes nothing.
+ */
+export async function getCloseStatus(db: D1Database, input: z.infer<typeof closeStatusSchema> = {}) {
+	const [closedThrough, { results }] = await Promise.all([
+		getClosedThrough(db),
+		db.prepare(closeSelect + ' ORDER BY closed_at DESC, id DESC LIMIT 100').all<CloseRow>(),
+	])
+	const status = {
+		closedThrough,
+		openFrom: closedThrough ? nextDay(closedThrough) : null,
+		closes: results.map(readClose),
+	}
+	if (!input.periodEnd) return status
+	if (closedThrough && input.periodEnd <= closedThrough) {
+		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
+	}
+	const review = await reviewPeriod(db, input.periodEnd, closedThrough)
+	return {
+		...status,
+		review: {
+			...review,
+			hasEnded: input.periodEnd < (await today(db)).day,
+			checksPass: review.checks.every(({ passed }) => passed),
+		},
+	}
+}
+
+/**
+ * Closes the Books through `periodEnd`. The period end is after the current
+ * closed-through date and before the current UTC day. A failed check stops
+ * the close unless the caller accepts it. The record keeps the result of each
+ * check and the totals at the close. A second call for the closed-through
+ * date returns its record.
+ */
+export async function closePeriod(db: D1Database, input: z.infer<typeof closePeriodSchema>) {
+	const { periodEnd } = input
+	const active = (id: string | null) => db.prepare(
+		closeSelect + ' WHERE reopened_at IS NULL AND (id = ?1 OR (?1 IS NULL AND period_end = ?2))',
+	).bind(id, periodEnd).first<CloseRow>()
+	const closedThrough = await getClosedThrough(db)
+	if (closedThrough && periodEnd <= closedThrough) {
+		const existing = periodEnd === closedThrough ? await active(null) : null
+		if (existing) return readClose(existing)
+		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
+	}
+	const { day, timeZone } = await today(db)
+	if (periodEnd >= day) throw notEnded(periodEnd, timeZone)
+
+	const { checks, snapshot } = await reviewPeriod(db, periodEnd, closedThrough)
+	const failed = checks.filter(({ passed }) => !passed).map(({ check }) => check)
+	if (failed.length && !input.acceptFailedChecks) {
+		throw new LedgerError(
+			`The period cannot close. These checks failed: ${failed.join(', ')}. Read them with get_close_status. Resolve them or close with acceptFailedChecks.`,
+			409,
+		)
+	}
+	const id = crypto.randomUUID()
+	try {
+		const result = await db.prepare(`
+			INSERT INTO period_closes (id, period_end, closed_at, note, checks, snapshot, closed_by)
+			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?8
+			WHERE (SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?2) = ?7
+		`).bind(
+			id, periodEnd, new Date().toISOString(), input.note ?? null,
+			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id,
+		).run()
+		if (!result.meta.changes) {
+			throw new LedgerError('A Journal Entry posted in the period during the close. Run the close again.', 409)
+		}
+	} catch (error) {
+		if (error instanceof LedgerError) throw error
+		if (error instanceof Error && error.message.includes('period_not_ended')) throw notEnded(periodEnd, timeZone)
+		if (error instanceof Error && error.message.includes('close_actor_invalid')) {
+			throw new LedgerError('Your access cannot close a period.', 403)
+		}
+		if (error instanceof Error && /period_already_closed|period_closes\.period_end/.test(error.message)) {
+			const concurrent = await active(null)
+			if (concurrent) return readClose(concurrent)
+			throw new LedgerError('The Books closed through a later date during this close.', 409)
+		}
+		await databaseError(db, error)
+	}
+	const record = await active(id)
+	if (!record) throw new Error('The close record is missing after the close.')
+	return readClose(record)
+}
+
+/**
+ * Reopens the latest closed period. The close record stays with the time and
+ * reason of the reopen. The closed-through date returns to the close before
+ * it. The next close writes a new record.
+ */
+export async function reopenPeriod(db: D1Database, input: z.infer<typeof reopenPeriodSchema>) {
+	const closedThrough = await getClosedThrough(db)
+	if (!closedThrough) throw new LedgerError('The Books have no closed period.', 409)
+	if (input.periodEnd !== closedThrough) {
+		throw new LedgerError(`Only the latest closed period can reopen. The Books are closed through ${closedThrough}.`, 409)
+	}
+	const record = await db.prepare(closeSelect + ' WHERE period_end = ? AND reopened_at IS NULL')
+		.bind(closedThrough).first<CloseRow>()
+	if (!record) throw new Error('The close record of the closed-through date is missing.')
+	const reopenedAt = new Date().toISOString()
+	try {
+		const result = await db.prepare(`
+			UPDATE period_closes SET reopened_at = ?, reopen_reason = ?, reopened_by = ? WHERE id = ? AND reopened_at IS NULL
+		`).bind(reopenedAt, input.reason, currentActor().id, record.id).run()
+		if (!result.meta.changes) throw new LedgerError('This period is no longer the latest closed period.', 409)
+	} catch (error) {
+		if (error instanceof Error && error.message.includes('period_close_fixed')) {
+			throw new LedgerError('This period is no longer the latest closed period.', 409)
+		}
+		throw error
+	}
+	return {
+		closedThrough: await getClosedThrough(db),
+		reopened: readClose({
+			...record, reopenedAt, reopenReason: input.reason,
+			reopenedBy: currentActor().id, reopenedByName: currentActor().name,
+		}),
+	}
+}

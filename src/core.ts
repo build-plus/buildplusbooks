@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { currentActor } from "./actor";
 
 export class LedgerError extends Error {
   constructor(message: string, public readonly status = 400) {
@@ -19,6 +20,33 @@ const source = z.object({
   type: z.string().max(64).regex(/^[a-z][a-z0-9_-]*$/),
   id: identifier,
 });
+
+const shortText = z.string().trim().min(1).max(200);
+export const postalAddress = z.strictObject({
+  line1: shortText,
+  line2: shortText.optional(),
+  city: shortText.optional(),
+  region: shortText.optional(),
+  postalCode: shortText.optional(),
+  country: z.string().regex(/^[A-Z]{2}$/),
+});
+/** The details of the business that a customer Invoice shows for its seller. */
+const businessSchema = z.strictObject({
+  legalName: shortText.optional(),
+  email: z.email().max(254).optional(),
+  phone: z.string().trim().min(1).max(50).optional(),
+  address: postalAddress.optional(),
+  taxRegistrationNumber: z.string().trim().min(1).max(100).optional(),
+});
+const timeZone = z.string().min(1).max(64).refine((zone) => {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}, "Use an IANA time zone such as America/New_York.");
+const fiscalYearStartMonth = z.number().int().min(1).max(12);
 
 const accountSchema = z.object({
   id: identifier,
@@ -44,6 +72,11 @@ export const configureBooksSchema = z.object({
   currencyScale: currencyScale.optional(),
   receivableAccountId: identifier.nullable().optional(),
   taxPayableAccountId: identifier.nullable().optional(),
+  payableAccountId: identifier.nullable().optional(),
+  customerCreditAccountId: identifier.nullable().optional(),
+  timeZone: timeZone.optional(),
+  fiscalYearStartMonth: fiscalYearStartMonth.optional(),
+  business: businessSchema.optional(),
   accounts: z.array(accountSchema).max(250).optional(),
   dimensions: z.array(dimensionSchema).max(50).optional(),
   requiredCoding: z.array(codingRuleSchema).max(250).optional(),
@@ -100,10 +133,16 @@ const booksSchema = z.object({
   currencyScale,
   receivableAccountId: identifier.nullable(),
   taxPayableAccountId: identifier.nullable(),
+  payableAccountId: identifier.nullable(),
+  customerCreditAccountId: identifier.nullable(),
+  timeZone,
+  fiscalYearStartMonth,
+  business: businessSchema,
 });
-type Books = z.infer<typeof booksSchema>;
+export type Books = z.infer<typeof booksSchema>;
 type BooksConfig = {
   books: Books | null;
+  closedThrough: string | null;
   accounts: z.infer<typeof accountSchema>[];
   dimensions: z.infer<typeof dimensionSchema>[];
   requiredCoding: z.infer<typeof codingRuleSchema>[];
@@ -112,23 +151,45 @@ type BooksInput = z.infer<typeof configureBooksSchema>;
 type JournalInput = z.infer<typeof postJournalEntrySchema>;
 type JournalListInput = z.infer<typeof listJournalEntriesSchema>;
 
-const booksSelect = `
-  SELECT name, currency, currency_scale AS currencyScale,
-    receivable_account_id AS receivableAccountId, tax_payable_account_id AS taxPayableAccountId
-  FROM books WHERE id = 1
+const booksJson = `
+  SELECT json_object(
+    'name', name, 'currency', currency, 'currencyScale', currency_scale,
+    'receivableAccountId', receivable_account_id, 'taxPayableAccountId', tax_payable_account_id,
+    'payableAccountId', payable_account_id, 'customerCreditAccountId', customer_credit_account_id,
+    'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business)
+  ) FROM books WHERE id = 1
 `;
 
-async function currentBooks(db: D1Database) {
-  return db.prepare(booksSelect).first<Books>();
+export async function currentBooks(db: D1Database) {
+  const row = await db.prepare(`SELECT (${booksJson}) AS books`).first<{ books: string | null }>();
+  return row?.books ? booksSchema.parse(JSON.parse(row.books)) : null;
+}
+
+/** The current day in a time zone, as `YYYY-MM-DD`. */
+export function dayIn(zone: string, now = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" })
+    .format(now);
+}
+
+/** The first day of the fiscal year of `day`, for a fiscal year that starts in `startMonth`. */
+export function fiscalYearStart(day: string, startMonth: number) {
+  const year = Number(day.slice(0, 4)) - (Number(day.slice(5, 7)) < startMonth ? 1 : 0);
+  return `${String(year).padStart(4, "0")}-${String(startMonth).padStart(2, "0")}-01`;
+}
+
+const closedThroughSelect = "SELECT MAX(period_end) FROM period_closes WHERE reopened_at IS NULL";
+
+/** The last day of the latest closed period, or null when no period is closed. */
+export async function getClosedThrough(db: D1Database) {
+  const row = await db.prepare(`SELECT (${closedThroughSelect}) AS closedThrough`)
+    .first<{ closedThrough: string | null }>();
+  return row?.closedThrough ?? null;
 }
 
 export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
   const snapshot = await db.prepare(`
     SELECT
-      (SELECT json_object(
-        'name', name, 'currency', currency, 'currencyScale', currencyScale,
-        'receivableAccountId', receivableAccountId, 'taxPayableAccountId', taxPayableAccountId
-      ) FROM (${booksSelect})) AS books,
+      (${booksJson}) AS books,
       (SELECT json_group_array(json_object(
         'id', id, 'name', name, 'normalBalance', normal_balance,
         'classification', classification, 'description', description
@@ -141,12 +202,16 @@ export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
         )
       )) FROM (SELECT * FROM dimensions ORDER BY name COLLATE NOCASE, id) AS dimension) AS dimensions,
       (SELECT json_group_array(json_object('accountId', account_id, 'dimensionId', dimension_id))
-       FROM account_required_dimensions) AS requiredCoding
-  `).first<{ books: string | null; accounts: string; dimensions: string; requiredCoding: string }>();
+       FROM account_required_dimensions) AS requiredCoding,
+      (${closedThroughSelect}) AS closedThrough
+  `).first<{
+    books: string | null; accounts: string; dimensions: string; requiredCoding: string; closedThrough: string | null;
+  }>();
 
   if (!snapshot) throw new Error("The Books configuration query returned no data.");
   return {
     books: snapshot.books === null ? null : booksSchema.parse(JSON.parse(snapshot.books)),
+    closedThrough: snapshot.closedThrough,
     accounts: z.array(accountSchema).parse(JSON.parse(snapshot.accounts)),
     dimensions: z.array(dimensionSchema.extend({ values: z.array(codingValue) })).parse(JSON.parse(snapshot.dimensions)),
     requiredCoding: z.array(codingRuleSchema).parse(JSON.parse(snapshot.requiredCoding)),
@@ -154,17 +219,34 @@ export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
 }
 
 const knownDatabaseErrors = [
-  ["Use an Asset account for receivables", "Use an Asset account for receivables and a Liability account for tax payable.", 400],
+  ["NOT NULL constraint failed: bank_import_rows.journal_line_id", "A possible match is now available. Preview the statement again.", 409],
+  ["bank_import_line_unavailable", "This Journal Line can no longer match the statement row. Preview the file again.", 409],
+  ["bank_import_access_denied", "Your access cannot link a statement row.", 403],
+  ["bank_import_fixed", "A statement row is fixed after it links to the Journal.", 409],
+  ["bank_import_correction_conflict", "The previous bank posting has changed. Preview the file again.", 409],
+  ["UNIQUE constraint failed: bank_import_rows.", "This statement row, transaction, or Journal Line already has an import. Preview the file again.", 409],
+  ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
+  ["books_account_class", "Use an Asset account for receivables and Liability accounts for tax payable, payables, and customer credits.", 400],
+  ["journal_actor_invalid", "Your access cannot post to the Journal.", 403],
   ["The Books currency and scale stay fixed", "The Books currency and scale stay fixed after the first posting.", 409],
   ["This Ledger Account class is in use", "This Ledger Account class is in use.", 409],
   ["Configure the Books before posting", "Configure the Books before posting.", 409],
   ["missing required coding", "A Journal Line is missing required coding.", 400],
   ["A reversal must offset every line", "A reversal must offset every line in the original Journal Entry.", 409],
+  ["journal_date_invalid", "Use a real calendar date in YYYY-MM-DD form.", 400],
+  ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
   ["FOREIGN KEY constraint failed", "An account, contact, or coding value does not exist.", 400],
 ] satisfies [string, string, number][];
 
-function databaseError(error: unknown): never {
+export async function databaseError(db: D1Database, error: unknown): Promise<never> {
   if (error instanceof Error) {
+    if (error.message.includes("books_closed")) {
+      const closedThrough = await getClosedThrough(db);
+      throw new LedgerError(
+        `The Books are closed through ${closedThrough ?? "a later date"}. Use a later posting date. Keep the original date as the event date.`,
+        409,
+      );
+    }
     const match = knownDatabaseErrors.find(([fragment]) => error.message.includes(fragment));
     if (match) throw new LedgerError(match[1], match[2]);
   }
@@ -223,28 +305,35 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     `).bind(JSON.stringify(config.requiredCoding)));
   }
 
+  const setting = <Value>(next: Value | undefined, current: Value | undefined, initial: Value) =>
+    next !== undefined ? next : current !== undefined ? current : initial;
   statements.push(db.prepare(`
-    INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id)
-    VALUES (1, ?, ?, ?, ?, ?)
+    INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
+      payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      name = CASE WHEN ? THEN excluded.name ELSE books.name END,
-      currency = CASE WHEN ? THEN excluded.currency ELSE books.currency END,
-      currency_scale = CASE WHEN ? THEN excluded.currency_scale ELSE books.currency_scale END,
-      receivable_account_id = CASE WHEN ? THEN excluded.receivable_account_id ELSE books.receivable_account_id END,
-      tax_payable_account_id = CASE WHEN ? THEN excluded.tax_payable_account_id ELSE books.tax_payable_account_id END
+      name = excluded.name, currency = excluded.currency, currency_scale = excluded.currency_scale,
+      receivable_account_id = excluded.receivable_account_id,
+      tax_payable_account_id = excluded.tax_payable_account_id,
+      payable_account_id = excluded.payable_account_id,
+      customer_credit_account_id = excluded.customer_credit_account_id,
+      time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
+      business = excluded.business
   `).bind(
     name, currency, scale,
-    config.receivableAccountId === undefined ? (existing?.receivableAccountId ?? null) : config.receivableAccountId,
-    config.taxPayableAccountId === undefined ? (existing?.taxPayableAccountId ?? null) : config.taxPayableAccountId,
-    Number(config.name !== undefined), Number(config.currency !== undefined),
-    Number(config.currencyScale !== undefined || config.currency !== undefined),
-    Number(config.receivableAccountId !== undefined), Number(config.taxPayableAccountId !== undefined),
+    setting(config.receivableAccountId, existing?.receivableAccountId, null),
+    setting(config.taxPayableAccountId, existing?.taxPayableAccountId, null),
+    setting(config.payableAccountId, existing?.payableAccountId, null),
+    setting(config.customerCreditAccountId, existing?.customerCreditAccountId, null),
+    setting(config.timeZone, existing?.timeZone, "UTC"),
+    setting(config.fiscalYearStartMonth, existing?.fiscalYearStartMonth, 1),
+    JSON.stringify(setting(config.business, existing?.business, {})),
   ));
 
   try {
     await db.batch(statements);
   } catch (error) {
-    databaseError(error);
+    await databaseError(db, error);
   }
   return getBooksConfig(db);
 }
@@ -292,39 +381,12 @@ async function post(
   reversesEntryId: string | null,
   options: PostOptions = {},
 ) {
-  if (input.lines.reduce((sum, line) => sum + BigInt(line.amount), 0n) !== 0n) {
-    throw new LedgerError("A Journal Entry requires at least two nonzero lines that sum to zero.");
-  }
-
+  checkJournalBalance(input);
   const hash = await requestHash(input, reversesEntryId);
   const retry = await existingEntry(db, input.idempotencyKey, hash);
   if (retry) return retry;
 
-  const id = crypto.randomUUID();
-  const statements = [db.prepare(`
-    INSERT INTO journal_entries (id, posting_date, event_date, memo, idempotency_key, request_hash,
-      recorded_at, source_type, source_id, contact_id, reverses_entry_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).bind(id, input.postingDate, input.eventDate ?? null, input.memo ?? null, input.idempotencyKey, hash,
-    new Date().toISOString(), input.source?.type ?? null, input.source?.id ?? null, input.contactId ?? null,
-    reversesEntryId)];
-
-  const lines = JSON.stringify(input.lines.map((line) => ({ ...line, id: crypto.randomUUID() })));
-  statements.push(db.prepare(`
-      INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id)
-      SELECT json_extract(value, '$.id'), ?, CAST(key AS INTEGER) + 1, json_extract(value, '$.accountId'),
-        CAST(json_extract(value, '$.amount') AS INTEGER), json_extract(value, '$.source.type'),
-        json_extract(value, '$.source.id')
-      FROM json_each(?)
-    `).bind(id, lines));
-  statements.push(db.prepare(`
-    INSERT INTO journal_line_coding (line_id, dimension_id, value)
-    SELECT json_extract(line.value, '$.id'), code.key, code.value
-    FROM json_each(?) AS line JOIN json_each(line.value, '$.coding') AS code
-  `).bind(lines));
-  statements.push(db.prepare("UPDATE journal_entries SET posted = 1 WHERE id = ?").bind(id));
-  statements.push(...(options.after?.(id) ?? []));
-
+  const { id, statements } = journalPostStatements(db, input, reversesEntryId, hash, options);
   try {
     await db.batch(statements);
   } catch (error) {
@@ -336,18 +398,97 @@ async function post(
       `).bind(reversesEntryId).first<{ id: string }>();
       if (reversal) throw new LedgerError("This Journal Entry already has a reversal.", 409);
     }
-    databaseError(error);
+    await databaseError(db, error);
   }
 
   return getJournalEntry(db, id);
 }
 
-export async function reverseJournalEntry(db: D1Database, input: z.infer<typeof reverseJournalEntrySchema>) {
+function checkJournalBalance(input: JournalInput) {
+  if (input.lines.reduce((sum, line) => sum + BigInt(line.amount), 0n) !== 0n) {
+    throw new LedgerError("A Journal Entry requires at least two nonzero lines that sum to zero.");
+  }
+}
+
+function journalPostStatements(
+  db: D1Database,
+  input: JournalInput,
+  reversesEntryId: string | null,
+  hash: string,
+  options: PostOptions = {},
+) {
+  const id = crypto.randomUUID();
+  const statements = [db.prepare(`
+    INSERT INTO journal_entries (id, posting_date, event_date, memo, idempotency_key, request_hash,
+      recorded_at, source_type, source_id, contact_id, reverses_entry_id, posted_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(id, input.postingDate, input.eventDate ?? null, input.memo ?? null, input.idempotencyKey, hash,
+    new Date().toISOString(), input.source?.type ?? null, input.source?.id ?? null, input.contactId ?? null,
+    reversesEntryId, currentActor().id)];
+
+  const lines = JSON.stringify(input.lines.map((line) => ({ ...line, id: crypto.randomUUID() })));
+  statements.push(db.prepare(`
+      INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id)
+      SELECT json_extract(value, '$.id'), ?, CAST(key AS INTEGER) + 1, json_extract(value, '$.accountId'),
+        CAST(json_extract(value, '$.amount') AS INTEGER),
+        COALESCE(json_extract(value, '$.source.type'), ?), COALESCE(json_extract(value, '$.source.id'), ?)
+      FROM json_each(?)
+    `).bind(id, input.source?.type ?? null, input.source?.id ?? null, lines));
+  statements.push(db.prepare(`
+    INSERT INTO journal_line_coding (line_id, dimension_id, value)
+    SELECT json_extract(line.value, '$.id'), code.key, code.value
+    FROM json_each(?) AS line JOIN json_each(line.value, '$.coding') AS code
+  `).bind(lines));
+  statements.push(db.prepare(`
+    UPDATE journal_entries
+    SET posted = 1, sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM journal_entries WHERE posted = 1)
+    WHERE id = ?
+  `).bind(id));
+  statements.push(...(options.after?.(id) ?? []));
+  return { id, statements };
+}
+
+/**
+ * Posts the equal and opposite entry of a posted entry. The issue entry of an
+ * Invoice and the entry of its void reverse only through the Invoice, so the
+ * status of the Invoice agrees with the Journal. `options.document` is set by
+ * the function that owns that document.
+ */
+export async function reverseJournalEntry(
+  db: D1Database,
+  input: z.infer<typeof reverseJournalEntrySchema>,
+  options: PostOptions & { document?: boolean; memo?: string } = {},
+) {
+  const reversed = await reversalInput(db, input, options);
+  return post(db, reversed, input.entryId, options);
+}
+
+async function reversalInput(
+  db: D1Database,
+  input: z.infer<typeof reverseJournalEntrySchema>,
+  options: { document?: boolean; memo?: string } = {},
+) {
   const original = await getJournalEntry(db, input.entryId);
-  const reversed = postJournalEntrySchema.parse({
+  if (!options.document) {
+    const document = await db.prepare(`
+      SELECT 'Invoice' AS kind, number FROM invoices WHERE journal_entry_id = ?1 OR void_journal_entry_id = ?1
+      UNION ALL
+      SELECT 'Bill', number FROM bills WHERE journal_entry_id = ?1 OR void_journal_entry_id = ?1
+    `).bind(original.id).first<{ kind: string; number: string }>();
+    if (document) {
+      throw new LedgerError(
+        `This entry belongs to ${document.kind} ${document.number}. Use void_${document.kind.toLowerCase()} to reverse the posting of the document. A void document stays void.`,
+        409,
+      );
+    }
+  }
+  if (input.postingDate < original.postingDate) {
+    throw new LedgerError("A reversal posts on or after the date of the original Journal Entry.");
+  }
+  return postJournalEntrySchema.parse({
     postingDate: input.postingDate,
     idempotencyKey: input.idempotencyKey,
-    memo: original.memo ? `Reversal of ${original.memo}`.slice(0, 2000) : "Reversal",
+    memo: options.memo ?? (original.memo ? `Reversal of ${original.memo}`.slice(0, 2000) : "Reversal"),
     source: { type: "reversal", id: original.id },
     contactId: original.contactId ?? undefined,
     lines: original.lines.map((line) => ({
@@ -357,11 +498,41 @@ export async function reverseJournalEntry(db: D1Database, input: z.infer<typeof 
       source: line.source ?? undefined,
     })),
   });
-  return post(db, reversed, original.id);
+}
+
+export async function replaceJournalEntry(
+  db: D1Database,
+  entryId: string,
+  input: JournalInput,
+  options: PostOptions,
+) {
+  checkJournalBalance(input);
+  const hash = await requestHash(input, null);
+  const retry = await existingEntry(db, input.idempotencyKey, hash);
+  if (retry) return retry;
+  const reversal = await reversalInput(db, {
+    entryId,
+    postingDate: input.postingDate,
+    idempotencyKey: 'reverse:' + input.idempotencyKey,
+  });
+  const reverseHash = await requestHash(reversal, entryId);
+  const reversed = journalPostStatements(db, reversal, entryId, reverseHash);
+  const replacement = journalPostStatements(db, input, null, hash, options);
+  try {
+    await db.batch([...reversed.statements, ...replacement.statements]);
+  } catch (error) {
+    const concurrent = await existingEntry(db, input.idempotencyKey, hash);
+    if (concurrent) return concurrent;
+    const previous = await getJournalEntry(db, entryId);
+    if (previous.reversedByEntryId) throw new LedgerError("The previous bank posting has changed. Preview the file again.", 409);
+    await databaseError(db, error);
+  }
+  return getJournalEntry(db, replacement.id);
 }
 
 type JournalEntryRow = {
   id: string;
+  sequence: number;
   postingDate: string;
   eventDate: string | null;
   memo: string | null;
@@ -371,6 +542,8 @@ type JournalEntryRow = {
   contactId: string | null;
   reversesEntryId: string | null;
   reversedByEntryId: string | null;
+  postedById: string;
+  postedByName: string;
 };
 
 type JournalLineRow = {
@@ -385,16 +558,18 @@ type JournalLineRow = {
 
 export async function getJournalEntry(db: D1Database, id: string) {
   const entry = await db.prepare(`
-    SELECT entry.id, entry.posting_date AS postingDate, entry.event_date AS eventDate, entry.memo,
+    SELECT entry.id, entry.sequence, entry.posting_date AS postingDate, entry.event_date AS eventDate, entry.memo,
       entry.recorded_at AS recordedAt, entry.source_type AS sourceType, entry.source_id AS sourceId,
       entry.contact_id AS contactId, entry.reverses_entry_id AS reversesEntryId,
+      entry.posted_by AS postedById,
+      (SELECT name FROM access_grants WHERE id = entry.posted_by) AS postedByName,
       (SELECT reversal.id FROM journal_entries AS reversal
         WHERE reversal.reverses_entry_id = entry.id AND reversal.posted = 1) AS reversedByEntryId
     FROM journal_entries AS entry WHERE entry.id = ? AND entry.posted = 1
   `).bind(id).first<JournalEntryRow>();
 
   if (!entry) throw new LedgerError("Journal Entry not found.", 404);
-  const { sourceType, sourceId, ...header } = entry;
+  const { sourceType, sourceId, postedById, postedByName, ...header } = entry;
   const entrySource = sourceRef(sourceType, sourceId);
   const { results } = await db.prepare(`
     SELECT line.id, account.id AS accountId, account.name AS accountName, CAST(line.amount AS TEXT) AS amount,
@@ -405,8 +580,23 @@ export async function getJournalEntry(db: D1Database, id: string) {
     WHERE line.entry_id = ? ORDER BY line.line_number
   `).bind(id).all<JournalLineRow>();
 
+  const { results: statementRows } = await db.prepare(`
+    SELECT row.bank_date AS bankDate, row.account_id AS accountId,
+      account.name AS accountName, row.amount, row.description,
+      row.row_number AS rowNumber, row.file_fingerprint AS fileFingerprint,
+      row.journal_line_id AS journalLineId, grant.name AS linkedBy
+    FROM bank_import_rows AS row JOIN accounts AS account ON account.id = row.account_id
+    JOIN access_grants AS grant ON grant.id = row.linked_by
+    WHERE row.journal_entry_id = ? ORDER BY row.bank_date, row.source_key
+  `).bind(id).all<{
+    bankDate: string; accountId: string; accountName: string; amount: string; description: string;
+    rowNumber: number; fileFingerprint: string; journalLineId: string; linkedBy: string;
+  }>();
+
   return {
     ...header,
+    statementRows,
+    postedBy: { id: postedById, name: postedByName },
     source: entrySource,
     lines: results.map(({ sourceType: type, sourceId: ref, coding, ...line }) => ({
       ...line,
@@ -418,13 +608,13 @@ export async function getJournalEntry(db: D1Database, id: string) {
 
 const cursorSchema = z.object({
   postingDate: z.iso.date(),
-  entryId: identifier,
+  sequence: z.number().int().positive(),
   accountId: identifier.nullable(),
   from: z.iso.date().nullable(),
   to: z.iso.date().nullable(),
 });
 
-function checkDateRange(from?: string, to?: string) {
+export function checkDateRange(from?: string, to?: string) {
   if (from && to && from > to) throw new LedgerError("The start date must come before or equal the end date.");
 }
 
@@ -443,6 +633,7 @@ function parsePageCursor(input: JournalListInput): z.infer<typeof cursorSchema> 
 
 type JournalHeader = {
   id: string;
+  sequence: number;
   postingDate: string;
   memo: string | null;
   debit: string;
@@ -470,8 +661,8 @@ export async function listJournalEntries(db: D1Database, input: JournalListInput
     params.push(scope.to);
   }
   if (cursor) {
-    conditions.push("(entry.posting_date, entry.id) < (?, ?)");
-    params.push(cursor.postingDate, cursor.entryId);
+    conditions.push("(entry.posting_date, entry.sequence) < (?, ?)");
+    params.push(cursor.postingDate, cursor.sequence);
   }
   if (scope.accountId) {
     conditions.push("EXISTS (SELECT 1 FROM journal_lines WHERE entry_id = entry.id AND account_id = ?)");
@@ -480,23 +671,24 @@ export async function listJournalEntries(db: D1Database, input: JournalListInput
 
   const { results } = await db.prepare(`
     WITH page AS (
-      SELECT entry.id, entry.posting_date, entry.memo FROM journal_entries AS entry
+      SELECT entry.id, entry.sequence, entry.posting_date, entry.memo FROM journal_entries AS entry
       WHERE ${conditions.join(" AND ")}
-      ORDER BY entry.posting_date DESC, entry.id DESC LIMIT ?
+      ORDER BY entry.posting_date DESC, entry.sequence DESC LIMIT ?
     )
-    SELECT page.id, page.posting_date AS postingDate, page.memo,
+    SELECT page.id, page.sequence, page.posting_date AS postingDate, page.memo,
       CAST(SUM(CASE WHEN line.amount > 0 THEN line.amount ELSE 0 END) AS TEXT) AS debit,
       CAST(SUM(CASE WHEN line.amount < 0 THEN -line.amount ELSE 0 END) AS TEXT) AS credit
     FROM page JOIN journal_lines AS line ON line.entry_id = page.id
     WHERE (? IS NULL OR line.account_id = ?)
-    GROUP BY page.id, page.posting_date, page.memo ORDER BY page.posting_date DESC, page.id DESC
+    GROUP BY page.id, page.sequence, page.posting_date, page.memo
+    ORDER BY page.posting_date DESC, page.sequence DESC
   `).bind(...params, limit + 1, scope.accountId, scope.accountId).all<JournalHeader>();
 
   const entries = results.slice(0, limit);
   const last = entries.at(-1);
   const nextCursor = results.length > limit && last
     ? btoa(String.fromCharCode(...new TextEncoder().encode(
-      JSON.stringify({ ...scope, postingDate: last.postingDate, entryId: last.id }),
+      JSON.stringify({ ...scope, postingDate: last.postingDate, sequence: last.sequence }),
     )))
     : null;
   return { entries, nextCursor };
@@ -514,7 +706,7 @@ type TotalRow = {
 
 const totalBase = 1_000_000;
 
-async function reportTotals(db: D1Database, from: string | null, to: string, profitOnly: boolean) {
+export async function reportTotals(db: D1Database, from: string | null, to: string, profitOnly: boolean) {
   const { results } = await db.prepare(`
     WITH totals AS (
       SELECT line.account_id,
@@ -561,15 +753,137 @@ export async function getProfitAndLoss(db: D1Database, { from, to }: z.infer<typ
 }
 
 export async function getBalanceSheet(db: D1Database, { asOf }: z.infer<typeof balanceSheetSchema>) {
-  const { currency, accounts, totals } = await reportTotals(db, null, asOf, false);
+  const [{ currency, accounts, totals }, books] = await Promise.all([
+    reportTotals(db, null, asOf, false),
+    currentBooks(db),
+  ]);
+  // Profit before the fiscal year of the cutoff is retained earnings.
+  const yearStart = fiscalYearStart(asOf, books?.fiscalYearStartMonth ?? 1);
+  const year = await reportTotals(db, yearStart, asOf, true);
   const earnings = -totals.revenue - totals.expense;
+  const currentYearEarnings = -year.totals.revenue - year.totals.expense;
   return {
     currency, asOf,
     accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
     assets: totals.asset.toString(),
     liabilities: (-totals.liability).toString(),
     postedEquity: (-totals.equity).toString(),
+    fiscalYearStart: yearStart,
+    retainedEarnings: (earnings - currentYearEarnings).toString(),
+    currentYearEarnings: currentYearEarnings.toString(),
     earnings: earnings.toString(),
     equity: (-totals.equity + earnings).toString(),
+  };
+}
+
+export const trialBalanceSchema = z.object({ asOf: z.iso.date() });
+
+/** Each account with its balance through `asOf` in the debit or the credit column. The two totals are equal. */
+export async function getTrialBalance(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
+  const { currency, accounts } = await reportTotals(db, null, asOf, false);
+  let totalDebit = 0n;
+  let totalCredit = 0n;
+  const rows = accounts.map(({ accountId, accountName, classification, signedAmount }) => {
+    const signed = BigInt(signedAmount);
+    if (signed > 0n) totalDebit += signed;
+    else totalCredit -= signed;
+    return {
+      accountId, accountName, classification,
+      debit: signed > 0n ? signed.toString() : "0",
+      credit: signed < 0n ? (-signed).toString() : "0",
+    };
+  });
+  return { currency, asOf, accounts: rows, totalDebit: totalDebit.toString(), totalCredit: totalCredit.toString() };
+}
+
+export const accountLedgerSchema = z.object({
+  accountId: identifier,
+  from: z.iso.date().optional(),
+  to: z.iso.date().optional(),
+  cursor: z.string().min(1).max(1000).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+});
+const ledgerCursor = z.object({
+  accountId: identifier,
+  from: z.iso.date().nullable(),
+  to: z.iso.date().nullable(),
+  postingDate: z.iso.date(),
+  sequence: z.number().int().positive(),
+  lineNumber: z.number().int().positive(),
+});
+
+type LedgerLineRow = {
+  lineId: string;
+  entryId: string;
+  sequence: number;
+  lineNumber: number;
+  postingDate: string;
+  memo: string | null;
+  amount: string;
+  sourceType: string | null;
+  sourceId: string | null;
+};
+
+/**
+ * The lines of one account in the order of the Journal, each with the
+ * balance of the account after it. Amounts are signed: a debit is positive.
+ * The opening balance is the balance before the first line of the page.
+ */
+export async function getAccountLedger(db: D1Database, input: z.infer<typeof accountLedgerSchema>) {
+  checkDateRange(input.from, input.to);
+  const scope = { accountId: input.accountId, from: input.from ?? null, to: input.to ?? null };
+  let cursor: z.infer<typeof ledgerCursor> | null = null;
+  if (input.cursor) {
+    try {
+      cursor = ledgerCursor.parse(JSON.parse(decodeURIComponent(atob(input.cursor))));
+    } catch {
+      cursor = null;
+    }
+    if (!cursor || cursor.accountId !== scope.accountId || cursor.from !== scope.from || cursor.to !== scope.to) {
+      throw new LedgerError("The page cursor is invalid for these filters.");
+    }
+  }
+  const account = await db.prepare(`
+    SELECT id, name, normal_balance AS normalBalance, classification FROM accounts WHERE id = ?
+  `).bind(scope.accountId).first<{ id: string; name: string; normalBalance: string; classification: string }>();
+  if (!account) throw new LedgerError("Ledger Account not found.", 404);
+
+  const limit = input.limit ?? 100;
+  const key = "(entry.posting_date, entry.sequence, line.line_number)";
+  const after = cursor ? [cursor.postingDate, cursor.sequence, cursor.lineNumber] : [null, null, null];
+  const lines = "FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id"
+    + " WHERE entry.posted = 1 AND line.account_id = ?1";
+  const [opening, page] = await db.batch<{ balance: string } | LedgerLineRow>([
+    db.prepare(`
+      SELECT CAST(COALESCE(SUM(line.amount), 0) AS TEXT) AS balance ${lines}
+        AND CASE WHEN ?3 IS NULL THEN ?2 IS NOT NULL AND entry.posting_date < ?2 ELSE ${key} <= (?3, ?4, ?5) END
+    `).bind(scope.accountId, scope.from, ...after),
+    db.prepare(`
+      SELECT line.id AS lineId, entry.id AS entryId, entry.sequence, line.line_number AS lineNumber,
+        entry.posting_date AS postingDate, entry.memo, CAST(line.amount AS TEXT) AS amount,
+        line.source_type AS sourceType, line.source_id AS sourceId
+      ${lines} AND (?2 IS NULL OR entry.posting_date >= ?2) AND (?6 IS NULL OR entry.posting_date <= ?6)
+        AND (?3 IS NULL OR ${key} > (?3, ?4, ?5))
+      ORDER BY entry.posting_date, entry.sequence, line.line_number LIMIT ?7
+    `).bind(scope.accountId, scope.from, ...after, scope.to, limit + 1),
+  ]);
+  const openingBalance = BigInt((opening.results[0] as { balance: string }).balance);
+  let balance = openingBalance;
+  const rows = (page.results as LedgerLineRow[]).slice(0, limit).map(({ sourceType, sourceId, ...row }) => {
+    balance += BigInt(row.amount);
+    return { ...row, source: sourceRef(sourceType, sourceId), balance: balance.toString() };
+  });
+  const last = rows.at(-1);
+  return {
+    account,
+    ...scope,
+    openingBalance: openingBalance.toString(),
+    lines: rows,
+    closingBalance: balance.toString(),
+    nextCursor: page.results.length > limit && last
+      ? btoa(encodeURIComponent(JSON.stringify({
+        ...scope, postingDate: last.postingDate, sequence: last.sequence, lineNumber: last.lineNumber,
+      })))
+      : null,
   };
 }
