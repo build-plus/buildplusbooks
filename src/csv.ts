@@ -6,20 +6,24 @@ import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 
 const label = z.string().trim().min(1).max(128)
+/** The text of a statement CSV. */
+export const statementCsvSchema = z.string().min(1).max(150_000)
+/** The columns of a statement CSV. */
+export const statementMappingSchema = z.object({
+	date: label,
+	description: label,
+	transactionId: label.optional(),
+	dateFormat: z.enum(['iso', 'mdy', 'dmy']).optional(),
+	amount: z.discriminatedUnion('kind', [
+		z.object({ kind: z.literal('signed'), column: label, inflowsPositive: z.boolean().optional() }),
+		z.object({ kind: z.literal('separate'), moneyIn: label, moneyOut: label }),
+	]),
+})
 export const importBankCsvSchema = z.object({
 	mode: z.enum(['preview', 'post']),
-	csv: z.string().min(1).max(150_000),
+	csv: statementCsvSchema,
 	accountId: label,
-	mapping: z.object({
-		date: label,
-		description: label,
-		transactionId: label.optional(),
-		dateFormat: z.enum(['iso', 'mdy', 'dmy']).optional(),
-		amount: z.discriminatedUnion('kind', [
-			z.object({ kind: z.literal('signed'), column: label, inflowsPositive: z.boolean().optional() }),
-			z.object({ kind: z.literal('separate'), moneyIn: label, moneyOut: label }),
-		]),
-	}),
+	mapping: statementMappingSchema,
 	rows: z.array(z.object({
 		rowNumber: z.number().int().min(2).max(1001),
 		offsetAccountId: label.optional(),

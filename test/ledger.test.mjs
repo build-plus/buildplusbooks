@@ -1420,7 +1420,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			const result = await reconcile(viewer, more)
 			reconciliation.runs.push({ step, result })
 			if (result.difference !== null) {
-				const parts = Object.values(result.differenceExplained).reduce((sum, amount) => sum + BigInt(amount), 0n)
+				const parts = Object.values(result.differenceExplained).filter((amount) => amount !== null)
+					.reduce((sum, amount) => sum + BigInt(amount), 0n)
 				assert.equal(parts, BigInt(result.difference))
 			}
 			return result
@@ -1431,7 +1432,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const first = await run('After the import with three mistakes')
 		assert.deepEqual([first.status, first.ledgerBalance, first.statementBalance, first.difference], ['not_reconciled', '125000', '115000', '-10000'])
 		assert.deepEqual(first.differenceExplained, {
-			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-9500', statementRowsMissing: '-500', openingDifference: '0',
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-9500', statementRowsNotImported: null, statementRowsMissing: '-500', openingDifference: '0',
 		})
 		assert.deepEqual(codes(first.exceptions), ['statement_rows_missing'])
 		assert.deepEqual(codes(first.warnings), ['possible_wrong_match', 'possible_duplicate'])
@@ -1445,11 +1446,22 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const midMonth = await run('Through April 14, with the daily balance', { through: '2026-04-14' })
 		assert.deepEqual([midMonth.status, midMonth.ledgerBalance, midMonth.difference], ['not_reconciled', '111000', '4500'])
 		assert.deepEqual(midMonth.differenceExplained, {
-			statementRowsWithoutJournalLine: '20000', outstandingJournalLines: '-15500', statementRowsMissing: '0', openingDifference: '0',
+			statementRowsWithoutJournalLine: '20000', outstandingJournalLines: '-15500', statementRowsNotImported: null, statementRowsMissing: '0', openingDifference: '0',
 		})
 		assert.deepEqual(midMonth.statementRowsWithoutJournalLine.map(({ reason, bankDate, lineDate, journalEntryId }) => [reason, bankDate, lineDate, journalEntryId]),
 			[['journal_line_after_through_date', '2026-04-14', '2026-04-18', secondDeposit.id]])
 		assert.deepEqual(codes(midMonth.exceptions), ['statement_rows_without_journal_line'])
+		// With the statement file, the reconciliation names the skipped row.
+		const statementFile = { csv: statement.csv, mapping: statement.mapping }
+		const named = await run('After the import, with the statement file', { statementFile })
+		assert.deepEqual(named.differenceExplained, {
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-9500', statementRowsNotImported: '-500',
+			statementRowsMissing: '0', openingDifference: '0',
+		})
+		assert.deepEqual(codes(named.exceptions), ['statement_rows_not_imported'])
+		assert.deepEqual(named.statementRowsNotImported.map(({ rowNumber, bankDate, description, amount, status }) => [rowNumber, bankDate, description, amount, status]),
+			[[5, '2026-04-30', 'Monthly fee', '-500', 'ready']])
+		assert.deepEqual(named.statementFile.rowsInPeriod, 4)
 		await refuse(viewer, 'The viewer completes the reconciliation', 'reconcile_account',
 			{ accountId: 'operating', through: '2026-04-30', complete: true }, /needs the role bookkeeper/)
 		await refuse(clerk, 'Complete the reconciliation with the fee missing', 'reconcile_account',
@@ -1582,7 +1594,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const mayTwice = await run('Through May 31, with check 1001 imported twice', { through: '2026-05-31' })
 		assert.deepEqual([mayTwice.status, mayTwice.ledgerBalance, mayTwice.difference], ['not_reconciled', '122900', '-14000'])
 		assert.deepEqual(mayTwice.differenceExplained, {
-			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-20000', statementRowsMissing: '6000', openingDifference: '0',
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-20000', statementRowsNotImported: null, statementRowsMissing: '6000', openingDifference: '0',
 		})
 		assert.deepEqual(codes(mayTwice.exceptions), ['statement_rows_missing'])
 		assert.deepEqual(codes(mayTwice.warnings), ['duplicate_statement_rows'])
@@ -1624,6 +1636,46 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const bankCheckAt = async (periodEnd) => (await call('get_close_status', { periodEnd })).review.checks
 			.find(({ check: name }) => name === 'bank_accounts_reconciled').passed
 		assert.deepEqual([await bankCheckAt('2026-04-30'), await bankCheckAt('2026-05-31')], [true, false])
+
+		// The totals can hide a skipped row. The agent skips the interest of June 30 and imports the refund of
+		// June 15 twice, the second time from an export with another description.
+		await call('configure_books', { accounts: [account('savings', 'Savings Account', 'asset', 'debit')] })
+		const savingsMapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+		const savingsCsv = 'Date,Details,Amount\n2026-06-01,Transfer in,500.00\n2026-06-15,Refund,2.00\n2026-06-30,Interest,2.00'
+		const savingsRows = await clerk.call('import_bank_csv', {
+			accountId: 'savings', mapping: savingsMapping, csv: savingsCsv, mode: 'post',
+			rows: [{ rowNumber: 2, offsetAccountId: 'capital' }, { rowNumber: 3, offsetAccountId: 'supplies', coding }],
+		})
+		assert.deepEqual(savingsRows.rows.map(({ status }) => status), ['posted', 'posted'])
+		const appRefund = await clerk.call('import_bank_csv', {
+			accountId: 'savings', mapping: savingsMapping, csv: 'Date,Details,Amount\n2026-06-15,REFUND 123,2.00', mode: 'post',
+			rows: [{ rowNumber: 2, offsetAccountId: 'supplies', coding }],
+		})
+		assert.equal(appRefund.rows[0].status, 'posted')
+		await clerk.call('record_statement_balance', {
+			accountId: 'savings', statementDate: '2026-06-30', closingBalance: '50400', periodStart: '2026-06-01', openingBalance: '0',
+		})
+		const totalsOnly = await run('Savings through June 30, with the totals alone', { accountId: 'savings', through: '2026-06-30' })
+		assert.deepEqual([totalsOnly.status, totalsOnly.difference, codes(totalsOnly.exceptions), codes(totalsOnly.warnings)],
+			['reconciled', '0', [], []])
+		// The CLI sends the statement file. The viewer can run it, and it names the skipped row.
+		const savingsCsvPath = join(storage, 'savings.csv')
+		const savingsOptionsPath = join(storage, 'savings-options.json')
+		await writeFile(savingsCsvPath, savingsCsv)
+		await writeFile(savingsOptionsPath, JSON.stringify({ accountId: 'savings', through: '2026-06-30', mapping: savingsMapping }))
+		const cli = spawnSync(process.execPath, ['./scripts/reconcile-bank.mjs', savingsCsvPath, savingsOptionsPath], {
+			env: { ...localEnv, LEDGER_URL: url, LEDGER_AGENT_TOKEN: access.viewer.token }, encoding: 'utf8', timeout: 15_000,
+		})
+		assert.equal(cli.status, 2, cli.stderr || String(cli.error))
+		const withFile = JSON.parse(cli.stdout)
+		reconciliation.runs.push({ step: 'Savings through June 30, with the statement file', result: withFile })
+		assert.deepEqual(codes(withFile.exceptions), ['statement_rows_not_imported', 'statement_rows_missing'])
+		assert.deepEqual(withFile.statementRowsNotImported.map(({ rowNumber, bankDate, description, amount, status }) => [rowNumber, bankDate, description, amount, status]),
+			[[4, '2026-06-30', 'Interest', '200', 'ready']])
+		assert.deepEqual(withFile.differenceExplained, {
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '0', statementRowsNotImported: '200',
+			statementRowsMissing: '-200', openingDifference: '0',
+		})
 
 		reconciliation.statementRows = [
 			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
@@ -1669,7 +1721,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
 		assert.equal(journal.nextCursor, null)
-		assert.equal(journal.entries.length, 54)
+		assert.equal(journal.entries.length, 57)
 		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
 		// Each balance comes from the reports of the Worker, with debits positive.
 		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']

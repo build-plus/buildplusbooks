@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } from './core'
+import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv'
 
 /**
  * Bank reconciliation. A statement balance is the balance that a bank or card
@@ -71,7 +72,14 @@ export const reconcileAccountSchema = z.strictObject({
 	complete: z.boolean().optional(),
 	acceptWarnings: z.boolean().optional(),
 	note: text.optional(),
+	/**
+	 * The statement as a CSV, with the mapping of the import. The reconciliation
+	 * lists each row of the statement period that is not imported, by name.
+	 */
+	statementFile: z.strictObject({ csv: statementCsvSchema, mapping: statementMappingSchema }).optional(),
 })
+
+type StatementFile = NonNullable<z.infer<typeof reconcileAccountSchema>['statementFile']>
 
 export const reopenReconciliationSchema = z.strictObject({ accountId: identifier, through: date, reason: text })
 export const listReconciliationsSchema = z.strictObject({ accountId: identifier.optional() })
@@ -423,17 +431,39 @@ const rowColumns = `
 	FROM bank_import_rows AS r JOIN journal_entries AS e ON e.id = r.journal_entry_id
 `
 
-/** The reconciliation of an account through a date. It writes nothing. Its reads come from one snapshot. */
-async function review(db: D1Database, accountId: string, through: string) {
+/**
+ * The reconciliation of an account through a date. It writes nothing. Its
+ * reads, with the preview of the statement file, come from one state of the
+ * Books: when a write lands between them, it reads again.
+ */
+async function review(db: D1Database, accountId: string, through: string, file?: StatementFile) {
 	for (let attempt = 0; attempt < 3; attempt++) {
-		const report = await reviewOnce(db, accountId, through)
-		if (report) return report
+		const before = file ? (await db.prepare(versionSql).first<{ version: string }>())?.version : undefined
+		const preview = file
+			? await importBankCsv(db, { mode: 'preview', csv: file.csv, accountId, mapping: file.mapping })
+			: null
+		const report = await reviewOnce(db, accountId, through, preview)
+		if (report && (!file || report.journal.version === before)) return report
 	}
 	throw new LedgerError('The Journal or the statement rows kept changing during the reconciliation. Run it again.', 409)
 }
 
+type FilePreview = Awaited<ReturnType<typeof importBankCsv>>
+
+/** A row of the statement file that the Books do not have. */
+type RowNotImported = {
+	rowNumber: number
+	bankDate: string
+	description: string
+	amount: string
+	status: string
+	/** The part of the difference that the row explains: its amount, or the change of a changed transaction. */
+	explains: string
+	journalEntryId?: string
+}
+
 /** One read of the reconciliation, or null when a write landed between its two batches. */
-async function reviewOnce(db: D1Database, accountId: string, through: string) {
+async function reviewOnce(db: D1Database, accountId: string, through: string, preview: FilePreview | null) {
 	const account = await readAccount(db, accountId)
 	const books = await currentBooks(db)
 	if (!books) throw new LedgerError('Configure the Books before a reconciliation.', 409)
@@ -608,6 +638,41 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 		missing = statementBalance === null ? null : statementBalance - openingBalance - BigInt(totals.rowsInPeriod)
 	}
 
+	// The rows of the statement file in the period of the reconciliation that are not imported.
+	const notImported: RowNotImported[] = []
+	const fileDuplicates: RowNotImported[] = []
+	const unreadable: { rowNumber: number; error: string }[] = []
+	let rowsInFilePeriod = 0
+	const inPeriod = (day: string) => day <= through && (!start.periodStart || day >= start.periodStart)
+	for (const row of preview?.rows ?? []) {
+		if ('error' in row && typeof row.error === 'string') {
+			unreadable.push({ rowNumber: row.rowNumber, error: row.error })
+			continue
+		}
+		// A preview has only read rows and rows with an error.
+		if (!('postingDate' in row)) continue
+		if (!inPeriod(row.postingDate)) continue
+		rowsInFilePeriod++
+		// A row whose entry was reversed is imported. The reconciliation shows it as a row with no journal line.
+		if (row.status === 'already_posted' || row.status === 'reversed_transaction') continue
+		const shown: RowNotImported = {
+			rowNumber: row.rowNumber, bankDate: row.postingDate, description: row.description, amount: row.amount,
+			status: row.status, explains: row.amount,
+			...(row.journalEntryId ? { journalEntryId: row.journalEntryId } : {}),
+		}
+		if (row.status === 'possible_duplicate') {
+			fileDuplicates.push({ ...shown, explains: '0' })
+			continue
+		}
+		if (row.status === 'changed_transaction') {
+			const imported = row.candidates.find(({ kind }) => kind === 'correction')
+			shown.explains = (BigInt(row.amount) - BigInt(imported?.amount ?? '0')).toString()
+		}
+		notImported.push(shown)
+	}
+	const notImportedAmount = sum(notImported.map(({ explains }) => explains))
+	if (preview && missing !== null) missing -= notImportedAmount
+
 	// The lines that wait. A reversal and the entry it reverses, both waiting, net to zero and leave the list.
 	const waiting = lineRows.filter((line) => !cleared.has(line.journalLineId)
 		&& (!previous || !line.statementRowDate || line.statementRowDate > through))
@@ -643,7 +708,7 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 	const rowsWithoutLineAmount = sum(rowsWithoutLine.map(({ amount }) => amount))
 	const difference = statementBalance === null ? null : statementBalance - ledgerBalance
 	if (difference !== null && missing !== null &&
-		difference !== rowsWithoutLineAmount - outstandingAmount + missing + openingDifference) {
+		difference !== rowsWithoutLineAmount - outstandingAmount + notImportedAmount + missing + openingDifference) {
 		throw new Error('The parts of the reconciliation difference do not add up to the difference.')
 	}
 
@@ -661,10 +726,22 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 			amount: rowsWithoutLineAmount.toString(),
 		})
 	}
+	if (notImported.length) {
+		const named = notImported.slice(0, 10).map(({ rowNumber, bankDate, description, amount, status }) =>
+			`row ${rowNumber} (${bankDate}, ${description}, ${show(amount)}${status === 'changed_transaction' ? ', changed by the bank' : ''})`)
+		exceptions.push({
+			code: 'statement_rows_not_imported',
+			message: `The statement file has ${notImported.length} row(s) dated in the period that the Books do not have: ${named.join('; ')}${notImported.length > 10 ? '; and more' : ''}. They explain ${show(notImportedAmount)}. Import them with the same file.`,
+			count: notImported.length,
+			amount: notImportedAmount.toString(),
+		})
+	}
 	if (missing) {
 		exceptions.push({
 			code: 'statement_rows_missing',
-			message: start.from === 'none'
+			message: preview
+				? `After the rows of the statement file that are not imported, ${show(missing)} of the statement is unexplained. Rows that add to ${show(-missing)} are imported twice, or the file does not cover the whole statement from ${start.periodStart ?? 'the first entry'} through ${through}.`
+				: start.from === 'none'
 				? `The imported statement rows through ${through} add to ${show(totals.rowsInPeriod)}, and the statement balance is ${show(statementBalance ?? 0n)}. Rows that add to ${show(missing)} are missing from the import. If the import starts after the account opened, record the statement with its periodStart and openingBalance.`
 				: `The statement moves by ${show((statementBalance ?? 0n) - BigInt(start.openingBalance ?? '0'))} from ${start.periodStart} through ${through}, and the statement rows explain all but ${show(missing)}. Statement rows that add to ${show(missing)} are missing from the import, or rows that add to ${show(-missing)} are imported twice. Preview the statement file with import_bank_csv: a row that is not already_posted is not imported.`,
 			amount: missing.toString(),
@@ -679,6 +756,20 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 	}
 
 	// Warnings: what an agent may have done by mistake.
+	if (fileDuplicates.length) {
+		warnings.push({
+			code: 'statement_file_possible_duplicates',
+			message: `${fileDuplicates.length} row(s) of the statement file may repeat a row imported from another file. Preview the file with import_bank_csv and compare each one with its candidates.`,
+			rows: fileDuplicates,
+		})
+	}
+	if (unreadable.length) {
+		warnings.push({
+			code: 'statement_file_unreadable_rows',
+			message: `${unreadable.length} row(s) of the statement file cannot be read, so the reconciliation cannot tell whether they are imported. Check the mapping and the file.`,
+			rows: unreadable,
+		})
+	}
 	if (postedAfterPrevious.length) {
 		warnings.push({
 			code: 'posted_after_reconciliation',
@@ -793,6 +884,8 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 		differenceExplained: {
 			statementRowsWithoutJournalLine: rowsWithoutLineAmount.toString(),
 			outstandingJournalLines: (-outstandingAmount).toString(),
+			/** Null when the call has no statement file. */
+			statementRowsNotImported: preview ? notImportedAmount.toString() : null,
 			statementRowsMissing: missing?.toString() ?? null,
 			openingDifference: openingDifference.toString(),
 		},
@@ -800,6 +893,8 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 		warnings,
 		outstandingJournalLines: outstanding,
 		statementRowsWithoutJournalLine: rowsWithoutLine,
+		statementRowsNotImported: notImported,
+		statementFile: preview ? { fingerprint: preview.fingerprint, rowsRead: preview.rows.length, rowsInPeriod: rowsInFilePeriod } : null,
 		/** Bank corrections and rows imported again after the previous reconciliation, for rows dated before the start. Each nets to zero. */
 		changesBeforeStart: changes,
 		start,
@@ -809,6 +904,7 @@ async function reviewOnce(db: D1Database, accountId: string, through: string) {
 		journal: {
 			lineCount: totals.lineCount, rowCount: totals.rowCount, lastSequence: totals.lastSequence,
 			lastRowId: totals.lastRowId, lastDuplicateId: totals.lastDuplicateId,
+			version: version(firstVersion),
 		},
 	}
 }
@@ -827,7 +923,7 @@ function publicReview({ journal, reconciliation, ...report }: Review, record: Re
  * remains and each warning is accepted.
  */
 export async function reconcileAccount(db: D1Database, input: z.infer<typeof reconcileAccountSchema>) {
-	const report = await review(db, input.accountId, input.through)
+	const report = await review(db, input.accountId, input.through, input.statementFile)
 	if (!input.complete) return publicReview(report)
 	const laterDates = report.laterReconciliations.map(({ through }) => through)
 	if (report.reconciliation) {

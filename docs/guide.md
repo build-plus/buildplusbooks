@@ -352,10 +352,15 @@ the whole difference. Reconcile each statement after you import its rows.
    Bookkeeper records it. The record is permanent. To correct a value, record
    it again: the latest record of a date counts, and the reconciliation warns
    that the value changed.
-2. Call `reconcile_account({accountId, through})`. It writes nothing. It
-   returns `ledgerBalance`, `statementBalance`, and `difference` (the
-   statement balance less the ledger balance), and `differenceExplained`,
-   whose four parts add up to the difference:
+2. Reconcile with the statement file from a local checkout:
+   `npm run reconcile -- statement.csv options.json`, where the options file
+   has `accountId`, `through` (the statement date), and the `mapping` of the
+   import. The CLI calls `reconcile_account` with the file as
+   `statementFile`, and the file stays out of the chat. Without a file, call
+   `reconcile_account({accountId, through})`. It writes nothing. It returns
+   `ledgerBalance`, `statementBalance`, and `difference` (the statement
+   balance less the ledger balance), and `differenceExplained`, whose parts
+   add up to the difference:
    - `outstandingJournalLines`: posted lines through the date with no
      statement row through the date, listed in `outstandingJournalLines`.
      They count against the difference: a check that has not cleared, a
@@ -363,16 +368,24 @@ the whole difference. Reconcile each statement after you import its rows.
    - `statementRowsWithoutJournalLine`: imported statement rows through the
      date whose line is dated after the date, or whose entry was reversed,
      listed in `statementRowsWithoutJournalLine`.
-   - `statementRowsMissing`: the statement movement that the imported rows
-     do not explain, which is rows not imported or rows imported twice.
-     Preview the statement file with the importer to find them.
+   - `statementRowsNotImported`: with a statement file, the rows of the
+     statement period that the Books do not have, listed by row number,
+     date, description, and amount in `statementRowsNotImported`. A row that
+     the bank changed counts as its change. A row that may repeat a row of
+     another file is a warning instead. Without a file it is null.
+   - `statementRowsMissing`: the statement movement that the imported rows,
+     and the rows of the file, do not explain: rows not imported or rows
+     imported twice. Without a file, a skipped row shows only here, and only
+     when no other mistake offsets it. With the file, each skipped row has
+     its name.
    - `openingDifference`: the difference at the start of the reconciliation.
 3. Resolve each item in `exceptions`, then each item in `warnings`. The
    warnings name what an agent may have done by mistake: `possible_duplicate`
    (an outstanding line with the amount of another line within seven days),
    `possible_wrong_match` (a statement row matched to a line further from its
    date than an outstanding line of the same amount),
-   `duplicate_statement_rows`, `statement_balance_changed`,
+   `duplicate_statement_rows`, `statement_file_possible_duplicates`,
+   `statement_file_unreadable_rows`, `statement_balance_changed`,
    `statement_balance_sign`, `posted_after_reconciliation`, and
    `reconciliation_stale`.
 4. Complete it with `complete: true`. It completes only when no exception is

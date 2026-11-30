@@ -32,6 +32,7 @@
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "deploy:book": "node scripts/deploy-book.mjs",
     "import:bank": "node scripts/import-bank.mjs",
+    "reconcile": "node scripts/reconcile-bank.mjs",
     "backup": "node scripts/backup-book.mjs",
     "docs:scenarios": "node --input-type=module -e \"process.env.UPDATE_SCENARIOS='1'; await import('./test/ledger.test.mjs')\""
   },

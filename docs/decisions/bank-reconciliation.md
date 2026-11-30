@@ -16,15 +16,17 @@ it. A correction is a new record. The latest record of a date counts, and the
 reconciliation warns that the value changed.
 
 The statement rows are the imported rows of the bank CSV import. The
-difference, the statement balance less the ledger balance, has four parts that
+difference, the statement balance less the ledger balance, has parts that
 add up to it:
 
 - The outstanding lines: posted lines of the account through the date with no
   statement row through the date. They count against the difference.
 - The statement rows through the date whose journal line is dated after the
   date, or whose entry was reversed.
-- The statement rows missing from the import: the statement movement less the
-  movement of the imported rows.
+- The rows of the statement file that are not imported, by name, when the
+  call gives the file. A row that the bank changed counts as its change.
+- The statement rows missing from the import: the statement movement that the
+  imported rows and the rows of the file do not explain.
 - The opening difference at the start of the reconciliation.
 
 A reconciliation starts from the previous completed reconciliation of the

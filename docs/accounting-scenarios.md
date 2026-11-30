@@ -519,18 +519,21 @@ The Operating Account is marked to reconcile, so each close needs a current reco
 
 Each reconciliation below reads the Journal at a later step. The difference is the statement balance less the ledger balance. An outstanding line counts against the difference, because the Ledger has it and the statement does not yet.
 
-| Step | Through | Ledger | Statement | Difference | Outstanding lines | Rows with no line | Rows missing | Status | Exceptions | Warnings |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| After the import with three mistakes | 2026-04-30 | 1250.00 | 1150.00 | -100.00 | -95.00 | 0.00 | -5.00 | not reconciled | statement rows missing | possible wrong match, possible duplicate |
-| Through April 14, with the daily balance | 2026-04-14 | 1110.00 | 1155.00 | 45.00 | -155.00 | 200.00 | 0.00 | not reconciled | statement rows without journal line | possible duplicate, possible duplicate |
-| After the fee import and the reversal | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
-| After a fee entered by hand on April 30 | 2026-04-30 | 1285.00 | 1150.00 | -135.00 | -135.00 | 0.00 | 0.00 | reconciled | None | possible wrong match, possible duplicate, reconciliation stale |
-| After the reopen and the reversal of the fee | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
-| Through May 31, after the imported fee is reversed | 2026-05-31 | 1295.00 | None | None | -140.00 | -5.00 | None | not reconciled | no statement balance, statement rows without journal line | None |
-| Through May 31, with check 1001 imported twice | 2026-05-31 | 1229.00 | 1089.00 | -140.00 | -200.00 | 0.00 | 60.00 | not reconciled | statement rows missing | duplicate statement rows |
-| Through May 31, after the duplicate is recorded | 2026-05-31 | 1289.00 | 1089.00 | -200.00 | -200.00 | 0.00 | 0.00 | reconciled | None | None |
+| Step | Through | Ledger | Statement | Difference | Outstanding lines | Rows with no line | Rows not imported | Rows missing | Status | Exceptions | Warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| After the import with three mistakes | 2026-04-30 | 1250.00 | 1150.00 | -100.00 | -95.00 | 0.00 | No file | -5.00 | not reconciled | statement rows missing | possible wrong match, possible duplicate |
+| Through April 14, with the daily balance | 2026-04-14 | 1110.00 | 1155.00 | 45.00 | -155.00 | 200.00 | No file | 0.00 | not reconciled | statement rows without journal line | possible duplicate, possible duplicate |
+| After the import, with the statement file | 2026-04-30 | 1250.00 | 1150.00 | -100.00 | -95.00 | 0.00 | -5.00 | 0.00 | not reconciled | statement rows not imported | possible wrong match, possible duplicate |
+| After the fee import and the reversal | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | No file | 0.00 | reconciled | None | possible wrong match |
+| After a fee entered by hand on April 30 | 2026-04-30 | 1285.00 | 1150.00 | -135.00 | -135.00 | 0.00 | No file | 0.00 | reconciled | None | possible wrong match, possible duplicate, reconciliation stale |
+| After the reopen and the reversal of the fee | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | No file | 0.00 | reconciled | None | possible wrong match |
+| Through May 31, after the imported fee is reversed | 2026-05-31 | 1295.00 | None | None | -140.00 | -5.00 | No file | None | not reconciled | no statement balance, statement rows without journal line | None |
+| Through May 31, with check 1001 imported twice | 2026-05-31 | 1229.00 | 1089.00 | -140.00 | -200.00 | 0.00 | No file | 60.00 | not reconciled | statement rows missing | duplicate statement rows |
+| Through May 31, after the duplicate is recorded | 2026-05-31 | 1289.00 | 1089.00 | -200.00 | -200.00 | 0.00 | No file | 0.00 | reconciled | None | None |
+| Savings through June 30, with the totals alone | 2026-06-30 | 504.00 | 504.00 | 0.00 | 0.00 | 0.00 | No file | 0.00 | reconciled | None | None |
+| Savings through June 30, with the statement file | 2026-06-30 | 504.00 | 504.00 | 0.00 | 0.00 | 0.00 | 2.00 | -2.00 | not reconciled | statement rows not imported, statement rows missing | None |
 
-The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.
+The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. With the statement file, the reconciliation names it: row 5, the monthly fee of April 30, is not imported. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.
 
 ### Enter the supplies payment again by hand
 
@@ -569,10 +572,8 @@ The May reconciliation starts from the April reconciliation. Each change after i
 
 | Change | Bank date | Amount |
 | --- | --- | --- |
-| row added | 2026-04-06 | -46.00 |
-| row added | 2026-04-30 | -5.00 |
-| row replaced | 2026-04-06 | -45.00 |
-| row replaced | 2026-04-30 | -5.00 |
+
+The totals can hide a skipped row. On the Savings Account in June, the agent skips the interest of 2.00 and imports a refund of 2.00 twice, the second time from an export that describes it another way. The imported rows add up to the statement balance, so the totals alone reconcile. With the statement file, which the CLI sends with `npm run reconcile`, the reconciliation names row 4, the interest, as not imported, and shows 2.00 of rows imported twice.
 
 The May reconciliation completes with the deposit of April 13 outstanding. The April reconciliation is stale, because rows dated in April changed after it. The April close check passes with the May reconciliation, which covers April 30. A fee dated May 20 that posts after the May reconciliation fails the May close check and leaves the April check as it was.
 

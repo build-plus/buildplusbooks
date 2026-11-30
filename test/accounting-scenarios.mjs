@@ -79,7 +79,8 @@ function reconciliationRow({ step, result }) {
 	const shown = (amount) => amount === null ? 'None' : dollars(amount)
 	return [
 		step, result.through, dollars(result.ledgerBalance), shown(result.statementBalance), shown(result.difference),
-		dollars(parts.outstandingJournalLines), dollars(parts.statementRowsWithoutJournalLine), shown(parts.statementRowsMissing),
+		dollars(parts.outstandingJournalLines), dollars(parts.statementRowsWithoutJournalLine),
+		parts.statementRowsNotImported === null ? 'No file' : dollars(parts.statementRowsNotImported), shown(parts.statementRowsMissing),
 		result.status.replaceAll('_', ' '), findings(result.exceptions), findings(result.warnings),
 	]
 }
@@ -201,9 +202,9 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 			date, description, dollars(amount), action,
 		])),
 		'Each reconciliation below reads the Journal at a later step. The difference is the statement balance less the ledger balance. An outstanding line counts against the difference, because the Ledger has it and the statement does not yet.',
-		table(['Step', 'Through', 'Ledger', 'Statement', 'Difference', 'Outstanding lines', 'Rows with no line', 'Rows missing', 'Status', 'Exceptions', 'Warnings'],
+		table(['Step', 'Through', 'Ledger', 'Statement', 'Difference', 'Outstanding lines', 'Rows with no line', 'Rows not imported', 'Rows missing', 'Status', 'Exceptions', 'Warnings'],
 			reconciliation.runs.map(reconciliationRow)),
-		'The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.',
+		'The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. With the statement file, the reconciliation names it: row 5, the monthly fee of April 30, is not imported. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.',
 		...reconciliation.entries.map((action) => showEntry(action, references)),
 		'The completed reconciliation keeps its outstanding lines. Their sum is the ledger balance less the statement balance, and the database refuses a reconciliation where it is not. A line or statement row dated through April 30 that posts later makes the reconciliation stale, and a stale reconciliation fails the close check. The latest reconciliation of an account reopens with a reason, after its period reopens.',
 		table(['Account', 'Reconciled through', 'Completed by', 'Note', 'Status'], [...reconciliation.status.reconciliations].reverse().map((record) => [
@@ -216,6 +217,7 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		table(['Change', 'Bank date', 'Amount'], reconciliation.runs.at(-1).result.changesBeforeStart.map(({ change, bankDate, amount }) => [
 			change.replaceAll('_', ' '), bankDate, dollars(amount),
 		])),
+		'The totals can hide a skipped row. On the Savings Account in June, the agent skips the interest of 2.00 and imports a refund of 2.00 twice, the second time from an export that describes it another way. The imported rows add up to the statement balance, so the totals alone reconcile. With the statement file, which the CLI sends with `npm run reconcile`, the reconciliation names row 4, the interest, as not imported, and shows 2.00 of rows imported twice.',
 		'The May reconciliation completes with the deposit of April 13 outstanding. The April reconciliation is stale, because rows dated in April changed after it. The April close check passes with the May reconciliation, which covers April 30. A fee dated May 20 that posts after the May reconciliation fails the May close check and leaves the April check as it was.',
 		table(['Action', 'Response of the Worker'], reconciliation.refusals),
 		'The database keeps each statement balance and each reconciliation without the Worker.',
