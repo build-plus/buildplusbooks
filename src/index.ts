@@ -2,7 +2,49 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { z } from 'zod'
 import {
+	actorOfGrant,
+	actorOfToken,
+	grantAccess,
+	grantAccessSchema,
+	listAccess,
+	revokeAccess,
+	revokeAccessSchema,
+	rootActor,
+} from './access'
+import { type Actor, currentActor, hasRole, type Role, runAs } from './actor'
+import {
+	approveBill,
+	approveBillSchema,
+	getBill,
+	getBillSchema,
+	getPayablesAging,
+	listBills,
+	listBillsSchema,
+	recordBillPayment,
+	recordBillPaymentSchema,
+	saveBill,
+	saveBillSchema,
+	voidBill,
+	voidBillSchema,
+} from './bills'
+import {
+	agingSchema,
+	applyCustomerCredit,
+	applyCustomerCreditSchema,
+	creditInvoice,
+	creditInvoiceSchema,
+	getReceivablesAging,
+	recordInvoicePayment,
+	recordInvoicePaymentSchema,
+	writeOffInvoice,
+	writeOffInvoiceSchema,
+} from './receivables'
+import {
+	accountLedgerSchema,
 	balanceSheetSchema,
+	getAccountLedger,
+	getTrialBalance,
+	trialBalanceSchema,
 	configureBooks,
 	configureBooksSchema,
 	getBalanceSheet,
@@ -19,21 +61,42 @@ import {
 	reverseJournalEntry,
 	reverseJournalEntrySchema,
 } from './core'
+import {
+	closePeriod,
+	closePeriodSchema,
+	closeStatusSchema,
+	getCloseStatus,
+	reopenPeriod,
+	reopenPeriodSchema,
+} from './close'
 import { importBankCsv, importBankCsvSchema } from './csv'
 import {
 	getInvoice,
 	getInvoiceSchema,
 	issueInvoice,
 	issueInvoiceSchema,
+	listInvoices,
+	listInvoicesSchema,
 	listContacts,
 	listContactsSchema,
 	saveContact,
 	saveContactSchema,
 	saveInvoice,
 	saveInvoiceSchema,
+	voidInvoice,
+	voidInvoiceSchema,
 } from './documents'
 import { renderLedger, renderLogin } from './views'
 import agentSetup from '../llms.txt'
+import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
+
+const agentInstructions = [
+	'Build Plus Books is an append-only double-entry ledger for one set of Books.',
+	'Call get_my_access to read your role and get_books_config to read the Books. Amounts are signed integer strings in minor units. Debits are positive.',
+	'Correct a posted entry with reverse_journal_entry. No tool edits or deletes a posted entry.',
+	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
+	'The Worker serves the full agent skill at /skill.md and setup instructions at /llms.txt.',
+].join(' ')
 
 interface Env {
 	DB: D1Database
@@ -71,7 +134,17 @@ async function matchesToken(candidate: string, secret: string | undefined) {
 	return equal(hex(candidateHash), hex(secretHash))
 }
 
-async function signExpiration(expiration: string, secret: string) {
+/** The actor of a bearer token: the owner token of the deployment, or a grant with access. */
+async function actorOfBearer(token: string, env: Env): Promise<Actor | null> {
+	if (await matchesToken(token, env.LEDGER_AGENT_TOKEN)) return rootActor
+	return actorOfToken(env.DB, token)
+}
+
+const viewTokenSession = 'view-token'
+// The source types that decide the balance due of a document and the credit of a customer.
+const balanceSources = ['invoice', 'bill', 'customer_credit']
+
+async function signSession(session: string, expiration: string, secret: string) {
 	const key = await crypto.subtle.importKey(
 		'raw',
 		encoder.encode(secret),
@@ -79,16 +152,28 @@ async function signExpiration(expiration: string, secret: string) {
 		false,
 		['sign'],
 	)
-	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('view:' + expiration)))
+	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('view:' + session + ':' + expiration)))
 }
 
-async function canView(request: Request, secret: string | undefined) {
+/**
+ * A browser session names the view token or a grant. The owner token signs
+ * it. A session of a grant ends when the grant is revoked.
+ */
+async function canView(request: Request, env: Env) {
 	const cookie = request.headers.get('cookie')?.split(';')
 		.map((part) => part.trim())
 		.find((part) => part.startsWith(browserCookie + '='))
-	const match = cookie?.slice(browserCookie.length + 1).match(/^(\d{10,12})\.([a-f0-9]{64})$/)
-	if (!secret || !match || Number(match[1]) <= Math.floor(Date.now() / 1000)) return false
-	return equal(match[2], await signExpiration(match[1], secret))
+	const match = cookie?.slice(browserCookie.length + 1).match(/^([a-z0-9-]{1,64})\.(\d{10,12})\.([a-f0-9]{64})$/)
+	if (!env.LEDGER_AGENT_TOKEN || !match || Number(match[2]) <= Math.floor(Date.now() / 1000)) return false
+	const secret = sessionSecret(match[1], env)
+	if (!secret || !equal(match[3], await signSession(match[1], match[2], secret))) return false
+	return match[1] === viewTokenSession || Boolean(await actorOfGrant(env.DB, match[1]))
+}
+
+/** The secret that signs a session. A session of the view token ends when either token changes. */
+function sessionSecret(session: string, env: Env) {
+	if (session !== viewTokenSession) return env.LEDGER_AGENT_TOKEN
+	return env.LEDGER_VIEW_TOKEN ? env.LEDGER_AGENT_TOKEN + '\n' + env.LEDGER_VIEW_TOKEN : undefined
 }
 
 function sessionCookie(value: string, maxAge: number, url: URL) {
@@ -150,48 +235,95 @@ function redirect(location: string, cookie?: string) {
 }
 
 async function serveMcp(request: Request, url: URL, env: Env) {
-	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the agent token on this Worker.', 503)
+	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
 	if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
-	if (!await matchesToken(bearer, env.LEDGER_AGENT_TOKEN)) {
-		return jsonError('An agent bearer token is required.', 401, { 'WWW-Authenticate': 'Bearer' })
+	const found = await actorOfBearer(bearer, env)
+	if (!found) {
+		return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': 'Bearer' })
 	}
+	const actor: Actor = found
 
-	const server = new McpServer({ name: 'build-plus-books', version: '0.1.0' })
+	const server = new McpServer({ name: 'build-plus-books', version: '0.1.0' }, { instructions: agentInstructions })
+	/** Registers a tool for the roles from `minimum` up. Each call runs as the actor of the token. */
 	function tool<Args>(
+		minimum: Role,
 		name: string,
 		description: string,
 		inputSchema: z.ZodType<Args>,
 		call: (args: Args) => Promise<unknown>,
-		readOnlyHint = false,
+		readOnlyHint = minimum === 'viewer',
 	) {
-		server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint } }, async (value) => {
+		const annotations = { readOnlyHint }
+		server.registerTool(name, { description: description + ' Role: ' + minimum + '.', inputSchema, annotations }, async (value) => {
 			try {
-				const result = await call(inputSchema.parse(value))
+				if (!hasRole(actor, minimum)) {
+					throw new LedgerError(
+						`Your role is ${actor.role}. ${name} needs the role ${minimum}${minimum === 'owner' ? '' : ' or a higher role'}.`,
+						403,
+					)
+				}
+				const result = await runAs(actor, () => call(inputSchema.parse(value)))
 				return { structuredContent: { result }, content: [{ type: 'text', text: JSON.stringify(result) }] }
 			} catch (error) {
-				const text = error instanceof LedgerError || error instanceof z.ZodError
-					? error.message
-					: 'The Ledger could not complete the tool call.'
+				const known = error instanceof LedgerError || error instanceof z.ZodError
+				if (!known) console.error('Tool ' + name + ' failed.', error)
+				const text = known ? error.message : 'The Ledger could not complete the tool call.'
 				return { isError: true, content: [{ type: 'text', text }] }
 			}
 		})
 	}
 	const db = env.DB
-	tool('get_books_config', 'Read the Books settings, chart of accounts and coding dimensions.', z.object({}), () => getBooksConfig(db), true)
-	tool('configure_books', 'Set up Books or save chart and coding settings. Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
-	tool('post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => postJournalEntry(db, args))
-	tool('reverse_journal_entry', 'Post an equal and opposite Journal Entry on the selected posting date.', reverseJournalEntrySchema, (args) => reverseJournalEntry(db, args))
-	tool('list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args), true)
-	tool('get_journal_entry', 'Read a posted Journal Entry with all its lines and source references.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId), true)
-	tool('get_profit_and_loss', 'Read accrual P&L for an inclusive date range.', profitAndLossSchema, (args) => getProfitAndLoss(db, args), true)
-	tool('get_balance_sheet', 'Read the accrual Balance Sheet through the given date.', balanceSheetSchema, (args) => getBalanceSheet(db, args), true)
-	tool('save_contact', 'Save contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, env.LEDGER_TAX_KEY))
-	tool('list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args), true)
-	tool('save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings.', saveInvoiceSchema, (args) => saveInvoice(db, args))
-	tool('get_invoice', 'Read a customer Invoice and its posting links.', getInvoiceSchema, (args) => getInvoice(db, args.invoiceId), true)
-	tool('issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
-	tool('import_bank_csv', 'Preview a bank CSV or post selected rows. Supply header names as the column mapping. Use row numbers from the preview to code or match each row.', importBankCsvSchema, (args) => importBankCsv(db, args))
+	const none = z.object({})
+	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
+	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions.', none, () => getBooksConfig(db))
+	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart and coding. Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
+	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => {
+		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
+		const sources = [args.source, ...args.lines.map((line) => line.source)]
+		if (sources.some((source) => source && balanceSources.includes(source.type)) && !hasRole(actor, 'accountant')) {
+			throw new LedgerError('A Journal Entry with the source invoice, bill, or customer_credit changes a balance due. It needs the role accountant or a higher role. Use the tools of the Invoice or the Bill.', 403)
+		}
+		return postJournalEntry(db, args)
+	})
+	tool('bookkeeper', 'reverse_journal_entry', 'Post an equal and opposite Journal Entry on the selected posting date. The date is on or after the original date and in the open period. For the entry of an Invoice or a Bill, use void_invoice or void_bill.', reverseJournalEntrySchema, (args) => reverseJournalEntry(db, args))
+	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
+	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
+	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range.', profitAndLossSchema, (args) => getProfitAndLoss(db, args))
+	tool('viewer', 'get_balance_sheet', 'Read the accrual Balance Sheet through the given date. Equity shows retained earnings and the earnings of the fiscal year.', balanceSheetSchema, (args) => getBalanceSheet(db, args))
+	tool('viewer', 'get_trial_balance', 'Read each account balance through the given date in a debit or credit column.', trialBalanceSchema, (args) => getTrialBalance(db, args))
+	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line.', accountLedgerSchema, (args) => getAccountLedger(db, args))
+	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
+	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
+	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, env.LEDGER_TAX_KEY))
+	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
+	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings.', saveInvoiceSchema, (args) => saveInvoice(db, args))
+	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, and each payment, credit, and write-off.', getInvoiceSchema, (args) => getInvoice(db, args.invoiceId))
+	tool('viewer', 'list_invoices', 'Find Invoices by status, Contact, or part of the number. Each row shows the total and the balance due.', listInvoicesSchema, (args) => listInvoices(db, args))
+	tool('bookkeeper', 'issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
+	tool('bookkeeper', 'void_invoice', 'Void an issued Invoice with no payments. Posts the reversal of its issue entry on postingDate and sets the status to void.', voidInvoiceSchema, (args) => voidInvoice(db, args))
+	tool('bookkeeper', 'record_invoice_payment', 'Record money received for an Invoice in an Asset account. A lower amount is a partial payment. The part above the balance due becomes a customer credit.', recordInvoicePaymentSchema, (args) => recordInvoicePayment(db, args))
+	tool('bookkeeper', 'credit_invoice', 'Credit part or all of the balance due of an Invoice against its Revenue and tax, with a reason.', creditInvoiceSchema, (args) => creditInvoice(db, args))
+	tool('bookkeeper', 'apply_customer_credit', 'Use the credit of a customer from an overpayment to lower the balance due of an Invoice.', applyCustomerCreditSchema, (args) => applyCustomerCredit(db, args))
+	tool('accountant', 'write_off_invoice', 'Write off part or all of the balance due of an Invoice to an Expense account, such as bad debt, with a reason.', writeOffInvoiceSchema, (args) => writeOffInvoice(db, args))
+	tool('bookkeeper', 'save_bill', 'Save a draft supplier Bill. Each line names an Expense or Asset account.', saveBillSchema, (args) => saveBill(db, args))
+	tool('viewer', 'get_bill', 'Read a supplier Bill, its posting links, its balance due, and each payment.', getBillSchema, (args) => getBill(db, args.billId))
+	tool('viewer', 'list_bills', 'Find Bills by status, Contact, or part of the number. Each row shows the total and the balance due.', listBillsSchema, (args) => listBills(db, args))
+	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
+	tool('bookkeeper', 'void_bill', 'Void an approved Bill with no payments. Posts the reversal of its approval entry on postingDate.', voidBillSchema, (args) => voidBill(db, args))
+	tool('bookkeeper', 'record_bill_payment', 'Record a payment of a Bill from an Asset account. A lower amount is a partial payment.', recordBillPaymentSchema, (args) => recordBillPayment(db, args))
+	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
+		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
+			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
+		}
+		return importBankCsv(db, args)
+	}, false)
+	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing.', closeStatusSchema, (args) => getCloseStatus(db, args))
+	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true.', closePeriodSchema, (args) => closePeriod(db, args))
+	tool('accountant', 'reopen_period', 'Reopen the latest closed period with a reason. The close record stays for review.', reopenPeriodSchema, (args) => reopenPeriod(db, args))
+	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
+	tool('owner', 'grant_access', 'Grant a role to a person or an agent. The result shows the token of the grant once.', grantAccessSchema, (args) => grantAccess(db, args))
+	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records.', revokeAccessSchema, (args) => revokeAccess(db, args))
 
 	const transport = new WebStandardStreamableHTTPServerTransport({
 		sessionIdGenerator: undefined,
@@ -216,19 +348,23 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 async function serveBrowser(request: Request, url: URL, env: Env) {
 	if (request.method === 'POST' && url.pathname === '/ledger/login') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
-		if (!env.LEDGER_VIEW_TOKEN) return html(renderLogin({ error: 'Set the browser view token on this Worker.' }), 503)
+		if (!env.LEDGER_AGENT_TOKEN) return html(renderLogin({ error: 'Set the owner token on this Worker.' }), 503)
 		const token = new URLSearchParams(await boundedText(request, 4096)).get('token') ?? ''
-		if (!await matchesToken(token, env.LEDGER_VIEW_TOKEN)) return html(renderLogin({ error: 'The view token is incorrect.' }), 401)
+		// The view token or the token of a grant opens the read-only Ledger.
+		const session = await matchesToken(token, env.LEDGER_VIEW_TOKEN)
+			? viewTokenSession
+			: (await actorOfToken(env.DB, token))?.id
+		if (!session) return html(renderLogin({ error: 'The token is incorrect.' }), 401)
 		const expiration = String(Math.floor(Date.now() / 1000) + sessionSeconds)
-		const signature = await signExpiration(expiration, env.LEDGER_VIEW_TOKEN)
-		return redirect('/ledger', sessionCookie(expiration + '.' + signature, sessionSeconds, url))
+		const signature = await signSession(session, expiration, sessionSecret(session, env) ?? env.LEDGER_AGENT_TOKEN)
+		return redirect('/ledger', sessionCookie(session + '.' + expiration + '.' + signature, sessionSeconds, url))
 	}
 	if (request.method === 'POST' && url.pathname === '/ledger/logout') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 		return redirect('/ledger', sessionCookie('', 0, url))
 	}
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
-	if (!await canView(request, env.LEDGER_VIEW_TOKEN)) return html(renderLogin({}))
+	if (!await canView(request, env)) return html(renderLogin({}))
 	const selection = listJournalEntriesSchema.safeParse({
 		accountId: url.searchParams.get('accountId') || undefined,
 		from: url.searchParams.get('from') || undefined,
@@ -266,9 +402,13 @@ export default {
 			if (request.method === 'GET' && url.pathname === '/llms.txt') {
 				return new Response(agentSetup, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
 			}
+			if (request.method === 'GET' && url.pathname === '/skill.md') {
+				return new Response(agentSkill, { headers: { 'Content-Type': 'text/markdown; charset=utf-8' } })
+			}
 			return jsonError('Not found.', 404)
 		} catch (error) {
 			if (error instanceof LedgerError) return jsonError(error.message, error.status)
+			console.error('Request to ' + url.pathname + ' failed.', error)
 			return jsonError('The Ledger could not complete the request.', 500)
 		}
 	},

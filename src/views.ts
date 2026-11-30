@@ -9,10 +9,22 @@ type EntrySummary = {
 }
 
 type EntryDetail = Pick<EntrySummary, 'id' | 'postingDate' | 'memo'> & {
+	sequence?: number
+	postedBy?: { name: string } | null
+	eventDate?: string | null
 	source?: Source | null
 	contactId?: string | null
 	reversesEntryId?: string | null
 	reversedByEntryId?: string | null
+	statementRows?: readonly {
+		bankDate: string
+		accountName: string
+		description: string
+		rowNumber: number
+		fileFingerprint: string
+		journalLineId: string
+		linkedBy: string
+	}[]
 	lines: readonly {
 		id: string
 		accountId: string
@@ -34,6 +46,7 @@ type LedgerQuery = {
 type LedgerView = LedgerQuery & {
 	config: {
 		books: { name: string; currency: string; currencyScale: number } | null
+		closedThrough?: string | null
 		accounts: readonly { id: string; name: string }[]
 	}
 	page: { entries: readonly EntrySummary[]; nextCursor?: string | null }
@@ -77,6 +90,8 @@ thead th, .date, .money { white-space: nowrap; }
 .money { text-align: right; font-variant-numeric: tabular-nums; }
 .memo, .line-table td:first-child { min-width: 9rem; overflow-wrap: anywhere; }
 .marker { display: inline-block; min-width: 1.25rem; }
+.closed { font-size: .88rem; white-space: nowrap; }
+.period { margin: -.4rem 0 1rem; }
 .details-cell { padding: .8rem; }
 .details { padding: .65rem; border: 1px solid #000; margin-bottom: .8rem; }
 .details-cell .details { border: 0; margin: 0; padding: .15rem 0; }
@@ -162,11 +177,15 @@ function entryDetail(entry: EntryDetail, query: LedgerQuery, money: ReturnType<t
 	const rows = entry.lines.map((line) => {
 		const amount = BigInt(line.amount)
 		const coding = Object.entries(line.coding ?? {}).map(([key, value]) => `${escapeHtml(key)} ${escapeHtml(value)}`).join(', ')
+		const statement = entry.statementRows?.find((row) => row.journalLineId === line.id)
 		const source = line.source ? `${escapeHtml(line.source.type)} ${escapeHtml(line.source.id)}` : ''
 		return `<tr>
 			<td>${escapeHtml(line.accountName)}
 				${coding ? `<p class="line-note">${coding}</p>` : ''}
 				${source ? `<p class="line-note">Source ${source}</p>` : ''}
+				${statement ? `<p class="line-note">Statement row ${statement.rowNumber}, ${escapeHtml(statement.bankDate)}.
+					${escapeHtml(statement.description)}. Recorded by ${escapeHtml(statement.linkedBy)}.
+					File <code>${escapeHtml(statement.fileFingerprint.slice(0, 12))}</code>.</p>` : ''}
 			</td>
 			<td class="money">${amount > 0n ? money(amount) : ''}</td>
 			<td class="money">${amount < 0n ? money(-amount) : ''}</td>
@@ -180,6 +199,8 @@ function entryDetail(entry: EntryDetail, query: LedgerQuery, money: ReturnType<t
 			<thead><tr><th scope="col">Account</th><th scope="col" class="money">Debit</th><th scope="col" class="money">Credit</th></tr></thead>
 			<tbody>${rows}</tbody>
 		</table></div>
+		${entry.sequence ? `<p class="line-note">Entry number ${entry.sequence}${entry.postedBy ? `, posted by ${escapeHtml(entry.postedBy.name)}` : ''}</p>` : ''}
+		${entry.eventDate ? `<p class="line-note">Event date ${escapeHtml(entry.eventDate)}</p>` : ''}
 		${entry.source ? `<p class="line-note">Source ${escapeHtml(entry.source.type)} ${escapeHtml(entry.source.id)}</p>` : ''}
 		${entry.contactId ? `<p class="line-note">Contact ${escapeHtml(entry.contactId)}</p>` : ''}
 		${entry.reversesEntryId ? `<p class="line-note">${reversal(entry.reversesEntryId, 'Original entry')}</p>` : ''}
@@ -193,6 +214,10 @@ export function renderLedger({ config, page, selectedEntry, accountId, from, to,
 		return document('Ledger', '<h1>Ledger</h1><p class="empty">Ask your agent to configure these Books.</p>', logout)
 	}
 	const { name, currency, currencyScale } = config.books
+	const closedThrough = config.closedThrough ?? null
+	const period = `<p class="period">${closedThrough
+		? `Closed through <time datetime="${escapeHtml(closedThrough)}">${escapeHtml(closedThrough)}</time>. Entries on or before this date are locked.`
+		: 'No period is closed.'}</p>`
 	const money = moneyFormatter(currency, currencyScale)
 	const query = { accountId, from, to, cursor }
 	const tab = (label: string, id?: string) => `<a class="button" href="${ledgerUrl({ from, to, accountId: id })}"${accountId === id ? ' aria-current="page"' : ''}>${escapeHtml(label)}</a>`
@@ -210,7 +235,7 @@ export function renderLedger({ config, page, selectedEntry, accountId, from, to,
 			? `<tr><td class="details-cell" colspan="${accountId ? 4 : 3}">${entryDetail(selectedEntry, query, money)}</td></tr>`
 			: ''
 		return `<tr id="row-${escapeHtml(entry.id)}">
-			<td class="date"><time datetime="${escapeHtml(entry.postingDate)}">${escapeHtml(entry.postingDate)}</time></td>
+			<td class="date"><time datetime="${escapeHtml(entry.postingDate)}">${escapeHtml(entry.postingDate)}</time>${closedThrough && entry.postingDate <= closedThrough ? ' <span class="closed">Closed</span>' : ''}</td>
 			<td class="memo"><a href="${href}" aria-expanded="${expanded}"><span class="marker" aria-hidden="true">${expanded ? '−' : '+'}</span>${escapeHtml(entry.memo || 'Journal Entry')}</a></td>
 			<td class="money">${money(entry.debit)}</td>
 			${accountId ? `<td class="money">${money(entry.credit)}</td>` : ''}
@@ -233,5 +258,5 @@ export function renderLedger({ config, page, selectedEntry, accountId, from, to,
 		${cursor ? `<a href="${ledgerUrl({ accountId, from, to })}">First page</a>` : ''}
 		${page.nextCursor ? `<a href="${ledgerUrl({ accountId, from, to, cursor: page.nextCursor })}">Next page</a>` : ''}
 	</nav>` : ''
-	return document(`${name} | Ledger`, `<h1>${escapeHtml(name)}</h1>${tabs}${filters}${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ''}${relatedEntry}${table}${pagination}`, logout)
+	return document(`${name} | Ledger`, `<h1>${escapeHtml(name)}</h1>${period}${tabs}${filters}${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ''}${relatedEntry}${table}${pagination}`, logout)
 }
