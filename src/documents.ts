@@ -1,38 +1,35 @@
 import { z } from 'zod'
 import {
+	currentBooks,
 	getBooksConfig,
 	LedgerError,
+	postalAddress,
 	postJournalEntry,
 	postJournalEntrySchema,
+	reverseJournalEntry,
 } from './core'
 
-const id = z.string().trim().min(1).max(128)
+export const id = z.string().trim().min(1).max(128)
 const shortText = z.string().trim().min(1).max(200)
 const revision = z.number().int().positive()
 const journalLine = postJournalEntrySchema.shape.lines.element.shape
 const accountId = journalLine.accountId
 const coding = journalLine.coding.unwrap()
 const maximumAmount = 9000000000000000n
-const minorAmount = z
+export const minorAmount = z
 	.string()
 	.regex(
 		/^(0|[1-9]\d{0,14}|[1-8]\d{15}|9000000000000000)$/,
 		'Use a nonnegative integer amount no greater than 9000000000000000',
 	)
-const quantity = z
+export const quantity = z
 	.string()
 	.regex(/^(0|[1-9]\d{0,11})(\.\d{1,6})?$/)
 	.refine((value) => Number(value) > 0, 'Quantity must be positive')
 const date = z.iso.date()
+const invoiceStatus = z.enum(['draft', 'issued', 'void'])
 
-const billingAddress = z.strictObject({
-	line1: shortText,
-	line2: shortText.optional(),
-	city: shortText.optional(),
-	region: shortText.optional(),
-	postalCode: shortText.optional(),
-	country: z.string().regex(/^[A-Z]{2}$/),
-})
+const billingAddress = postalAddress
 
 const taxDetails = z.strictObject({
 	taxpayerName: shortText.optional(),
@@ -119,6 +116,16 @@ export const saveInvoiceSchema = z
 
 export const getInvoiceSchema = z.strictObject({ invoiceId: id })
 
+export const listInvoicesSchema = z.strictObject({
+	status: invoiceStatus.optional(),
+	contactId: id.optional(),
+	number: shortText.optional(),
+	openOnly: z.boolean().optional(),
+	limit: z.number().int().min(1).max(100).default(30),
+})
+
+export const voidInvoiceSchema = getInvoiceSchema.extend({ postingDate: date })
+
 export const issueInvoiceSchema = getInvoiceSchema.extend({
 	receivableCoding: coding.optional(),
 	taxCoding: coding.optional(),
@@ -145,15 +152,30 @@ const invoiceRow = z.object({
 	due_date: date.nullable(),
 	currency: z.string(),
 	currency_scale: z.number().int().min(0).max(4),
-	status: z.enum(['draft', 'issued']),
+	status: invoiceStatus,
 	journal_entry_id: id.nullable(),
+	void_journal_entry_id: id.nullable(),
 	receivable_account_id: accountId.nullable(),
 	contact_revision: revision,
 	contact_name: shortText,
 	contact_details: z.string(),
 	contact_tax_last_four: z.string().nullable(),
 	billing_contact: z.string().nullable(),
+	seller: z.string().nullable(),
+	balance_due: z.string(),
 })
+
+/**
+ * The open amount of an Invoice: the sum of the lines of its receivable
+ * account that name the Invoice as their source. Use it in a query that has
+ * the invoices table as `i`.
+ */
+const balanceDueSelect = `
+	(SELECT CAST(COALESCE(SUM(line.amount), 0) AS TEXT)
+		FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+		WHERE line.source_type = 'invoice' AND line.source_id = i.id
+			AND line.account_id = i.receivable_account_id AND entry.posted = 1)
+`
 
 const invoiceLineRow = z.object({
 	id,
@@ -181,7 +203,7 @@ function readContact(row: ContactRow) {
 	}
 }
 
-async function findPrivateContact(db: D1Database, contactId: string) {
+export async function findPrivateContact(db: D1Database, contactId: string) {
 	const row = await db
 		.prepare('SELECT * FROM contacts WHERE id = ?')
 		.bind(contactId)
@@ -222,24 +244,36 @@ async function encryptTaxIdentifier(
 	return `v1.${base64(iv)}.${base64(new Uint8Array(encrypted))}`
 }
 
-function documentWriteError(error: unknown): never {
+export function documentWriteError(error: unknown): never {
 	const detail =
 		error instanceof Error
 			? `${error.message} ${error.cause instanceof Error ? error.cause.message : ''}`
 			: ''
 	if (
-		/contact_revision_conflict|invoice_revision_conflict|invoice_contact_changed|invoice_settings_changed/.test(
+		/contact_revision_conflict|invoice_revision_conflict|invoice_contact_changed|invoice_settings_changed|bill_revision_conflict|bill_settings_changed/.test(
 			detail,
 		)
 	) {
 		throw new LedgerError(
-			'The Invoice, Contact, or Books settings changed. Read the latest record and try again',
+			'The document, Contact, or Books settings changed. Read the latest record and try again',
 			409,
 		)
 	}
-	if (detail.includes('invoice_is_issued')) {
+	if (/bill_is_approved|bill_is_void/.test(detail)) {
 		throw new LedgerError(
-			'Issued Invoices are fixed. Post a Journal Entry reversal to correct the accounting',
+			'Approved and void Bills are fixed. Use void_bill to reverse an approved Bill',
+			409,
+		)
+	}
+	if (detail.includes('bills.contact_id, bills.number')) {
+		throw new LedgerError('Another Bill of this Contact already uses this number', 409)
+	}
+	if (detail.includes('bill_lines.id')) {
+		throw new LedgerError('A Bill Line ID belongs to another Bill', 409)
+	}
+	if (/invoice_is_issued|invoice_is_void/.test(detail)) {
+		throw new LedgerError(
+			'Issued and void Invoices are fixed. Use void_invoice to reverse an issued Invoice',
 			409,
 		)
 	}
@@ -342,7 +376,7 @@ export async function listContacts(
 	return { contacts: results.map(readContact) }
 }
 
-function extendAmount(unitPrice: string, units: string) {
+export function extendAmount(unitPrice: string, units: string) {
 	const [whole, fraction = ''] = units.split('.')
 	const divisor = 10n ** BigInt(fraction.length)
 	const exact = BigInt(unitPrice) * BigInt(`${whole}${fraction}`)
@@ -359,12 +393,15 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 		? await db
 				.prepare('SELECT status FROM invoices WHERE id = ?')
 				.bind(input.id)
-				.first<{ status: 'draft' | 'issued' }>()
+				.first<{ status: z.infer<typeof invoiceStatus> }>()
 		: null
 	if (input.id && !previous)
 		throw new LedgerError('Invoice does not exist', 404)
-	if (previous?.status === 'issued')
-		throw new LedgerError('Issued Invoices are fixed', 409)
+	if (previous && previous.status !== 'draft')
+		throw new LedgerError(
+			'Issued and void Invoices are fixed. Use void_invoice to reverse an issued Invoice',
+			409,
+		)
 
 	const revenueAccounts = new Set(
 		accounts
@@ -442,13 +479,14 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 }
 
 export async function getInvoice(db: D1Database, invoiceId: string) {
-	const [headers, lineRows, relatedRows] = await db.batch([
+	const [headers, lineRows, relatedRows, applicationRows] = await db.batch([
 		db
 			.prepare(`
       SELECT i.id, i.revision, i.contact_id, i.number, i.issue_date, i.due_date, i.currency, i.currency_scale,
-          i.status, i.journal_entry_id, i.receivable_account_id, i.billing_contact,
+          i.status, i.journal_entry_id, i.void_journal_entry_id, i.receivable_account_id, i.billing_contact, i.seller,
           c.revision AS contact_revision, c.name AS contact_name,
-          c.details AS contact_details, c.tax_last_four AS contact_tax_last_four
+          c.details AS contact_details, c.tax_last_four AS contact_tax_last_four,
+          ${balanceDueSelect} AS balance_due
       FROM invoices i JOIN contacts c ON c.id = i.contact_id WHERE i.id = ?
     `)
 			.bind(invoiceId),
@@ -468,6 +506,17 @@ export async function getInvoice(db: D1Database, invoiceId: string) {
       ) ORDER BY posting_date, id
     `)
 			.bind(invoiceId, invoiceId),
+		db
+			.prepare(`
+      SELECT entry.id AS entryId, entry.sequence, entry.posting_date AS postingDate,
+          entry.source_type AS type, CAST(-SUM(line.amount) AS TEXT) AS amount
+      FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+      JOIN invoices i ON i.id = line.source_id
+      WHERE line.source_type = 'invoice' AND line.source_id = ? AND entry.posted = 1
+          AND line.account_id = i.receivable_account_id AND entry.id IS NOT i.journal_entry_id
+      GROUP BY entry.id ORDER BY entry.sequence
+    `)
+			.bind(invoiceId),
 	])
 	if (!headers?.results.length)
 		throw new LedgerError('Invoice does not exist', 404)
@@ -508,6 +557,7 @@ export async function getInvoice(db: D1Database, invoiceId: string) {
 		currency: row.currency,
 		currencyScale: row.currency_scale,
 		journalEntryId: row.journal_entry_id,
+		voidJournalEntryId: row.void_journal_entry_id,
 		journalEntryIds: (relatedRows?.results ?? []).map(
 			(row) => relatedEntryRow.parse(row).id,
 		),
@@ -516,31 +566,99 @@ export async function getInvoice(db: D1Database, invoiceId: string) {
 		subtotal: subtotal.toString(),
 		taxTotal: taxTotal.toString(),
 		total: (subtotal + taxTotal).toString(),
+		balanceDue: row.status === 'draft' ? null : row.balance_due,
+		settlement: settlementOf(row.status, row.balance_due, subtotal + taxTotal),
+		seller: row.seller ? sellerSchema.parse(JSON.parse(row.seller)) : null,
+		// Each later entry that changes the balance due. A positive amount lowers it.
+		applications: (applicationRows?.results ?? []).map((raw) => applicationRow.parse(raw)),
+	}
+}
+
+const sellerSchema = z.looseObject({ name: z.string() })
+const applicationRow = z.object({
+	entryId: id,
+	sequence: z.number().int(),
+	postingDate: date,
+	type: z.string().nullable(),
+	amount: z.string(),
+})
+
+/** How much of an issued document is settled by payments, credits, and write-offs. */
+export function settlementOf(status: string, balanceDue: string, total: bigint) {
+	if (status === 'draft' || status === 'void') return null
+	const balance = BigInt(balanceDue)
+	return balance === 0n ? 'settled' : balance === total ? 'open' : 'partial'
+}
+
+const invoiceSummaryRow = z.object({
+	id,
+	number: shortText,
+	status: invoiceStatus,
+	contactId: id,
+	contactName: shortText,
+	issueDate: date,
+	dueDate: date.nullable(),
+	total: z.string(),
+	balanceDue: z.string().nullable(),
+})
+
+/** Invoices by status, Contact, or part of the number, latest issue date first. */
+export async function listInvoices(
+	db: D1Database,
+	input: z.infer<typeof listInvoicesSchema>,
+) {
+	const { results } = await db
+		.prepare(`
+    SELECT * FROM (
+      SELECT i.id, i.number, i.status, i.contact_id AS contactId,
+          COALESCE(json_extract(i.billing_contact, '$.name'), c.name) AS contactName,
+          i.issue_date AS issueDate, i.due_date AS dueDate,
+          (SELECT CAST(COALESCE(SUM(net_amount + tax_amount), 0) AS TEXT)
+              FROM invoice_lines WHERE invoice_id = i.id) AS total,
+          CASE WHEN i.status != 'draft' THEN ${balanceDueSelect} END AS balanceDue
+      FROM invoices i JOIN contacts c ON c.id = i.contact_id
+      WHERE (?1 IS NULL OR i.status = ?1) AND (?2 IS NULL OR i.contact_id = ?2)
+          AND (?3 = '' OR instr(lower(i.number), lower(?3)) > 0)
+    ) WHERE ?4 = 0 OR (status = 'issued' AND balanceDue != '0')
+    ORDER BY issueDate DESC, number LIMIT ?5
+  `)
+		.bind(
+			input.status ?? null,
+			input.contactId ?? null,
+			input.number ?? '',
+			Number(input.openOnly ?? false),
+			input.limit,
+		)
+		.all()
+	return {
+		invoices: results.map((raw) => {
+			const row = invoiceSummaryRow.parse(raw)
+			return { ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) }
+		}),
 	}
 }
 
 export async function getInvoiceReceivable(db: D1Database, invoiceId: string) {
 	const invoice = await db
 		.prepare(`
-    SELECT contact_id, status, receivable_account_id FROM invoices WHERE id = ?
+    SELECT i.contact_id, i.status, i.receivable_account_id, ${balanceDueSelect} AS balance_due
+    FROM invoices i WHERE i.id = ?
   `)
 		.bind(invoiceId)
 		.first<
 			Pick<
 				z.infer<typeof invoiceRow>,
-				'contact_id' | 'status' | 'receivable_account_id'
+				'contact_id' | 'status' | 'receivable_account_id' | 'balance_due'
 			>
 		>()
 	if (!invoice) throw new LedgerError('Invoice does not exist', 404)
 	if (invoice.status !== 'issued' || !invoice.receivable_account_id) {
-		throw new LedgerError(
-			'Issue the Invoice before matching a bank receipt',
-			409,
-		)
+		throw new LedgerError('Only an issued Invoice takes a bank receipt', 409)
 	}
 	return {
 		accountId: invoice.receivable_account_id,
 		contactId: invoice.contact_id,
+		balanceDue: BigInt(invoice.balance_due),
 	}
 }
 
@@ -549,11 +667,12 @@ export async function issueInvoice(
 	input: z.infer<typeof issueInvoiceSchema>,
 ) {
 	const invoice = await getInvoice(db, input.invoiceId)
-	if (invoice.status === 'issued') return invoice
+	if (invoice.status !== 'draft') return invoice
 	if (invoice.total === '0')
 		throw new LedgerError('An issued Invoice needs a positive total')
-	const [{ books, accounts }, contact] = await Promise.all([
+	const [{ accounts }, books, contact] = await Promise.all([
 		getBooksConfig(db),
+		currentBooks(db),
 		findPrivateContact(db, invoice.contactId),
 	])
 	if (!books?.receivableAccountId) {
@@ -634,7 +753,7 @@ export async function issueInvoice(
 						.prepare(`
           UPDATE invoices
           SET status = 'issued', revision = ?, journal_entry_id = ?, receivable_account_id = ?,
-              billing_contact = ?, billing_contact_revision = ?, encrypted_billing_tax_id = ?
+              billing_contact = ?, billing_contact_revision = ?, encrypted_billing_tax_id = ?, seller = ?
           WHERE id = ?
         `)
 						.bind(
@@ -644,8 +763,57 @@ export async function issueInvoice(
 							JSON.stringify(readContact(contact)),
 							contact.revision,
 							contact.encrypted_tax_id,
+							JSON.stringify({ name: books.name, ...books.business }),
 							invoice.id,
 						),
+				],
+			},
+		)
+	} catch (error) {
+		documentWriteError(error)
+	}
+	return getInvoice(db, invoice.id)
+}
+
+/**
+ * Voids an issued Invoice: it posts the reversal of the issue entry on
+ * `postingDate` and sets the status to void in one batch. An Invoice with a
+ * receipt cannot void, because the receipt would leave a credit on a void
+ * document. Reverse each receipt first. A second call returns the void
+ * Invoice.
+ */
+export async function voidInvoice(
+	db: D1Database,
+	input: z.infer<typeof voidInvoiceSchema>,
+) {
+	const invoice = await getInvoice(db, input.invoiceId)
+	if (invoice.status === 'void') return invoice
+	if (invoice.status === 'draft' || !invoice.journalEntryId) {
+		throw new LedgerError('A draft Invoice has no posting to void', 409)
+	}
+	if (invoice.balanceDue !== invoice.total) {
+		throw new LedgerError(
+			'This Invoice has receipts or other postings. Reverse them before the void',
+			409,
+		)
+	}
+	try {
+		await reverseJournalEntry(
+			db,
+			{
+				entryId: invoice.journalEntryId,
+				postingDate: input.postingDate,
+				idempotencyKey: `invoice-void:${invoice.id}`,
+			},
+			{
+				document: true,
+				memo: `Void Invoice ${invoice.number}`,
+				after: (voidEntryId) => [
+					db
+						.prepare(`
+          UPDATE invoices SET status = 'void', revision = ?, void_journal_entry_id = ? WHERE id = ?
+        `)
+						.bind(invoice.revision + 1, voidEntryId, invoice.id),
 				],
 			},
 		)
