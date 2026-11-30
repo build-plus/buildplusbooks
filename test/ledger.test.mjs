@@ -1,20 +1,23 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { checkScenarioDocument } from './accounting-scenarios.mjs'
+import { beanCheck, beanCheckCommand, beancountLedger } from './beancount.mjs'
 
 const agentToken = 'test-only-agent-58c9a91059d44c16'
 const viewToken = 'test-only-view-4dff69c35e914010'
 const taxKey = Buffer.alloc(32, 51).toString('base64')
 const wrangler = './node_modules/.bin/wrangler'
 const localEnv = { ...process.env, WRANGLER_SEND_METRICS: 'false' }
+const updateDocuments = process.env.UPDATE_SCENARIOS === '1'
 
 function unusedPort() {
 	const socket = createServer()
@@ -56,13 +59,21 @@ async function startWorker(t) {
 		if (process.exitCode !== null) break
 		try {
 			const response = await fetch(url, { signal: AbortSignal.timeout(300) })
-			if (response.ok) return url
+			if (response.ok) return { url, storage }
 		} catch {
 			// Workers may need time to start the local runtime.
 		}
 		await delay(150)
 	}
 	assert.fail('Wrangler did not start.\n' + logs)
+}
+
+/** The SQLite file of the local D1 database of the Worker. */
+async function databaseFile(storage) {
+	const directory = join(storage, 'v3', 'd1', 'miniflare-D1DatabaseObject')
+	const files = (await readdir(directory)).filter((name) => name.endsWith('.sqlite') && name !== 'metadata.sqlite')
+	assert.equal(files.length, 1, 'Expected one local D1 database file.')
+	return join(directory, files[0])
 }
 
 function account(id, name, classification, normalBalance) {
@@ -78,183 +89,55 @@ const accounts = [
 	account('sales', 'Service Revenue', 'revenue', 'credit'),
 	account('supplies', 'Office Expense', 'expense', 'debit'),
 	account('adjustments', 'Expense Credits', 'expense', 'credit'),
+	account('trade-payables', 'Bills Payable', 'liability', 'credit'),
+	account('customer-credits', 'Customer Credits', 'liability', 'credit'),
+	account('bad-debt', 'Bad Debt Expense', 'expense', 'debit'),
 ]
+const coding = { project: 'Office' }
 
-test('Agent posts the reference scenario and the read-only browser shows the same journal', { timeout: 60_000 }, async (t) => {
-	const url = await startWorker(t)
-	const denied = await fetch(url + '/mcp', { method: 'POST' })
-	assert.equal(denied.status, 401)
-	const viewerDenied = await fetch(url + '/mcp', {
-		method: 'POST', headers: { Authorization: 'Bearer ' + viewToken },
-	})
-	assert.equal(viewerDenied.status, 401)
+function line(accountId, amount, lineCoding) {
+	return { accountId, amount, coding: lineCoding }
+}
+
+// Each step below sends the requests of an agent to one Worker with one D1
+// database. A later step reads the records of an earlier step. The last step
+// compares docs/accounting-scenarios.md with the results.
+test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_000 }, async (t) => {
+	const { url, storage } = await startWorker(t)
 	const client = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
-	await client.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
-		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
-	}))
 	t.after(() => client.close())
-	async function call(name, args = {}) {
-		const result = await client.callTool({ name, arguments: args })
-		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
-		return result.structuredContent.result
+
+	/** The tool calls of one MCP client. Each client has the token of one person or agent. */
+	function agent(mcp) {
+		return {
+			async call(name, args = {}) {
+				const result = await mcp.callTool({ name, arguments: args })
+				assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+				return result.structuredContent.result
+			},
+			/** Sends a request that the Worker must refuse. Returns the response text. */
+			async refused(name, args, expected) {
+				const result = await mcp.callTool({ name, arguments: args })
+				assert.equal(result.isError, true, name + ' was accepted: ' + result.content[0]?.text)
+				assert.match(result.content[0].text, expected)
+				return result.content[0].text
+			},
+		}
 	}
-	const chart = await call('configure_books', {
-		name: 'Reference Books',
-		currency: 'USD',
-		currencyScale: 2,
-		receivableAccountId: 'receivables',
-		taxPayableAccountId: 'sales-tax',
-		accounts,
-		dimensions: [{ id: 'project', name: 'Project', values: ['Office'] }],
-		requiredCoding: [{ accountId: 'supplies', dimensionId: 'project' }],
-	})
-	assert.equal(chart.accounts.length, 8)
-	const coding = { project: 'Office' }
-	function post(postingDate, idempotencyKey, lines) {
-		return call('post_journal_entry', { postingDate, idempotencyKey, memo: idempotencyKey, lines })
+	async function connect(token) {
+		const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
+		await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+			requestInit: { headers: { Authorization: 'Bearer ' + token } },
+		}))
+		t.after(() => mcp.close())
+		return agent(mcp)
 	}
-	function line(accountId, amount, lineCoding) {
-		return { accountId, amount, coding: lineCoding }
+	// `call` and `refused` use the owner token of the deployment.
+	const { call, refused } = agent(client)
+	function post(postingDate, memo, lines, more = {}) {
+		return call('post_journal_entry', { postingDate, idempotencyKey: memo, memo, lines, ...more })
 	}
-	const invalid = await client.callTool({
-		name: 'post_journal_entry',
-		arguments: {
-			postingDate: '2026-12-31',
-			idempotencyKey: 'invalid',
-			lines: [line('cash', '50'), line('capital', '-49')],
-		},
-	})
-	assert.equal(invalid.isError, true)
-	const invalidCoding = await client.callTool({
-		name: 'post_journal_entry',
-		arguments: {
-			postingDate: '2027-01-31',
-			idempotencyKey: 'missing-coding',
-			lines: [line('supplies', '4000'), line('payables', '-4000')],
-		},
-	})
-	assert.equal(invalidCoding.isError, true)
-	const opening = [line('cash', '10000'), line('capital', '-10000')]
-	const [first, retry] = await Promise.all([
-		post('2026-12-31', 'opening', opening),
-		post('2026-12-31', 'opening', opening),
-	])
-	assert.equal(first.id, retry.id)
-	const sale = await post('2026-12-31', 'Cash sale', [line('cash', '2000'), line('sales', '-2000')])
-	const contact = await call('save_contact', {
-		name: 'Warehouse Customer',
-		billingAddress: { line1: '1 Market Street', city: 'Albany', country: 'US' },
-		tax: { registrationNumber: '123456789' },
-	})
-	assert.equal(JSON.stringify(contact).includes('123456789'), false)
-	const draft = await call('save_invoice', {
-		contactId: contact.id,
-		number: 'INV-01',
-		issueDate: '2027-01-10',
-		lines: [{ description: 'Service', quantity: '1', revenueAccountId: 'sales', unitPrice: '12000', taxAmount: '800' }],
-	})
-	const invoice = await call('issue_invoice', { invoiceId: draft.id })
-	assert.equal(invoice.total, '12800')
-	assert.equal((await call('issue_invoice', { invoiceId: draft.id })).journalEntryId, invoice.journalEntryId)
-	const invoiceEntry = await call('get_journal_entry', { entryId: invoice.journalEntryId })
-	assert.ok(invoiceEntry.lines.some((entry) => entry.accountId === 'sales' && entry.source.id === invoice.lines[0].id))
-	await call('save_contact', {
-		id: contact.id, revision: contact.revision, name: 'New Customer Name',
-	})
-	const issued = await call('get_invoice', { invoiceId: draft.id })
-	assert.equal(issued.contact.name, 'Warehouse Customer')
-
-	const csv = 'Date,Details,Amount,Id\n2027-01-20,"Receipt, invoice 1",128.00,bank-1\n'
-	const mapping = { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } }
-	const csvInput = { csv, accountId: 'cash', mapping }
-	const preview = await call('import_bank_csv', { ...csvInput, mode: 'preview' })
-	assert.equal(preview.rows[0].amount, '12800')
-	const receipt = { ...csvInput, mode: 'post', rows: [{ rowNumber: 2, invoiceId: invoice.id }] }
-	const postedReceipt = (await call('import_bank_csv', receipt)).rows[0]
-	const repeatedReceipt = (await call('import_bank_csv', receipt)).rows[0]
-	assert.equal(postedReceipt.status, 'posted')
-	assert.equal(repeatedReceipt.status, 'already_posted')
-	assert.equal(repeatedReceipt.journalEntryId, postedReceipt.journalEntryId)
-
-	const cost = await post('2027-01-31', 'Supplier cost', [line('supplies', '4000', coding), line('payables', '-4000')])
-	const reversal = await call('reverse_journal_entry', { entryId: cost.id, postingDate: '2027-02-01', idempotencyKey: 'cost-reversal' })
-	const profitReports = await Promise.all([
-		{ from: '2026-12-31', to: '2026-12-31' },
-		{ from: '2027-01-01', to: '2027-01-31' },
-		{ from: '2027-02-01', to: '2027-02-01' },
-	].map((range) => call('get_profit_and_loss', range)))
-	assert.deepEqual(profitReports.map(({ revenue, expenses, netProfit }) => [revenue, expenses, netProfit]), [
-		['2000', '0', '2000'],
-		['12000', '4000', '8000'],
-		['0', '-4000', '4000'],
-	])
-	const balanceSheets = await Promise.all(
-		['2027-01-19', '2027-01-20', '2027-01-31', '2027-02-01']
-			.map((asOf) => call('get_balance_sheet', { asOf })),
-	)
-	assert.deepEqual(balanceSheets.map(({ accounts, assets, liabilities, equity }) => [
-		accounts.find((account) => account.accountId === 'cash').amount,
-		accounts.find((account) => account.accountId === 'receivables').amount,
-		assets, liabilities, equity,
-	]), [
-		['12000', '12800', '24800', '800', '24000'],
-		['24800', '0', '24800', '800', '24000'],
-		['24800', '0', '24800', '4800', '20000'],
-		['24800', '0', '24800', '800', '24000'],
-	])
-	const januaryEnd = balanceSheets[2]
-	assert.deepEqual([januaryEnd.postedEquity, januaryEnd.earnings], ['10000', '10000'])
-	assert.deepEqual(
-		januaryEnd.accounts.map(({ accountId, signedAmount }) => [accountId, signedAmount]).sort(),
-		[['capital', '-10000'], ['cash', '24800'], ['payables', '-4000'], ['receivables', '0'], ['sales-tax', '-800']],
-	)
-
-	const checking = await call('list_journal_entries', { accountId: 'cash', limit: 1 })
-	assert.ok(checking.nextCursor)
-	assert.equal(checking.entries[0].debit, '12800')
-	const second = await call('list_journal_entries', { accountId: 'cash', limit: 1, cursor: checking.nextCursor })
-	assert.notEqual(second.entries[0].id, checking.entries[0].id)
-
-	// Equal-looking rows in one export can be real, separate payments.
-	const overlapMapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
-	const equalPayments = 'Date,Details,Amount\n2027-02-04,Two supplies,-2.00\n2027-02-04,Two supplies,-2.00'
-	const matched = await call('import_bank_csv', {
-		mode: 'post', csv: equalPayments, accountId: 'cash', mapping: overlapMapping,
-		rows: [2, 3].map((rowNumber) => ({ rowNumber, offsetAccountId: 'supplies', coding })),
-	})
-	assert.deepEqual(matched.rows.map((row) => row.status), ['posted', 'posted'])
-	const overlap = await call('import_bank_csv', {
-		mode: 'preview', csv: equalPayments + '\n', accountId: 'cash', mapping: overlapMapping,
-	})
-	assert.deepEqual(overlap.rows.map((row) => row.status), ['possible_duplicate', 'possible_duplicate'])
-
-	const home = await fetch(url, { redirect: 'manual' })
-	assert.equal(home.status, 303)
-	assert.equal(home.headers.get('location'), '/ledger')
-	const instructions = await fetch(url + '/llms.txt')
-	assert.equal(instructions.status, 200)
-	assert.match(instructions.headers.get('content-type'), /^text\/plain/)
-	assert.equal(await instructions.text(), await readFile(new URL('../llms.txt', import.meta.url), 'utf8'))
-	const login = await fetch(url + '/ledger/login', {
-		redirect: 'manual',
-		method: 'POST',
-		headers: { Origin: url },
-		body: new URLSearchParams({ token: viewToken }),
-	})
-	assert.equal(login.status, 303)
-	const cookie = login.headers.get('set-cookie').split(';')[0]
-	const ledger = await fetch(url + '/ledger?accountId=cash&entryId=' + checking.entries[0].id, {
-		headers: { Cookie: cookie },
-	})
-	assert.equal(ledger.status, 200)
-	const html = await ledger.text()
-	assert.match(html, /Reference Books/)
-	assert.match(html, /Checking/)
-	assert.match(html, /Customer Balances/)
-	assert.match(html, /Receipt, invoice 1/)
-	assert.match(html, /128\.00/)
-	assert.equal((await fetch(url + '/ledger', { method: 'POST', headers: { Cookie: cookie } })).status, 405)
-
+	/** Reads a posted entry and checks its date, its lines, and that it balances. */
 	async function trace(title, explanation, id, date, expectedLines) {
 		const entry = await call('get_journal_entry', { entryId: id })
 		assert.equal(entry.postingDate, date)
@@ -262,54 +145,1101 @@ test('Agent posts the reference scenario and the read-only browser shows the sam
 		assert.equal(entry.lines.reduce((sum, { amount }) => sum + BigInt(amount), 0n), 0n)
 		return { title, explanation, entry }
 	}
-	const sales = await Promise.all([
-		trace('Record the owner contribution', 'The owner contributes 100.00 in cash.', first.id,
-			'2026-12-31', [['cash', '10000'], ['capital', '-10000']]),
-		trace('Record the cash sale', 'The customer pays 20.00 on the sale date.', sale.id,
-			'2026-12-31', [['cash', '2000'], ['sales', '-2000']]),
-		trace('Issue the Invoice', 'The business bills 120.00 for services and 8.00 in tax.', invoice.journalEntryId,
-			'2027-01-10', [['receivables', '12800'], ['sales', '-12000'], ['sales-tax', '-800']]),
-		trace('Collect the Invoice', 'The CSV receipt applies 128.00 to the issued Invoice.', postedReceipt.journalEntryId,
-			'2027-01-20', [['cash', '12800'], ['receivables', '-12800']]),
-		trace('Record the supplier cost', 'The business records a 40.00 cost and a matching liability.', cost.id,
-			'2027-01-31', [['supplies', '4000'], ['payables', '-4000']]),
-		trace('Reverse the supplier cost', 'The reversal posts on February 1 and keeps the January cost in its original period.', reversal.id,
-			'2027-02-01', [['supplies', '-4000'], ['payables', '4000']]),
-	])
-	const [, , invoiceAction, receiptAction, costAction, reversalAction] = sales
-	assert.deepEqual(invoiceAction.entry.source, { type: 'invoice', id: invoice.id })
-	assert.deepEqual(invoiceAction.entry.lines[1].source, { type: 'invoice_line', id: invoice.lines[0].id })
-	assert.equal(receiptAction.entry.source.type, 'bank_csv')
-	assert.deepEqual(receiptAction.entry.lines[1].source, { type: 'invoice', id: invoice.id })
-	assert.equal(receiptAction.entry.contactId, contact.id)
-	assert.deepEqual(costAction.entry.lines[0].coding, coding)
-	assert.deepEqual(reversalAction.entry.lines[0].coding, coding)
-	assert.equal(costAction.entry.reversedByEntryId, reversal.id)
-	assert.equal(reversalAction.entry.reversesEntryId, cost.id)
-	assert.deepEqual(reversalAction.entry.source, { type: 'reversal', id: cost.id })
-	assert.notEqual(matched.rows[0].journalEntryId, matched.rows[1].journalEntryId)
-	const payments = await Promise.all(matched.rows.map(({ rowNumber, journalEntryId }) =>
-		trace('Post CSV row ' + rowNumber, 'The business pays 2.00 for supplies.', journalEntryId, '2027-02-04',
-			[['cash', '-200'], ['supplies', '200']]),
-	))
-	const journal = await call('list_journal_entries')
-	assert.equal(journal.nextCursor, null)
-	assert.deepEqual(journal.entries.map(({ id }) => id).sort(), [...sales, ...payments].map(({ entry }) => entry.id).sort())
-	const references = new Map([
-		[contact.id, issued.contact.name],
-		[invoice.id, issued.number],
-		[invoice.lines[0].id, issued.number + ' line 1'],
-		[receiptAction.entry.source.id, 'receipt row 2'],
-		[cost.id, 'of the January 31 supplier cost'],
-		...payments.map(({ entry }, index) => [entry.source.id, 'row ' + matched.rows[index].rowNumber]),
-	])
-	await checkScenarioDocument({
-		sales, invoice: issued, profitReports, balanceSheets, references,
-		csv: {
-			payments,
-			first: { label: 'First export', rows: matched.rows },
-			overlap: { label: 'Overlapping export', rows: overlap.rows },
-			receiptRetry: repeatedReceipt,
-		},
+	const totals = ({ assets, liabilities, equity }) => [assets, liabilities, equity]
+
+	let first, sale, contact, invoice, issued, postedReceipt, repeatedReceipt, cost, reversal
+	let profitReports, balanceSheets, matched, overlap, sales, payments, voided
+	let access, accountant, bookkeeper, viewer, bills, settlement, statements
+	const bank = { entries: [], results: [], references: [] }
+	const close = { refusals: [] }
+	const guards = []
+
+	await t.test('Only the agent token opens the tools', async () => {
+		assert.equal((await fetch(url + '/mcp', { method: 'POST' })).status, 401)
+		const viewer = await fetch(url + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + viewToken } })
+		assert.equal(viewer.status, 401)
+		await client.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+			requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+		}))
+		assert.match(client.getInstructions(), /append-only/)
 	})
+
+	await t.test('The agent sets up the Books and the chart of accounts', async () => {
+		const chart = await call('configure_books', {
+			name: 'Reference Books',
+			currency: 'USD',
+			currencyScale: 2,
+			receivableAccountId: 'receivables',
+			taxPayableAccountId: 'sales-tax',
+			payableAccountId: 'trade-payables',
+			customerCreditAccountId: 'customer-credits',
+			timeZone: 'America/New_York',
+			fiscalYearStartMonth: 1,
+			business: {
+				legalName: 'Reference Books LLC',
+				address: { line1: '10 Main Street', city: 'Albany', region: 'NY', postalCode: '12207', country: 'US' },
+				taxRegistrationNumber: '00-0000000',
+			},
+			accounts,
+			dimensions: [{ id: 'project', name: 'Project', values: ['Office'] }],
+			requiredCoding: [{ accountId: 'supplies', dimensionId: 'project' }],
+		})
+		assert.equal(chart.accounts.length, 11)
+		assert.equal(chart.closedThrough, null)
+		assert.deepEqual([chart.books.timeZone, chart.books.fiscalYearStartMonth], ['America/New_York', 1])
+		// A later change of one setting keeps the other settings.
+		const renamed = await call('configure_books', { business: { ...chart.books.business, email: 'books@example.com' } })
+		assert.deepEqual(
+			[renamed.books.name, renamed.books.payableAccountId, renamed.books.business.legalName, renamed.books.business.email],
+			['Reference Books', 'trade-payables', 'Reference Books LLC', 'books@example.com'],
+		)
+		await refused('configure_books', { timeZone: 'Mars/Olympus' }, /IANA time zone/)
+		await refused('configure_books', { payableAccountId: 'cash' }, /Liability accounts/)
+	})
+
+	await t.test('Each person and agent has a grant with a role', async () => {
+		const grant = (name, kind, role) => call('grant_access', { name, kind, role })
+		access = {
+			accountant: await grant('Ana Reyes', 'person', 'accountant'),
+			bookkeeper: await grant('Bookkeeping agent of Ana Reyes', 'agent', 'bookkeeper'),
+			viewer: await grant('Sam Okafor', 'person', 'viewer'),
+			refusals: [],
+		}
+		assert.match(access.bookkeeper.token, /^bpb_[0-9a-f]{64}$/)
+		accountant = await connect(access.accountant.token)
+		bookkeeper = await connect(access.bookkeeper.token)
+		viewer = await connect(access.viewer.token)
+		assert.deepEqual(await bookkeeper.call('get_my_access'), {
+			id: access.bookkeeper.grant.id, name: 'Bookkeeping agent of Ana Reyes', kind: 'agent', role: 'bookkeeper',
+		})
+		assert.equal((await viewer.call('get_books_config')).books.name, 'Reference Books')
+		const refuse = async (who, action, name, args, expected) => {
+			access.refusals.push([action, await who.refused(name, args, expected)])
+		}
+		const entry = { postingDate: '2026-02-01', idempotencyKey: 'viewer-entry', lines: [line('cash', '100'), line('capital', '-100')] }
+		await refuse(viewer, 'The viewer posts a Journal Entry', 'post_journal_entry', entry, /needs the role bookkeeper/)
+		await refuse(bookkeeper, 'The bookkeeping agent closes a period', 'close_period', { periodEnd: '2025-12-31' }, /needs the role accountant/)
+		await refuse(bookkeeper, 'The bookkeeping agent changes the chart of accounts', 'configure_books', { name: 'Other Books' }, /needs the role accountant/)
+		await refuse(accountant, 'The accountant grants access', 'grant_access', { name: 'Friend', kind: 'person', role: 'owner' }, /needs the role owner/)
+		await refuse(accountant, 'The accountant reads the access records', 'list_access', {}, /needs the role owner/)
+		const unknown = await fetch(url + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer bpb_' + '0'.repeat(64) } })
+		assert.equal(unknown.status, 401)
+		// The Worker keeps the hash of a token and shows the token once.
+		assert.equal(JSON.stringify(await call('list_access')).includes(access.bookkeeper.token), false)
+	})
+
+	await t.test('The Worker refuses an entry that does not balance or lacks required coding', async () => {
+		await refused('post_journal_entry', {
+			postingDate: '2025-12-31', idempotencyKey: 'invalid', lines: [line('cash', '50'), line('capital', '-49')],
+		}, /sum to zero/)
+		await refused('post_journal_entry', {
+			postingDate: '2026-01-31', idempotencyKey: 'missing-coding',
+			lines: [line('supplies', '4000'), line('payables', '-4000')],
+		}, /missing required coding/)
+		await refused('post_journal_entry', {
+			postingDate: '2026-02-30', idempotencyKey: 'no-such-day', lines: [line('cash', '50'), line('capital', '-50')],
+		}, /date/i)
+		assert.deepEqual((await call('list_journal_entries')).entries, [])
+	})
+
+	await t.test('A retry with the same idempotency key returns the first entry', async () => {
+		const opening = [line('cash', '10000'), line('capital', '-10000')]
+		const [one, two] = await Promise.all([
+			post('2025-12-31', 'Owner contribution', opening),
+			post('2025-12-31', 'Owner contribution', opening),
+		])
+		assert.equal(one.id, two.id)
+		first = one
+		await refused('post_journal_entry', {
+			postingDate: '2025-12-31', idempotencyKey: 'Owner contribution', memo: 'Owner contribution',
+			lines: [line('cash', '99999'), line('capital', '-99999')],
+		}, /already belongs to a different Journal Entry/)
+		sale = await post('2025-12-31', 'Cash sale', [line('cash', '2000'), line('sales', '-2000')])
+	})
+
+	await t.test('Issuing an Invoice posts the receivable, revenue, and tax once', async () => {
+		contact = await call('save_contact', {
+			name: 'Warehouse Customer',
+			billingAddress: { line1: '1 Market Street', city: 'Albany', country: 'US' },
+			tax: { registrationNumber: '123456789' },
+		})
+		assert.equal(JSON.stringify(contact).includes('123456789'), false)
+		const draft = await call('save_invoice', {
+			contactId: contact.id,
+			number: 'INV-01',
+			issueDate: '2026-01-10',
+			lines: [{ description: 'Service', quantity: '1', revenueAccountId: 'sales', unitPrice: '12000', taxAmount: '800' }],
+		})
+		assert.equal(draft.balanceDue, null)
+		invoice = await call('issue_invoice', { invoiceId: draft.id })
+		assert.equal(invoice.total, '12800')
+		assert.equal(invoice.balanceDue, '12800')
+		assert.equal((await call('issue_invoice', { invoiceId: draft.id })).journalEntryId, invoice.journalEntryId)
+		const invoiceEntry = await call('get_journal_entry', { entryId: invoice.journalEntryId })
+		assert.ok(invoiceEntry.lines.some((entry) => entry.accountId === 'sales' && entry.source.id === invoice.lines[0].id))
+		await refused('save_invoice', {
+			id: draft.id, revision: invoice.revision, contactId: contact.id, number: 'INV-01', issueDate: '2026-01-11',
+			lines: [{ description: 'Service', revenueAccountId: 'sales', unitPrice: '1' }],
+		}, /Issued and void Invoices are fixed/)
+
+		// The issued Invoice keeps the billing details of its issue date.
+		await call('save_contact', { id: contact.id, revision: contact.revision, name: 'New Customer Name' })
+		issued = await call('get_invoice', { invoiceId: draft.id })
+		assert.equal(issued.contact.name, 'Warehouse Customer')
+		const open = await call('list_invoices', { openOnly: true })
+		assert.deepEqual(open.invoices.map(({ number, total, balanceDue }) => [number, total, balanceDue]), [['INV-01', '12800', '12800']])
+	})
+
+	await t.test('A bank CSV receipt settles the Invoice once', async () => {
+		const csv = 'Date,Details,Amount,Id\n2026-01-20,"Receipt, invoice 1",128.00,bank-1\n'
+		const mapping = { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } }
+		const csvInput = { csv, accountId: 'cash', mapping }
+		const preview = await call('import_bank_csv', { ...csvInput, mode: 'preview' })
+		assert.equal(preview.rows[0].amount, '12800')
+		const receipt = { ...csvInput, mode: 'post', rows: [{ rowNumber: 2, invoiceId: invoice.id }] }
+		postedReceipt = (await call('import_bank_csv', receipt)).rows[0]
+		repeatedReceipt = (await call('import_bank_csv', receipt)).rows[0]
+		assert.equal(postedReceipt.status, 'posted')
+		assert.equal(repeatedReceipt.status, 'already_posted')
+		assert.equal(repeatedReceipt.journalEntryId, postedReceipt.journalEntryId)
+		assert.equal((await call('get_invoice', { invoiceId: invoice.id })).balanceDue, '0')
+		assert.deepEqual((await call('list_invoices', { openOnly: true })).invoices, [])
+
+		// A second receipt for the paid Invoice does not post.
+		const second = await call('import_bank_csv', {
+			...csvInput, mode: 'post', csv: 'Date,Details,Amount,Id\n2026-01-21,Second receipt,128.00,bank-2\n',
+			rows: [{ rowNumber: 2, invoiceId: invoice.id }],
+		})
+		assert.equal(second.rows[0].status, 'needs_review')
+		assert.match(second.rows[0].error, /more than the balance due/)
+	})
+
+	await t.test('A reversal corrects a posted entry on its own date', async () => {
+		cost = await post('2026-01-31', 'Supplier cost', [line('supplies', '4000', coding), line('payables', '-4000')])
+		await refused('reverse_journal_entry', {
+			entryId: cost.id, postingDate: '2026-01-30', idempotencyKey: 'early-reversal',
+		}, /on or after the date of the original/)
+		reversal = await call('reverse_journal_entry', { entryId: cost.id, postingDate: '2026-02-01', idempotencyKey: 'cost-reversal' })
+		await refused('reverse_journal_entry', {
+			entryId: cost.id, postingDate: '2026-02-02', idempotencyKey: 'second-reversal',
+		}, /already has a reversal/)
+	})
+
+	await t.test('The P&L and Balance Sheet agree with the posted lines at each cutoff', async () => {
+		profitReports = await Promise.all([
+			{ from: '2025-12-31', to: '2025-12-31' },
+			{ from: '2026-01-01', to: '2026-01-31' },
+			{ from: '2026-02-01', to: '2026-02-01' },
+		].map((range) => call('get_profit_and_loss', range)))
+		assert.deepEqual(profitReports.map(({ revenue, expenses, netProfit }) => [revenue, expenses, netProfit]), [
+			['2000', '0', '2000'],
+			['12000', '4000', '8000'],
+			['0', '-4000', '4000'],
+		])
+		balanceSheets = await Promise.all(
+			['2026-01-19', '2026-01-20', '2026-01-31', '2026-02-01']
+				.map((asOf) => call('get_balance_sheet', { asOf })),
+		)
+		assert.deepEqual(balanceSheets.map(({ accounts, assets, liabilities, equity }) => [
+			accounts.find((account) => account.accountId === 'cash').amount,
+			accounts.find((account) => account.accountId === 'receivables').amount,
+			assets, liabilities, equity,
+		]), [
+			['12000', '12800', '24800', '800', '24000'],
+			['24800', '0', '24800', '800', '24000'],
+			['24800', '0', '24800', '4800', '20000'],
+			['24800', '0', '24800', '800', '24000'],
+		])
+		for (const { assets, liabilities, equity } of balanceSheets) {
+			assert.equal(BigInt(assets), BigInt(liabilities) + BigInt(equity))
+		}
+		const januaryEnd = balanceSheets[2]
+		assert.deepEqual([januaryEnd.postedEquity, januaryEnd.earnings], ['10000', '10000'])
+		assert.deepEqual(
+			januaryEnd.accounts.map(({ accountId, signedAmount }) => [accountId, signedAmount]).sort(),
+			[['capital', '-10000'], ['cash', '24800'], ['customer-credits', '0'], ['payables', '-4000'], ['receivables', '0'], ['sales-tax', '-800'], ['trade-payables', '0']],
+		)
+		// Profit before the fiscal year of the cutoff is retained earnings.
+		assert.deepEqual(
+			[januaryEnd.fiscalYearStart, januaryEnd.retainedEarnings, januaryEnd.currentYearEarnings],
+			['2026-01-01', '2000', '8000'],
+		)
+	})
+
+	await t.test('Two equal bank payments post once each across overlapping exports', async () => {
+		const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+		const equalPayments = 'Date,Details,Amount\n2026-02-04,Two supplies,-2.00\n2026-02-04,Two supplies,-2.00'
+		matched = await call('import_bank_csv', {
+			mode: 'post', csv: equalPayments, accountId: 'cash', mapping,
+			rows: [2, 3].map((rowNumber) => ({ rowNumber, offsetAccountId: 'supplies', coding })),
+		})
+		assert.deepEqual(matched.rows.map((row) => row.status), ['posted', 'posted'])
+		assert.notEqual(matched.rows[0].journalEntryId, matched.rows[1].journalEntryId)
+		const anotherExport = 'Amount,Details,Date\n-2.00,Two supplies,2026-02-04\n-2.00,Two supplies,2026-02-04'
+		overlap = await call('import_bank_csv', { mode: 'preview', csv: anotherExport, accountId: 'cash', mapping })
+		assert.deepEqual(overlap.rows.map((row) => row.status), ['already_posted', 'already_posted'])
+		assert.deepEqual(overlap.rows.map((row) => row.journalEntryId), matched.rows.map((row) => row.journalEntryId))
+		const retry = await call('import_bank_csv', {
+			mode: 'post', csv: anotherExport, accountId: 'cash', mapping,
+			rows: [2, 3].map((rowNumber) => ({ rowNumber, offsetAccountId: 'supplies', coding })),
+		})
+		assert.deepEqual(retry.rows.map((row) => row.status), ['already_posted', 'already_posted'])
+		const ambiguous = await call('import_bank_csv', {
+			mode: 'preview', csv: 'Date,Details,Amount,Other\n2026-02-04,Two supplies,-2.00,changed',
+			accountId: 'cash', mapping,
+		})
+		assert.equal(ambiguous.rows[0].status, 'possible_duplicate')
+		assert.equal(ambiguous.rows[0].candidates.length, 2)
+	})
+
+	await t.test('Each posted entry keeps its lines, sources, and coding', async () => {
+		sales = await Promise.all([
+			trace('Record the owner contribution', 'The owner contributes 100.00 in cash.', first.id,
+				'2025-12-31', [['cash', '10000'], ['capital', '-10000']]),
+			trace('Record the cash sale', 'The customer pays 20.00 on the sale date.', sale.id,
+				'2025-12-31', [['cash', '2000'], ['sales', '-2000']]),
+			trace('Issue the Invoice', 'The business bills 120.00 for services and 8.00 in tax.', invoice.journalEntryId,
+				'2026-01-10', [['receivables', '12800'], ['sales', '-12000'], ['sales-tax', '-800']]),
+			trace('Collect the Invoice', 'The CSV receipt applies 128.00 to the issued Invoice.', postedReceipt.journalEntryId,
+				'2026-01-20', [['cash', '12800'], ['receivables', '-12800']]),
+			trace('Record the supplier cost', 'The business records a 40.00 cost and a matching liability.', cost.id,
+				'2026-01-31', [['supplies', '4000'], ['payables', '-4000']]),
+			trace('Reverse the supplier cost', 'The reversal posts on February 1 and keeps the January cost in its original period.', reversal.id,
+				'2026-02-01', [['supplies', '-4000'], ['payables', '4000']]),
+		])
+		const [, , invoiceAction, receiptAction, costAction, reversalAction] = sales
+		assert.deepEqual(invoiceAction.entry.source, { type: 'invoice', id: invoice.id })
+		assert.deepEqual(invoiceAction.entry.lines[1].source, { type: 'invoice_line', id: invoice.lines[0].id })
+		assert.equal(receiptAction.entry.source.type, 'bank_csv')
+		assert.deepEqual(receiptAction.entry.lines[1].source, { type: 'invoice', id: invoice.id })
+		assert.equal(receiptAction.entry.contactId, contact.id)
+		assert.deepEqual(costAction.entry.lines[0].coding, coding)
+		assert.deepEqual(reversalAction.entry.lines[0].coding, coding)
+		assert.equal(costAction.entry.reversedByEntryId, reversal.id)
+		assert.equal(reversalAction.entry.reversesEntryId, cost.id)
+		assert.deepEqual(reversalAction.entry.source, { type: 'reversal', id: cost.id })
+		payments = await Promise.all(matched.rows.map(({ rowNumber, journalEntryId }) =>
+			trace('Post CSV row ' + rowNumber, 'The business pays 2.00 for supplies.', journalEntryId, '2026-02-04',
+				[['cash', '-200'], ['supplies', '200']]),
+		))
+		const journal = await call('list_journal_entries')
+		assert.equal(journal.nextCursor, null)
+		assert.deepEqual(journal.entries.map(({ id }) => id).sort(), [...sales, ...payments].map(({ entry }) => entry.id).sort())
+		// Each entry has the next entry number. Entries of one date list by number, latest first.
+		assert.deepEqual(journal.entries.map(({ sequence }) => sequence), [8, 7, 6, 5, 4, 3, 2, 1])
+		assert.deepEqual(journal.entries.map(({ memo }) => memo), [
+			'Two supplies', 'Two supplies', 'Reversal of Supplier cost', 'Supplier cost',
+			'Receipt, invoice 1', 'Invoice INV-01', 'Cash sale', 'Owner contribution',
+		])
+		assert.equal(journal.entries[0].id, matched.rows[1].journalEntryId)
+
+		const checking = await call('list_journal_entries', { accountId: 'cash', limit: 1 })
+		assert.ok(checking.nextCursor)
+		assert.equal(checking.entries[0].credit, '200')
+		const second = await call('list_journal_entries', { accountId: 'cash', limit: 1, cursor: checking.nextCursor })
+		assert.equal(second.entries[0].id, matched.rows[0].journalEntryId)
+	})
+
+	await t.test('A period close locks the Journal through its date', async () => {
+		const januaryBefore = await call('get_balance_sheet', { asOf: '2026-01-31' })
+		const refuse = async (action, name, args, expected) => {
+			close.refusals.push([action, await refused(name, args, expected)])
+		}
+
+		// A period closes after it ends, and December closes first.
+		await refuse('Close a period that has not ended', 'close_period', { periodEnd: '2999-12-31' }, /has not ended/)
+		close.december = await accountant.call('close_period', { periodEnd: '2025-12-31', note: 'Year end' })
+		assert.equal(close.december.closedByName, 'Ana Reyes')
+		assert.deepEqual(close.december.checks.map(({ check, passed }) => [check, passed]), [
+			['journal_balances', true], ['draft_invoices', true], ['draft_bills', true],
+			['receivables_match_invoices', true], ['payables_match_bills', true],
+		])
+		assert.deepEqual(close.december.snapshot, {
+			currency: 'USD', periodStart: null, periodEnd: '2025-12-31', entryCount: 2, periodEntryCount: 2,
+			assets: '12000', liabilities: '0', equity: '12000', revenue: '2000', expenses: '0', netProfit: '2000',
+		})
+
+		// A draft Invoice dated in January holds the January close.
+		const draft = await call('save_invoice', {
+			contactId: contact.id, number: 'INV-02', issueDate: '2026-01-25',
+			lines: [{ description: 'Follow-up service', revenueAccountId: 'sales', unitPrice: '5000' }],
+		})
+		const review = (await call('get_close_status', { periodEnd: '2026-01-31' })).review
+		assert.equal(review.checksPass, false)
+		assert.deepEqual(review.checks.find(({ check }) => check === 'draft_invoices'), {
+			check: 'draft_invoices', passed: false, count: 1, amount: '0',
+		})
+		await refuse('Close January with a draft Invoice dated January 25', 'close_period', { periodEnd: '2026-01-31' }, /draft_invoices/)
+		await call('save_invoice', {
+			id: draft.id, revision: draft.revision, contactId: contact.id, number: 'INV-02', issueDate: '2026-02-10',
+			lines: [{ description: 'Follow-up service', revenueAccountId: 'sales', unitPrice: '5000' }],
+		})
+
+		close.january = await call('close_period', { periodEnd: '2026-01-31', note: 'January close' })
+		assert.deepEqual(close.january.snapshot, {
+			currency: 'USD', periodStart: '2026-01-01', periodEnd: '2026-01-31', entryCount: 5, periodEntryCount: 3,
+			assets: '24800', liabilities: '4800', equity: '20000', revenue: '12000', expenses: '4000', netProfit: '8000',
+		})
+		assert.deepEqual(totals(close.january.snapshot), totals(januaryBefore))
+		assert.equal((await call('close_period', { periodEnd: '2026-01-31' })).id, close.january.id)
+		assert.equal((await call('get_books_config')).closedThrough, '2026-01-31')
+
+		// The closed period refuses a new entry, a reversal, an Invoice, and a bank row.
+		const bill = [line('supplies', '1500', coding), line('payables', '-1500')]
+		await refuse('Post an entry dated January 28', 'post_journal_entry', {
+			postingDate: '2026-01-28', idempotencyKey: 'January utilities bill', lines: bill,
+		}, /closed through 2026-01-31/)
+		await refuse('Reverse the cash sale on January 15', 'reverse_journal_entry', {
+			entryId: sale.id, postingDate: '2026-01-15', idempotencyKey: 'late-reversal',
+		}, /closed through 2026-01-31/)
+		await refuse('Close December again', 'close_period', { periodEnd: '2025-12-31' }, /already closed through 2026-01-31/)
+		await refuse('Reopen December while January is closed', 'reopen_period', {
+			periodEnd: '2025-12-31', reason: 'Wrong period',
+		}, /Only the latest closed period can reopen/)
+		const lateInvoice = await call('save_invoice', {
+			contactId: contact.id, number: 'INV-03', issueDate: '2026-01-30',
+			lines: [{ description: 'Late service', revenueAccountId: 'sales', unitPrice: '100' }],
+		})
+		await refuse('Issue an Invoice dated January 30', 'issue_invoice', { invoiceId: lateInvoice.id }, /closed through 2026-01-31/)
+		await call('save_invoice', {
+			id: lateInvoice.id, revision: lateInvoice.revision, contactId: contact.id, number: 'INV-03', issueDate: '2026-02-07',
+			lines: [{ description: 'Late service', revenueAccountId: 'sales', unitPrice: '100' }],
+		})
+
+		// A late event posts in the open period and keeps its event date.
+		const lateBill = await post('2026-02-05', 'January utilities bill', bill, { eventDate: '2026-01-28' })
+		const courier = {
+			csv: 'Date,Details,Amount,Id\n2026-01-30,Courier,-3.00,bank-3\n', accountId: 'cash',
+			mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+		}
+		const courierRow = { rowNumber: 2, offsetAccountId: 'supplies', coding }
+		const held = (await call('import_bank_csv', { ...courier, mode: 'post', rows: [courierRow] })).rows[0]
+		assert.equal(held.status, 'needs_review')
+		assert.match(held.error, /closed through 2026-01-31/)
+		close.refusals.push(['Post a bank CSV row dated January 30', held.error])
+		const lateRow = (await call('import_bank_csv', {
+			...courier, mode: 'post', rows: [{ ...courierRow, postingDate: '2026-02-06' }],
+		})).rows[0]
+		assert.equal(lateRow.status, 'posted')
+		close.late = [
+			await trace('Post a late bill in the open period', 'A January utilities bill of 15.00 arrives after the close. It posts on February 5 with January 28 as its event date.',
+				lateBill.id, '2026-02-05', [['supplies', '1500'], ['payables', '-1500']]),
+			await trace('Post a late bank row in the open period', 'A bank export shows a 3.00 courier payment dated January 30. The row posts on February 6 with the bank date as its event date.',
+				lateRow.journalEntryId, '2026-02-06', [['cash', '-300'], ['supplies', '300']]),
+		]
+		assert.deepEqual(close.late.map(({ entry }) => entry.eventDate), ['2026-01-28', '2026-01-30'])
+		assert.deepEqual(totals(await call('get_balance_sheet', { asOf: '2026-01-31' })), totals(januaryBefore))
+
+		// A reopen needs a reason. The first record stays, and the next close writes a new one.
+		const reopened = await call('reopen_period', { periodEnd: '2026-01-31', reason: 'Record a missed January bank fee' })
+		assert.equal(reopened.closedThrough, '2025-12-31')
+		const fee = await post('2026-01-31', 'January bank fee', [line('supplies', '500', coding), line('cash', '-500')])
+		close.fee = await trace('Record a fee after the reopen', 'The owner reopens January to record a 5.00 bank fee dated January 31.',
+			fee.id, '2026-01-31', [['supplies', '500'], ['cash', '-500']])
+		close.januaryAgain = await call('close_period', { periodEnd: '2026-01-31', note: 'January close after the bank fee' })
+		assert.notEqual(close.januaryAgain.id, close.january.id)
+		assert.deepEqual(close.januaryAgain.snapshot, {
+			currency: 'USD', periodStart: '2026-01-01', periodEnd: '2026-01-31', entryCount: 6, periodEntryCount: 4,
+			assets: '24300', liabilities: '4800', equity: '19500', revenue: '12000', expenses: '4500', netProfit: '7500',
+		})
+
+		close.status = await call('get_close_status')
+		assert.equal(close.status.closedThrough, '2026-01-31')
+		assert.equal(close.status.openFrom, '2026-02-01')
+		assert.deepEqual(close.status.closes.map(({ periodEnd, note, reopenReason }) => [periodEnd, note, reopenReason]), [
+			['2026-01-31', 'January close after the bank fee', null],
+			['2026-01-31', 'January close', 'Record a missed January bank fee'],
+			['2025-12-31', 'Year end', null],
+		])
+	})
+
+	await t.test('A void reverses an issued Invoice and keeps the document', async () => {
+		const [draft] = (await call('list_invoices', { number: 'INV-03' })).invoices
+		assert.equal(draft.status, 'draft')
+		const second = await call('issue_invoice', { invoiceId: draft.id })
+		assert.deepEqual([second.status, second.issueDate, second.balanceDue], ['issued', '2026-02-07', '100'])
+		const refusals = [
+			['Reverse the issue entry with reverse_journal_entry', await refused('reverse_journal_entry', {
+				entryId: second.journalEntryId, postingDate: '2026-02-08', idempotencyKey: 'direct-invoice-reversal',
+			}, /Use void_invoice/)],
+			['Void the paid Invoice INV-01', await refused('void_invoice', { invoiceId: invoice.id, postingDate: '2026-02-08' }, /has receipts/)],
+			['Void the draft Invoice INV-02', await refused('void_invoice', {
+				invoiceId: (await call('list_invoices', { number: 'INV-02' })).invoices[0].id, postingDate: '2026-02-08',
+			}, /draft Invoice has no posting/)],
+			['Void INV-03 on a date before its issue', await refused('void_invoice', { invoiceId: draft.id, postingDate: '2026-02-06' }, /on or after the date of the original/)],
+		]
+		const result = await call('void_invoice', { invoiceId: draft.id, postingDate: '2026-02-08' })
+		assert.deepEqual([result.status, result.balanceDue, result.total], ['void', '0', '100'])
+		assert.deepEqual(result.journalEntryIds.sort(), [result.journalEntryId, result.voidJournalEntryId].sort())
+		assert.equal((await call('void_invoice', { invoiceId: draft.id, postingDate: '2026-02-09' })).voidJournalEntryId, result.voidJournalEntryId)
+		refusals.push(
+			['Reverse the void entry of INV-03', await refused('reverse_journal_entry', {
+				entryId: result.voidJournalEntryId, postingDate: '2026-02-09', idempotencyKey: 'unvoid',
+			}, /A void document stays void/)],
+			['Save a change to the void Invoice', await refused('save_invoice', {
+				id: draft.id, revision: result.revision, contactId: contact.id, number: 'INV-03', issueDate: '2026-02-07',
+				lines: [{ description: 'Late service', revenueAccountId: 'sales', unitPrice: '200' }],
+			}, /Issued and void Invoices are fixed/)],
+		)
+		const receipt = await call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Details,Amount,Id\n2026-02-09,Receipt for void invoice,1.00,bank-4\n', accountId: 'cash',
+			mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+			rows: [{ rowNumber: 2, invoiceId: draft.id }],
+		})
+		assert.match(receipt.rows[0].error, /Only an issued Invoice takes a bank receipt/)
+		refusals.push(['Match a bank receipt to the void Invoice', receipt.rows[0].error])
+		assert.deepEqual(
+			(await call('list_invoices')).invoices.map(({ number, status, balanceDue }) => [number, status, balanceDue]),
+			[['INV-02', 'draft', null], ['INV-03', 'void', '0'], ['INV-01', 'issued', '0']],
+		)
+		voided = {
+			refusals,
+			entries: [
+				await trace('Issue the second Invoice', 'The business bills 1.00 for a late service.', result.journalEntryId,
+					'2026-02-07', [['receivables', '100'], ['sales', '-100']]),
+				await trace('Void the second Invoice', 'The Invoice was a mistake. The void posts the opposite entry on February 8 and sets the status to void.', result.voidJournalEntryId,
+					'2026-02-08', [['receivables', '-100'], ['sales', '100']]),
+			],
+			references: [[draft.id, 'INV-03'], [result.lines[0].id, 'INV-03 line 1'], [result.journalEntryId, 'of the issue of INV-03']],
+		}
+		assert.equal(voided.entries[1].entry.reversesEntryId, result.journalEntryId)
+	})
+
+	await t.test('A supplier Bill posts the cost and the payable, and takes payments in parts', async () => {
+		// The bookkeeping agent does this work. Each entry records its grant.
+		const { call, refused } = bookkeeper
+		const supplier = await call('save_contact', { name: 'Paper Supplier' })
+		const draft = await call('save_bill', {
+			contactId: supplier.id, number: 'B-100', billDate: '2026-02-10', dueDate: '2026-03-12',
+			lines: [{ description: 'Paper', quantity: '2', unitPrice: '3000', accountId: 'supplies', coding }],
+		})
+		assert.deepEqual([draft.status, draft.total, draft.balanceDue], ['draft', '6000', null])
+		const approved = await call('approve_bill', { billId: draft.id })
+		assert.deepEqual([approved.status, approved.balanceDue, approved.settlement], ['approved', '6000', 'open'])
+		assert.equal((await call('approve_bill', { billId: draft.id })).journalEntryId, approved.journalEntryId)
+		const refusals = [
+			['Reverse the approval entry with reverse_journal_entry', await refused('reverse_journal_entry', {
+				entryId: approved.journalEntryId, postingDate: '2026-02-11', idempotencyKey: 'direct-bill-reversal',
+			}, /Use void_bill/)],
+			['Change the approved Bill', await refused('save_bill', {
+				id: draft.id, revision: approved.revision, contactId: supplier.id, number: 'B-100', billDate: '2026-02-10',
+				lines: [{ description: 'Paper', unitPrice: '1', accountId: 'supplies', coding }],
+			}, /Approved and void Bills are fixed/)],
+		]
+		const bank = await call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Details,Amount,Id\n2026-02-12,Paper Supplier,-25.00,bank-5\n', accountId: 'cash',
+			mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+			rows: [{ rowNumber: 2, billId: draft.id }],
+		})
+		assert.equal(bank.rows[0].status, 'posted')
+		const aging = await call('get_payables_aging', { asOf: '2026-02-15' })
+		assert.deepEqual(aging.bills.map(({ number, balance, bucket }) => [number, balance, bucket]), [['B-100', '3500', 'current']])
+		assert.deepEqual([aging.payableBalance, aging.unlinkedBalance], ['3500', '0'])
+		refusals.push(['Pay 99.99 on a Bill with 35.00 due', await refused('record_bill_payment', {
+			billId: draft.id, postingDate: '2026-02-20', amount: '9999', accountId: 'cash', idempotencyKey: 'B-100 too much',
+		}, /more than the balance due/)])
+		const final = { billId: draft.id, postingDate: '2026-02-20', amount: '3500', accountId: 'cash', idempotencyKey: 'B-100 final payment' }
+		const paid = await call('record_bill_payment', final)
+		assert.deepEqual([paid.bill.balanceDue, paid.bill.settlement], ['0', 'settled'])
+		assert.equal((await call('record_bill_payment', final)).journalEntryId, paid.journalEntryId)
+		assert.deepEqual(paid.bill.applications.map(({ type, amount }) => [type, amount]), [['bank_csv', '2500'], ['bill_payment', '3500']])
+		refusals.push(['Void the paid Bill', await refused('void_bill', { billId: draft.id, postingDate: '2026-02-21' }, /has payments/)])
+		assert.deepEqual((await call('list_bills', { openOnly: true })).bills, [])
+		bills = {
+			refusals,
+			entries: [
+				await trace('Approve the Bill', 'The supplier bills 60.00 for paper, due on March 12.', approved.journalEntryId,
+					'2026-02-10', [['supplies', '6000'], ['trade-payables', '-6000']]),
+				await trace('Pay part of the Bill', 'A bank row of 25.00 pays part of the Bill.', bank.rows[0].journalEntryId,
+					'2026-02-12', [['cash', '-2500'], ['trade-payables', '2500']]),
+				await trace('Pay the rest of the Bill', 'A payment of 35.00 settles the Bill.', paid.journalEntryId,
+					'2026-02-20', [['trade-payables', '3500'], ['cash', '-3500']]),
+			],
+			references: [
+				[supplier.id, 'Paper Supplier'], [draft.id, 'B-100'], [approved.lines[0].id, 'B-100 line 1'],
+				[(await call('get_journal_entry', { entryId: bank.rows[0].journalEntryId })).source.id, 'supplier row 2'],
+			],
+		}
+		assert.deepEqual(bills.entries.map(({ entry }) => entry.postedBy.name), Array(3).fill('Bookkeeping agent of Ana Reyes'))
+	})
+
+	await t.test('An Invoice takes a partial payment, a credit, an overpayment, and a write-off', async () => {
+		const { call, refused } = bookkeeper
+		const invoiceFor = async (number, unitPrice) => {
+			const draft = await call('save_invoice', {
+				contactId: contact.id, number, issueDate: '2026-02-10', dueDate: '2026-02-20',
+				lines: [{ description: 'Consulting', revenueAccountId: 'sales', unitPrice }],
+			})
+			return call('issue_invoice', { invoiceId: draft.id })
+		}
+		const large = await invoiceFor('INV-04', '50000')
+		const small = await invoiceFor('INV-05', '8000')
+		assert.equal(large.seller.legalName, 'Reference Books LLC')
+		const balance = async (invoiceId) => {
+			const { balanceDue, settlement } = await call('get_invoice', { invoiceId })
+			return [balanceDue, settlement]
+		}
+
+		const payment = await call('record_invoice_payment', {
+			invoiceId: large.id, postingDate: '2026-02-12', amount: '20000', accountId: 'cash', idempotencyKey: 'INV-04 first payment',
+		})
+		assert.deepEqual(await balance(large.id), ['30000', 'partial'])
+		const credit = await call('credit_invoice', {
+			invoiceId: large.id, postingDate: '2026-02-13', amount: '5000', reason: 'Late delivery', idempotencyKey: 'INV-04 credit',
+		})
+		assert.deepEqual(await balance(large.id), ['25000', 'partial'])
+		const refusals = [['Credit 300.00 on an Invoice with 250.00 due', await refused('credit_invoice', {
+			invoiceId: large.id, postingDate: '2026-02-13', amount: '30000', reason: 'Too much', idempotencyKey: 'INV-04 large credit',
+		}, /more than the balance due/)]]
+		refusals.push(
+			['Use the key of the first payment for a payment of INV-05', await refused('record_invoice_payment', {
+				invoiceId: small.id, postingDate: '2026-02-13', amount: '8000', accountId: 'cash', idempotencyKey: 'INV-04 first payment',
+			}, /already belongs to a different Journal Entry/)],
+			['Record a payment in the receivable account', await refused('record_invoice_payment', {
+				invoiceId: large.id, postingDate: '2026-02-13', amount: '100', accountId: 'receivables', idempotencyKey: 'INV-04 no money',
+			}, /not the receivable account/)],
+			['The bookkeeping agent posts an entry with the source of INV-05', await refused('post_journal_entry', {
+				postingDate: '2026-02-13', idempotencyKey: 'INV-05 by hand', memo: 'Settle by hand',
+				lines: [line('bad-debt', '8000', coding), { accountId: 'receivables', amount: '-8000', source: { type: 'invoice', id: small.id } }],
+			}, /needs the role accountant/)],
+		)
+		assert.equal((await call('record_invoice_payment', {
+			invoiceId: large.id, postingDate: '2026-02-12', amount: '20000', accountId: 'cash', idempotencyKey: 'INV-04 first payment',
+		})).journalEntryId, payment.journalEntryId)
+		const early = await call('get_receivables_aging', { asOf: '2026-02-14' })
+		assert.deepEqual(early.invoices.map(({ number, balance, bucket }) => [number, balance, bucket]),
+			[['INV-04', '25000', 'current'], ['INV-05', '8000', 'current']])
+
+		// The customer pays 275.00 on a balance of 250.00. The Worker keeps 25.00 as a credit of the customer.
+		const receipt = await call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Details,Amount,Id\n2026-02-15,Customer transfer,275.00,bank-6\n', accountId: 'cash',
+			mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+			rows: [{ rowNumber: 2, invoiceId: large.id }],
+		})
+		assert.equal(receipt.rows[0].status, 'posted')
+		assert.deepEqual(await balance(large.id), ['0', 'settled'])
+		const held = await call('get_receivables_aging', { asOf: '2026-02-15' })
+		assert.deepEqual(held.customerCredits, [{ contactId: contact.id, contactName: 'New Customer Name', amount: '2500' }])
+		refusals.push(['Use a credit of 30.00 when the customer has 25.00', await refused('apply_customer_credit', {
+			invoiceId: small.id, postingDate: '2026-02-16', amount: '3000', idempotencyKey: 'INV-05 large credit',
+		}, /The amount is more than that/)])
+		const applied = await call('apply_customer_credit', {
+			invoiceId: small.id, postingDate: '2026-02-16', amount: '2500', idempotencyKey: 'INV-05 customer credit',
+		})
+		assert.deepEqual(await balance(small.id), ['5500', 'partial'])
+		refusals.push(
+			['Record a payment on the settled Invoice INV-04', await refused('record_invoice_payment', {
+				invoiceId: large.id, postingDate: '2026-02-17', amount: '100', accountId: 'cash', idempotencyKey: 'INV-04 extra',
+			}, /no balance due/)],
+			['Void the partly paid Invoice INV-05', await refused('void_invoice', { invoiceId: small.id, postingDate: '2026-02-17' }, /has receipts/)],
+		)
+
+		// INV-05 was due on February 20. One week later it is 7 days past due.
+		const late = await call('get_receivables_aging', { asOf: '2026-02-27' })
+		assert.deepEqual(late.invoices.map(({ number, balance, daysPastDue, bucket }) => [number, balance, daysPastDue, bucket]),
+			[['INV-05', '5500', 7, 'days1To30']])
+		assert.deepEqual([late.totals.days1To30, late.totals.total, late.receivableBalance, late.unlinkedBalance], ['5500', '5500', '5500', '0'])
+		const writeOff = { invoiceId: small.id, postingDate: '2026-02-28', expenseAccountId: 'bad-debt', reason: 'Customer closed', idempotencyKey: 'INV-05 write-off' }
+		refusals.push(['The bookkeeping agent writes off the rest of INV-05', await refused('write_off_invoice', writeOff, /needs the role accountant/)])
+		const written = await accountant.call('write_off_invoice', writeOff)
+		assert.deepEqual([written.invoice.balanceDue, written.invoice.settlement], ['0', 'settled'])
+		assert.deepEqual((await call('get_invoice', { invoiceId: large.id })).applications.map(({ type, amount }) => [type, amount]),
+			[['invoice_payment', '20000'], ['invoice_credit', '5000'], ['bank_csv', '25000']])
+		assert.deepEqual((await call('get_receivables_aging', { asOf: '2026-02-28' })).invoices, [])
+
+		settlement = {
+			refusals,
+			aging: [early, late],
+			entries: [
+				await trace('Issue Invoice INV-04', 'The business bills 500.00, due on February 20.', large.journalEntryId,
+					'2026-02-10', [['receivables', '50000'], ['sales', '-50000']]),
+				await trace('Issue Invoice INV-05', 'The business bills the same customer 80.00, due on February 20.', small.journalEntryId,
+					'2026-02-10', [['receivables', '8000'], ['sales', '-8000']]),
+				await trace('Record a partial payment', 'The customer pays 200.00 of INV-04. The balance due is 300.00.', payment.journalEntryId,
+					'2026-02-12', [['cash', '20000'], ['receivables', '-20000']]),
+				await trace('Credit part of the Invoice', 'The business credits 50.00 for a late delivery. The balance due is 250.00.', credit.journalEntryId,
+					'2026-02-13', [['sales', '5000'], ['receivables', '-5000']]),
+				await trace('Receive an overpayment', 'A bank row shows 275.00 for INV-04. 250.00 settles the Invoice and 25.00 becomes a credit of the customer.', receipt.rows[0].journalEntryId,
+					'2026-02-15', [['cash', '27500'], ['receivables', '-25000'], ['customer-credits', '-2500']]),
+				await trace('Use the customer credit', 'The 25.00 credit lowers the balance due of INV-05 to 55.00.', applied.journalEntryId,
+					'2026-02-16', [['customer-credits', '2500'], ['receivables', '-2500']]),
+				await trace('Write off the rest as bad debt', 'The customer closed. The accountant writes off the 55.00 that is left on INV-05.', written.journalEntryId,
+					'2026-02-28', [['bad-debt', '5500'], ['receivables', '-5500']]),
+			],
+			references: [
+				[large.id, 'INV-04'], [small.id, 'INV-05'], [large.lines[0].id, 'INV-04 line 1'], [small.lines[0].id, 'INV-05 line 1'],
+				[(await call('get_journal_entry', { entryId: receipt.rows[0].journalEntryId })).source.id, 'customer row 2'],
+			],
+		}
+		assert.equal(settlement.entries.at(-1).entry.postedBy.name, 'Ana Reyes')
+	})
+
+	await t.test('The trial balance and the account ledger agree with the Journal', async () => {
+		const trial = await viewer.call('get_trial_balance', { asOf: '2026-02-28' })
+		assert.deepEqual([trial.totalDebit, trial.totalCredit], ['79300', '79300'])
+		assert.deepEqual(
+			trial.accounts.filter(({ debit, credit }) => debit !== '0' || credit !== '0').map(({ accountId, debit, credit }) => [accountId, debit, credit]).sort(),
+			[['bad-debt', '5500', '0'], ['capital', '0', '10000'], ['cash', '65100', '0'], ['payables', '0', '1500'],
+				['sales', '0', '67000'], ['sales-tax', '0', '800'], ['supplies', '8700', '0']],
+		)
+		const sheet = await viewer.call('get_balance_sheet', { asOf: '2026-02-28' })
+		assert.deepEqual([sheet.assets, sheet.liabilities, sheet.retainedEarnings, sheet.currentYearEarnings, sheet.equity],
+			['65100', '2300', '2000', '50800', '62800'])
+		// The account ledger of the receivables for February, in two pages.
+		const range = { accountId: 'receivables', from: '2026-02-09', to: '2026-02-28' }
+		const firstPage = await viewer.call('get_account_ledger', { ...range, limit: 3 })
+		assert.equal(firstPage.openingBalance, '0')
+		assert.deepEqual(firstPage.lines.map(({ amount, balance }) => [amount, balance]), [['50000', '50000'], ['8000', '58000'], ['-20000', '38000']])
+		const secondPage = await viewer.call('get_account_ledger', { ...range, cursor: firstPage.nextCursor })
+		assert.equal(secondPage.openingBalance, '38000')
+		assert.deepEqual(secondPage.lines.map(({ balance }) => balance), ['33000', '8000', '5500', '0'])
+		assert.equal(secondPage.nextCursor, null)
+		const ledger = await viewer.call('get_account_ledger', range)
+		assert.equal(ledger.closingBalance, '0')
+		// Each closing balance of an account ledger is the balance of the trial balance.
+		for (const { accountId, debit, credit } of trial.accounts) {
+			const { closingBalance } = await viewer.call('get_account_ledger', { accountId, to: '2026-02-28', limit: 500 })
+			assert.equal(BigInt(closingBalance), BigInt(debit) - BigInt(credit), accountId)
+		}
+		statements = { trial, ledger }
+	})
+
+	await t.test('A revoke ends the access and stays in the access records', async () => {
+		const revoked = await call('revoke_access', { grantId: access.bookkeeper.grant.id, reason: 'The engagement ended' })
+		assert.equal(revoked.revokedByName, 'Owner token of the deployment')
+		const closed = await fetch(url + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + access.bookkeeper.token } })
+		assert.equal(closed.status, 401)
+		await assert.rejects(bookkeeper.call('get_my_access'))
+		access.refusals.push(['Revoke the owner token of the deployment', await refused('revoke_access', { grantId: 'root', reason: 'Test' }, /has no revoke/)])
+		access.records = (await call('list_access')).grants
+		assert.deepEqual(access.records.map(({ name, role, grantedByName, revokeReason }) => [name, role, grantedByName, revokeReason]), [
+			['Owner token of the deployment', 'owner', null, null],
+			['Ana Reyes', 'accountant', 'Owner token of the deployment', null],
+			['Bookkeeping agent of Ana Reyes', 'bookkeeper', 'Owner token of the deployment', 'The engagement ended'],
+			['Sam Okafor', 'viewer', 'Owner token of the deployment', null],
+		])
+		// The entries of the revoked agent keep its name.
+		assert.equal((await call('get_journal_entry', { entryId: bills.entries[0].entry.id })).postedBy.name, 'Bookkeeping agent of Ana Reyes')
+	})
+
+	await t.test('Card and HELOC rows can settle against one transfer entry', async () => {
+		await call('configure_books', { accounts: [
+			account('card', 'Credit Card', 'liability', 'credit'),
+			account('heloc', 'HELOC', 'liability', 'credit'),
+		] })
+		const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+		const cashInput = { csv: 'Date,Details,Amount\n2026-03-01,Card payment,-500.00', accountId: 'cash', mapping }
+		const cardInput = { csv: 'Date,Details,Amount\n2026-03-03,Payment received,500.00', accountId: 'card', mapping }
+		const transfer = (await call('import_bank_csv', {
+			...cashInput, mode: 'post', rows: [{ rowNumber: 2, offsetAccountId: 'card' }],
+		})).rows[0]
+		assert.equal(transfer.status, 'posted')
+		const candidate = (await call('import_bank_csv', { ...cardInput, mode: 'preview' })).rows[0]
+		assert.equal(candidate.status, 'possible_match')
+		assert.equal(candidate.candidates[0].journalEntryId, transfer.journalEntryId)
+		bank.results.push(['Preview the card statement row', candidate.status.replaceAll('_', ' ')])
+		const second = (await call('import_bank_csv', {
+			...cardInput, mode: 'post', rows: [{ rowNumber: 2, offsetAccountId: 'cash' }],
+		})).rows[0]
+		assert.equal(second.status, 'needs_review')
+		bank.results.push(['Post the card row as a new entry with no decision on the match', second.error])
+		const match = (await call('import_bank_csv', {
+			...cardInput, mode: 'post', rows: [{ rowNumber: 2, matchJournalLineId: candidate.candidates[0].journalLineId }],
+		})).rows[0]
+		assert.equal(match.status, 'matched')
+		assert.equal(match.journalEntryId, transfer.journalEntryId)
+		bank.results.push(['Match the card row to the line of the transfer', match.status])
+		bank.entries.push(await trace('A card payment from Checking posts once',
+			'The Checking statement shows the payment on March 1. The card statement shows the same payment on March 3. The card row links to the card line of the entry, and no second entry posts.',
+			transfer.journalEntryId, '2026-03-01', [['cash', '-50000'], ['card', '50000']]))
+		const entry = await call('get_journal_entry', { entryId: transfer.journalEntryId })
+		bank.references.push([entry.source.id, 'row 2 of the Checking statement'])
+		bank.statementRows = entry.statementRows
+		assert.deepEqual(entry.statementRows.map(({ accountId, bankDate }) => [accountId, bankDate]),
+			[['cash', '2026-03-01'], ['card', '2026-03-03']])
+		assert.deepEqual(entry.lines.map(({ accountId, amount }) => [accountId, amount]),
+			[['cash', '-50000'], ['card', '50000']])
+		const again = (await call('import_bank_csv', { ...cardInput, mode: 'preview' })).rows[0]
+		assert.equal(again.status, 'already_posted')
+		bank.results.push(['Preview the card statement again', again.status.replaceAll('_', ' ')])
+
+		const draw = (await call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Details,Amount\n2026-03-04,Draw,250.00', accountId: 'heloc',
+			mapping: { ...mapping, amount: { ...mapping.amount, inflowsPositive: false } },
+			rows: [{ rowNumber: 2, offsetAccountId: 'cash' }],
+		})).rows[0]
+		assert.equal(draw.status, 'posted')
+		assert.deepEqual((await call('get_journal_entry', { entryId: draw.journalEntryId })).lines
+			.map(({ accountId, amount }) => [accountId, amount]), [['heloc', '-25000'], ['cash', '25000']])
+	})
+
+
+
+	await t.test('The CLI previews as a Viewer and submits decisions as a Bookkeeper', async () => {
+		const grant = await call('grant_access', { name: 'Import reviewer', kind: 'person', role: 'viewer' })
+		const reviewer = await connect(grant.token)
+		const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+		const csv = 'Date,Description,Amount\n2026-03-06,New purchase,-17.00'
+		const input = { accountId: 'cash', csv, mapping }
+		const rows = [{ rowNumber: 2, offsetAccountId: 'supplies', coding }]
+		await reviewer.refused('import_bank_csv', { ...input, mode: 'post', rows }, /role bookkeeper/)
+		const csvPath = join(storage, 'statement.csv')
+		const optionsPath = join(storage, 'options.json')
+		await writeFile(csvPath, csv)
+		const cli = (token) => {
+			const run = spawnSync(process.execPath, ['./scripts/import-bank.mjs', csvPath, optionsPath], {
+				env: { ...localEnv, LEDGER_URL: url, LEDGER_AGENT_TOKEN: token }, encoding: 'utf8', timeout: 15_000,
+			})
+			assert.equal(run.status, 0, run.stderr || String(run.error))
+			return JSON.parse(run.stdout)
+		}
+		const options = { accountId: 'cash', mapping }
+		await writeFile(optionsPath, JSON.stringify({ ...options, reviewOnly: true }))
+		const preview = cli(grant.token)
+		assert.deepEqual(preview.counts, { ready: 1 })
+		assert.deepEqual(preview.rows, [])
+		await writeFile(optionsPath, JSON.stringify({ ...options, previewRows: [2] }))
+		assert.equal(cli(grant.token).rows[0].description, 'New purchase')
+		await writeFile(optionsPath, JSON.stringify({ ...options, rows }))
+		const poster = await call('grant_access', { name: 'Import agent', kind: 'agent', role: 'bookkeeper' })
+		const result = cli(poster.token)
+		assert.equal(result.rows[0].status, 'posted')
+		assert.equal((await call('get_journal_entry', { entryId: result.rows[0].journalEntryId })).statementRows[0].linkedBy, 'Import agent')
+	})
+
+	await t.test('An explicit bank ID correction reverses and replaces in one batch', async () => {
+		const mapping = { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } }
+		const imported = (amount, mode, rows) => call('import_bank_csv', {
+			mode, rows, csv: 'Date,Details,Amount,Id\n2026-03-05,Monthly fee,' + amount + ',fee-1',
+			accountId: 'cash', mapping,
+		}).then((result) => result.rows[0])
+		const original = await imported('-10.00', 'post', [{ rowNumber: 2, offsetAccountId: 'supplies', coding }])
+		assert.equal(original.status, 'posted')
+		const preview = await imported('-12.00', 'preview')
+		assert.equal(preview.status, 'changed_transaction')
+		assert.equal(preview.candidates[0].journalEntryId, original.journalEntryId)
+		const correction = { rowNumber: 2, replaceJournalEntryId: original.journalEntryId, offsetAccountId: 'supplies' }
+		const refused = await imported('-12.00', 'post', [correction])
+		assert.equal(refused.status, 'needs_review')
+		assert.match(refused.error, /missing required coding/)
+		assert.equal((await call('get_journal_entry', { entryId: original.journalEntryId })).reversedByEntryId, null)
+		const updated = await imported('-12.00', 'post', [{ ...correction, coding }])
+		assert.equal(updated.status, 'corrected')
+		assert.equal(updated.replacedJournalEntryId, original.journalEntryId)
+		const previous = await call('get_journal_entry', { entryId: original.journalEntryId })
+		const reverse = await call('get_journal_entry', { entryId: previous.reversedByEntryId })
+		const replacement = await call('get_journal_entry', { entryId: updated.journalEntryId })
+		assert.deepEqual(reverse.lines.map((line) => line.amount), ['1000', '-1000'])
+		assert.deepEqual(replacement.lines.map((line) => line.amount), ['-1200', '1200'])
+		assert.equal(replacement.sequence, reverse.sequence + 1)
+		bank.results.push(['Preview the fee with the same bank ID and the amount 12.00', preview.status.replaceAll('_', ' ')])
+		bank.results.push(['Correct the fee with no coding', refused.error])
+		bank.results.push(['Correct the fee and name the entry to replace', updated.status])
+		bank.entries.push(
+			await trace('The bank reports a fee of 10.00', 'The row has the bank ID fee-1.',
+				original.journalEntryId, '2026-03-05', [['cash', '-1000'], ['supplies', '1000']]),
+			await trace('The correction reverses the first fee entry', 'A later export has the same bank ID with the amount 12.00. The reversal and the new entry post in one batch.',
+				reverse.id, '2026-03-05', [['cash', '1000'], ['supplies', '-1000']]),
+			await trace('The correction posts the fee of 12.00', 'The statement row of the new entry supersedes the first row.',
+				replacement.id, '2026-03-05', [['cash', '-1200'], ['supplies', '1200']]),
+		)
+		bank.references.push([previous.source.id, 'row 2 of the first export'], [replacement.source.id, 'row 2 of the later export'],
+			[original.journalEntryId, 'of the first fee entry'])
+		assert.equal((await imported('-10.00', 'preview')).status, 'already_posted')
+		assert.equal((await imported('-12.00', 'post', [{ ...correction, coding }])).status, 'already_posted')
+		assert.equal((await imported('-13.00', 'post', [{ ...correction, coding }])).status, 'needs_review')
+		// A correction to an amount that a line with no statement row already has also needs a decision.
+		await post('2026-03-06', 'Fee entered by hand', [line('cash', '-1300'), line('supplies', '1300', coding)])
+		const second = await imported('-13.00', 'preview')
+		assert.deepEqual([second.status, ...second.candidates.map(({ kind }) => kind)], ['changed_transaction', 'correction', 'match'])
+		const undecided = await imported('-13.00', 'post', [{ ...correction, replaceJournalEntryId: updated.journalEntryId, coding }])
+		assert.equal(undecided.status, 'needs_review')
+		assert.match(undecided.error, /Match this row/)
+	})
+
+	await t.test('A corrected bank receipt can replace a payment on a settled Invoice', async () => {
+		const draft = await call('save_invoice', {
+			contactId: contact.id, number: 'INV-CORRECTION', issueDate: '2026-03-06', dueDate: '2026-03-30',
+			lines: [{ description: 'Consulting', revenueAccountId: 'sales', unitPrice: '1000' }],
+		})
+		await call('issue_invoice', { invoiceId: draft.id })
+		const receipt = (amount, options = {}) => call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Description,Amount,Id\n2026-03-07,Invoice payment,' + amount + ',receipt-id',
+			mapping: { date: 'Date', description: 'Description', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+			accountId: 'cash', rows: [{ rowNumber: 2, invoiceId: draft.id, ...options }],
+		}).then((result) => result.rows[0])
+		const first = await receipt('10.00')
+		assert.equal(first.status, 'posted')
+		assert.equal((await call('get_invoice', { invoiceId: draft.id })).balanceDue, '0')
+		const corrected = await receipt('9.00', { replaceJournalEntryId: first.journalEntryId })
+		assert.equal(corrected.status, 'corrected')
+		assert.equal((await call('get_invoice', { invoiceId: draft.id })).balanceDue, '100')
+		bank.receipt = { number: 'INV-CORRECTION', before: '0', after: '100' }
+	})
+
+	await t.test('The credits of an Invoice stay within its subtotal and its tax', async () => {
+		const draft = await call('save_invoice', {
+			contactId: contact.id, number: 'INV-CREDITS', issueDate: '2026-03-10', dueDate: '2026-03-30',
+			lines: [{ description: 'Service', revenueAccountId: 'sales', unitPrice: '1000', taxAmount: '100' }],
+		})
+		await call('issue_invoice', { invoiceId: draft.id })
+		const credit = (amount, taxAmount, key) => ({
+			invoiceId: draft.id, postingDate: '2026-03-11', amount, taxAmount, reason: 'Price correction', idempotencyKey: 'INV-CREDITS ' + key,
+		})
+		await call('credit_invoice', credit('100', '60', 'first'))
+		// Each credit alone is within the tax of 1.00. Together they are not.
+		await refused('credit_invoice', credit('100', '60', 'second tax'), /tax of the credit is more than the tax of the Invoice/)
+		await call('credit_invoice', credit('900', '0', 'rest of the subtotal'))
+		assert.equal((await call('get_invoice', { invoiceId: draft.id })).balanceDue, '40')
+		// The 0.40 that is left is tax. A credit to Revenue would be more than the Revenue of the Invoice.
+		await refused('credit_invoice', credit('40', '0', 'tax as revenue'), /more than the subtotal/)
+	})
+
+	await t.test('A database export holds the Books and their guards', async () => {
+		// The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row.
+		// A local export reads the state next to its Wrangler configuration, so the test gives it one.
+		const project = join(storage, 'export')
+		await mkdir(join(project, '.wrangler'), { recursive: true })
+		await symlink(storage, join(project, '.wrangler', 'state'))
+		const config = join(project, 'wrangler.json')
+		await writeFile(config, JSON.stringify({
+			name: 'ledger-export', compatibility_date: '2026-11-29',
+			d1_databases: [{ binding: 'DB', database_name: 'build-plus-ledger' }],
+		}))
+		const file = join(storage, 'backup.sql')
+		const exported = spawnSync(wrangler, ['d1', 'export', 'DB', '--local', '--config', config, '--output', file], { env: localEnv, encoding: 'utf8' })
+		assert.equal(exported.status, 0, exported.stdout + exported.stderr)
+		const restored = new DatabaseSync(':memory:')
+		restored.exec(await readFile(file, 'utf8'))
+		const live = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+		const content = (database) => JSON.stringify([
+			'SELECT sequence, posting_date, memo, posted_by FROM journal_entries ORDER BY sequence',
+			'SELECT entry_id, line_number, account_id, amount, source_type, source_id FROM journal_lines ORDER BY entry_id, line_number',
+			'SELECT number, status FROM invoices ORDER BY number', 'SELECT number, status FROM bills ORDER BY number',
+			'SELECT period_end, snapshot, reopen_reason FROM period_closes ORDER BY closed_at',
+			'SELECT name, role, revoke_reason FROM access_grants ORDER BY granted_at, name',
+			'SELECT account_id, bank_date, amount, journal_line_id, supersedes_source_key, linked_by FROM bank_import_rows ORDER BY source_key',
+		].map((query) => database.prepare(query).all()))
+		assert.equal(content(restored), content(live))
+		assert.equal(restored.prepare('SELECT COUNT(*) AS entries FROM journal_entries').get().entries, 37)
+		assert.throws(() => restored.exec("UPDATE journal_lines SET amount = amount + 1"), /Posted Journal Lines are read-only/)
+		assert.equal(restored.prepare('SELECT COUNT(*) AS lines FROM unmatched_statement_lines').get().lines,
+			live.prepare('SELECT COUNT(*) AS lines FROM unmatched_statement_lines').get().lines)
+		live.close()
+		restored.close()
+	})
+
+	await t.test('The database refuses a change to a posted record without the Worker', async () => {
+		// These statements go to the D1 file of the Worker with SQLite and skip
+		// each check in the Worker. Each one must fail, and each one rolls back.
+		const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+		t.after(() => database.close())
+		const fingerprint = () => JSON.stringify(database.prepare(`
+			SELECT (SELECT COUNT(*) FROM journal_entries) AS entries, (SELECT COUNT(*) FROM journal_lines) AS lines,
+				(SELECT group_concat(id || ':' || account_id || ':' || amount, ',' ORDER BY id) FROM journal_lines) AS detail,
+				(SELECT group_concat(id || ':' || posting_date || ':' || posted, ',' ORDER BY id) FROM journal_entries) AS headers,
+				(SELECT group_concat(id || ':' || snapshot || ':' || COALESCE(reopened_at, ''), ',' ORDER BY id) FROM period_closes) AS closes,
+				(SELECT group_concat(id || ':' || role || ':' || COALESCE(revoked_at, ''), ',' ORDER BY id) FROM access_grants) AS grants,
+				(SELECT group_concat(source_key || ':' || amount || ':' || journal_line_id, ',' ORDER BY source_key) FROM bank_import_rows) AS statementRows
+		`).get())
+		const before = fingerprint()
+		const cashSale = "(SELECT id FROM journal_entries WHERE memo = 'Cash sale')"
+		const directEntry = (id, date, posted = 0, actor = "'root'") => `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, posted) VALUES ('${id}', '${date}', '${id}', 'direct', '2026-03-01T00:00:00.000Z', ${actor}, ${posted})`
+		const directPost = (id, number = '(SELECT MAX(sequence) + 1 FROM journal_entries)') => `UPDATE journal_entries SET posted = 1, sequence = ${number} WHERE id = '${id}'`
+		const balanced = (id, date, actor) => [directEntry(id, date, 0, actor), directLine(id + 'a', id, 1, 'cash', 100), directLine(id + 'b', id, 2, 'capital', -100)]
+		const directLine = (id, entry, number, accountId, amount) => `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES ('${id}', '${entry}', ${number}, '${accountId}', ${amount})`
+		const attempts = [
+			['Change the amount of a posted line', `UPDATE journal_lines SET amount = amount * 2 WHERE entry_id = ${cashSale}`, /Posted Journal Lines are read-only/],
+			['Delete the lines of a posted entry', `DELETE FROM journal_lines WHERE entry_id = ${cashSale}`, /Posted Journal Lines are read-only/],
+			['Add a line to a posted entry', `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) SELECT 'extra', id, 3, 'cash', 100 FROM journal_entries WHERE memo = 'Cash sale'`, /Posted Journal Lines are read-only/],
+			['Move a posted entry to another date', `UPDATE journal_entries SET posting_date = '2026-03-01' WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
+			['Mark a posted entry as not posted', `UPDATE journal_entries SET posted = 0 WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
+			['Delete a posted entry', `DELETE FROM journal_entries WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
+			['Replace a posted entry', `INSERT OR REPLACE INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by) SELECT id, '2026-03-01', idempotency_key, request_hash, recorded_at, posted_by FROM journal_entries WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
+			['Insert an entry that is already posted', directEntry('direct-0', '2026-03-01', 1), /Add the Journal Lines before posting/],
+			['Post an entry with one side', [directEntry('direct-1', '2026-03-01'), directLine('direct-1a', 'direct-1', 1, 'cash', 100), directLine('direct-1b', 'direct-1', 2, 'capital', -99), directPost('direct-1')].join('; '), /at least two nonzero lines that sum to zero/],
+			['Post a balanced entry dated in the closed period', [...balanced('direct-2', '2026-01-15'), directPost('direct-2')].join('; '), /books_closed/],
+			['Post a balanced entry with a skipped entry number', [...balanced('direct-4', '2026-03-01'), directPost('direct-4', 500)].join('; '), /journal_sequence_invalid/],
+			['Change the totals of a close record', `UPDATE period_closes SET snapshot = '{}'`, /period_close_fixed/],
+			['Delete the close records', 'DELETE FROM period_closes', /period_close_fixed/],
+			['Insert a close for a period that has not ended', `INSERT INTO period_closes (id, period_end, closed_at, closed_by, checks, snapshot) VALUES ('direct', '2999-12-31', '2026-03-01T00:00:00.000Z', 'root', '[]', '{}')`, /period_not_ended/],
+			['Change the number of an issued Invoice', `UPDATE invoices SET number = 'INV-99', revision = revision + 1 WHERE status = 'issued'`, /invoice_is_issued/],
+			['Return a void Invoice to issued', `UPDATE invoices SET status = 'issued', void_journal_entry_id = NULL, revision = revision + 1 WHERE status = 'void'`, /invoice_is_void/],
+			['Void an issued Invoice with no reversal', `UPDATE invoices SET status = 'void', void_journal_entry_id = journal_entry_id, revision = revision + 1 WHERE status = 'issued'`, /invoice_is_issued/],
+			['Change an approved Bill', `UPDATE bills SET number = 'B-999', revision = revision + 1 WHERE status = 'approved'`, /bill_is_approved/],
+			['Post an entry as a grant with no access', [...balanced('direct-5', '2026-03-01', '(SELECT id FROM access_grants WHERE revoked_at IS NOT NULL)'), directPost('direct-5')].join('; '), /journal_actor_invalid/],
+			['Post an entry as a viewer', [...balanced('direct-6', '2026-03-01', "(SELECT id FROM access_grants WHERE role = 'viewer')"), directPost('direct-6')].join('; '), /journal_actor_invalid/],
+			['Give access back to a revoked grant', 'UPDATE access_grants SET revoked_at = NULL, revoked_by = NULL, revoke_reason = NULL WHERE revoked_at IS NOT NULL', /access_grant_fixed/],
+			['Change the role of a grant', `UPDATE access_grants SET role = 'owner' WHERE role = 'viewer'`, /access_grant_fixed/],
+			['Delete the access records', 'DELETE FROM access_grants', /access_grant_fixed/],
+			['Change the amount of a statement row', `UPDATE bank_import_rows SET amount = '1'`, /bank_import_fixed/],
+			['Delete the statement rows', 'DELETE FROM bank_import_rows', /bank_import_fixed/],
+			['Link a statement row to a line with another amount', `INSERT INTO bank_import_rows (source_key, account_id, bank_date, description, amount, file_fingerprint, row_number, journal_entry_id, journal_line_id, linked_by) SELECT 'direct', line.account_id, '2026-03-01', 'Direct', '1', 'direct', 2, line.entry_id, line.id, 'root' FROM journal_lines AS line WHERE line.entry_id = ${cashSale} AND line.line_number = 1`, /bank_import_line_unavailable/],
+			['Replace an issued Invoice with a draft', `INSERT OR REPLACE INTO invoices (id, contact_id, number, issue_date, currency, currency_scale) SELECT id, contact_id, number, issue_date, currency, currency_scale FROM invoices WHERE status = 'issued' LIMIT 1`, /invoice_is_issued/],
+			['Replace an approved Bill with a draft', `INSERT OR REPLACE INTO bills (id, contact_id, number, bill_date, currency, currency_scale) SELECT id, contact_id, number, bill_date, currency, currency_scale FROM bills WHERE status = 'approved' LIMIT 1`, /bill_is_approved/],
+			['Replace a grant through its token', `INSERT OR REPLACE INTO access_grants (id, name, kind, role, token_hash, granted_at, granted_by) SELECT 'direct', 'Direct', 'person', 'owner', token_hash, granted_at, 'root' FROM access_grants WHERE token_hash IS NOT NULL LIMIT 1`, /access_grant_invalid/],
+			['Delete an account with postings', `DELETE FROM accounts WHERE id = 'cash'`, /FOREIGN KEY constraint failed/],
+		]
+		for (const [action, sql, expected] of attempts) {
+			database.exec('BEGIN')
+			let response = 'accepted'
+			try {
+				database.exec(sql)
+			} catch (error) {
+				response = error.message
+			} finally {
+				database.exec('ROLLBACK')
+			}
+			assert.match(response, expected, action)
+			guards.push([action, sql, response])
+		}
+		assert.equal(fingerprint(), before)
+		// The same statements pass on a balanced entry in the open period, so the guards are the cause of each refusal.
+		database.exec('BEGIN')
+		database.exec([...balanced('direct-3', '2026-03-01'), directPost('direct-3')].join('; '))
+		database.exec('ROLLBACK')
+		assert.equal(fingerprint(), before)
+	})
+
+	await t.test('The read-only browser shows the same Journal', async () => {
+		const home = await fetch(url, { redirect: 'manual' })
+		assert.equal(home.status, 303)
+		assert.equal(home.headers.get('location'), '/ledger')
+		for (const [path, file, type] of [
+			['/llms.txt', '../llms.txt', /^text\/plain/],
+			['/skill.md', '../.agents/skills/build-plus-books/SKILL.md', /^text\/markdown/],
+		]) {
+			const response = await fetch(url + path)
+			assert.equal(response.status, 200)
+			assert.match(response.headers.get('content-type'), type)
+			assert.equal(await response.text(), await readFile(new URL(file, import.meta.url), 'utf8'))
+		}
+		assert.match(await (await fetch(url + '/ledger')).text(), /Enter the view token/)
+		const wrong = await fetch(url + '/ledger/login', {
+			method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: agentToken }),
+		})
+		assert.equal(wrong.status, 401)
+		const login = await fetch(url + '/ledger/login', {
+			redirect: 'manual',
+			method: 'POST',
+			headers: { Origin: url },
+			body: new URLSearchParams({ token: viewToken }),
+		})
+		assert.equal(login.status, 303)
+		const cookie = login.headers.get('set-cookie').split(';')[0]
+		const ledger = await fetch(url + '/ledger?accountId=cash&entryId=' + postedReceipt.journalEntryId, {
+			headers: { Cookie: cookie },
+		})
+		assert.equal(ledger.status, 200)
+		const html = await ledger.text()
+		assert.match(html, /Reference Books/)
+		assert.match(html, /Checking/)
+		assert.match(html, /Customer Balances/)
+		assert.match(html, /Receipt, invoice 1/)
+		assert.match(html, /128\.00/)
+		assert.match(html, /Closed through <time datetime="2026-01-31">/)
+		assert.match(html, /posted by Owner token of the deployment/)
+		assert.match(html, /Statement row 2, 2026-01-20/)
+		// The token of a grant also opens the read-only Ledger. A revoked token does not.
+		const tokenLogin = (token) => fetch(url + '/ledger/login', {
+			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token }),
+		})
+		const viewerLogin = await tokenLogin(access.viewer.token)
+		assert.equal(viewerLogin.status, 303)
+		const viewerPage = await fetch(url + '/ledger', { headers: { Cookie: viewerLogin.headers.get('set-cookie').split(';')[0] } })
+		assert.match(await viewerPage.text(), /Reference Books/)
+		assert.equal((await tokenLogin(access.bookkeeper.token)).status, 401)
+		// The browser has no route that writes to the Ledger.
+		for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+			assert.equal((await fetch(url + '/ledger', { method, headers: { Cookie: cookie } })).status, 405)
+		}
+		assert.equal((await fetch(url + '/mcp', { method: 'POST', headers: { Cookie: cookie } })).status, 401)
+	})
+
+	let ledgerFile
+	await t.test('The scenario documents match the Journal and reports of the Worker', async () => {
+		const config = await call('get_books_config')
+		const journal = await call('list_journal_entries', { limit: 100 })
+		assert.equal(journal.nextCursor, null)
+		assert.equal(journal.entries.length, 37)
+		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
+		// Each balance comes from the reports of the Worker, with debits positive.
+		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']
+		const balances = await Promise.all(cutoffs.map(async (asOf) => {
+			const [sheet, profit] = await Promise.all([
+				call('get_balance_sheet', { asOf }),
+				call('get_profit_and_loss', { from: '2025-12-31', to: asOf }),
+			])
+			const reported = [...sheet.accounts, ...profit.accounts]
+			assert.equal(reported.reduce((sum, { signedAmount }) => sum + BigInt(signedAmount), 0n), 0n)
+			return { asOf, accounts: reported }
+		}))
+		assert.deepEqual(
+			balances[2].accounts.filter(({ signedAmount }) => signedAmount !== '0')
+				.map(({ accountId, signedAmount }) => [accountId, signedAmount]).sort(),
+			[['capital', '-10000'], ['cash', '23600'], ['payables', '-1500'], ['sales', '-14000'], ['sales-tax', '-800'], ['supplies', '2700']],
+		)
+		ledgerFile = beancountLedger({ config, entries, balances })
+		const beancountDocument = new URL('../docs/accounting-scenarios.beancount', import.meta.url)
+		if (updateDocuments) await writeFile(beancountDocument, ledgerFile)
+		else {
+			assert.equal(await readFile(beancountDocument, 'utf8'), ledgerFile,
+				'The Beancount export changed. Review the postings and run npm run docs:scenarios.')
+		}
+
+		const references = new Map([
+			[contact.id, 'New Customer Name'],
+			[invoice.id, issued.number],
+			[invoice.lines[0].id, issued.number + ' line 1'],
+			[sales[3].entry.source.id, 'receipt row 2'],
+			[cost.id, 'of the January 31 supplier cost'],
+			[close.late[1].entry.source.id, 'courier row 2'],
+			...payments.map(({ entry }, index) => [entry.source.id, 'row ' + matched.rows[index].rowNumber]),
+			...voided.references, ...bills.references, ...settlement.references, ...bank.references,
+		])
+		await checkScenarioDocument({
+			sales, invoice: issued, profitReports, balanceSheets, references, close, guards, voided, access, bills, settlement, statements, bank,
+			csv: {
+				payments,
+				first: { label: 'First export', rows: matched.rows },
+				overlap: { label: 'Overlapping export', rows: overlap.rows },
+				receiptRetry: repeatedReceipt,
+			},
+		})
+	})
+
+	await t.test('Beancount computes the same balances from the same Journal', async (step) => {
+		const command = beanCheckCommand()
+		if (!command) {
+			assert.notEqual(process.env.REQUIRE_BEANCOUNT, '1', 'Install Beancount or uv to run the cross-check.')
+			step.skip('Install Beancount or uv to run this check.')
+			return
+		}
+		assert.ok(ledgerFile, 'The Beancount export is missing.')
+		assert.equal(beanCheck(command, ledgerFile), '')
+		// A difference of one cent in a reported balance fails the check.
+		const wrong = ledgerFile.replace('236.00 ~ 0 USD', '236.01 ~ 0 USD')
+		assert.notEqual(wrong, ledgerFile)
+		assert.match(beanCheck(command, wrong), /Balance failed for 'Assets:Checking'/)
+		// An entry that does not balance fails the check.
+		const unbalanced = ledgerFile.replace(/(Equity:Contributed-Capital\s+)-100\.00 USD/, '$1-99.00 USD')
+		assert.notEqual(unbalanced, ledgerFile)
+		assert.match(beanCheck(command, unbalanced), /does not balance/)
+		// The reference fixture has the same events, written by hand.
+		const fixture = await readFile(new URL('../docs/plans/fixtures/cloudflare-ledger-baseline.beancount', import.meta.url), 'utf8')
+		assert.equal(beanCheck(command, fixture), '')
+	})
+
+	// This step is last. Either request can post first, so its entry stays out of the scenario documents.
+	await t.test('Opposite statement imports cannot both post the same transfer', async () => {
+		const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+		const postFrom = (accountId, offsetAccountId, amount) => call('import_bank_csv', {
+			mode: 'post', csv: 'Date,Details,Amount\n2026-04-01,Card payment,' + amount,
+			accountId, mapping, rows: [{ rowNumber: 2, offsetAccountId }],
+		}).then((result) => result.rows[0])
+		const results = await Promise.all([postFrom('cash', 'card', '-700.00'), postFrom('card', 'cash', '700.00')])
+		assert.deepEqual(results.map((row) => row.status).sort(), ['needs_review', 'posted'])
+		assert.match(results.find((row) => row.status === 'needs_review').error, /match|Journal Line/i)
+	})
+
 })

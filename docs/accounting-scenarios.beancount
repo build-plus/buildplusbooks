@@ -1,0 +1,298 @@
+;; Written by the accounting scenario test from the Journal of the Worker.
+;; Check it with: bean-check docs/accounting-scenarios.beancount
+option "title" "Reference Books"
+option "operating_currency" "USD"
+
+2025-12-31 open Assets:Checking USD
+2025-12-31 open Assets:Customer-Balances USD
+2025-12-31 open Equity:Contributed-Capital USD
+2025-12-31 open Expenses:Bad-Debt-Expense USD
+2025-12-31 open Expenses:Expense-Credits USD
+2025-12-31 open Expenses:Office-Expense USD
+2025-12-31 open Income:Service-Revenue USD
+2025-12-31 open Liabilities:Bills-Payable USD
+2025-12-31 open Liabilities:Credit-Card USD
+2025-12-31 open Liabilities:Customer-Credits USD
+2025-12-31 open Liabilities:HELOC USD
+2025-12-31 open Liabilities:Supplier-Balances USD
+2025-12-31 open Liabilities:Tax-Payable USD
+
+2025-12-31 * "Owner contribution"
+  Assets:Checking                      100.00 USD
+  Equity:Contributed-Capital          -100.00 USD
+
+2025-12-31 * "Cash sale"
+  Assets:Checking                       20.00 USD
+  Income:Service-Revenue               -20.00 USD
+
+2026-01-10 * "Invoice INV-01"
+  source: "invoice"
+  Assets:Customer-Balances             128.00 USD
+  Income:Service-Revenue              -120.00 USD
+  Liabilities:Tax-Payable               -8.00 USD
+
+2026-01-20 * "Receipt, invoice 1"
+  source: "bank_csv"
+  Assets:Checking                      128.00 USD
+  Assets:Customer-Balances            -128.00 USD
+
+2026-01-31 * "Supplier cost"
+  Expenses:Office-Expense               40.00 USD
+    project: "Office"
+  Liabilities:Supplier-Balances        -40.00 USD
+
+2026-01-31 * "January bank fee"
+  Expenses:Office-Expense                5.00 USD
+    project: "Office"
+  Assets:Checking                       -5.00 USD
+
+2026-02-01 * "Reversal of Supplier cost"
+  source: "reversal"
+  Expenses:Office-Expense              -40.00 USD
+    project: "Office"
+  Liabilities:Supplier-Balances         40.00 USD
+
+2026-02-04 * "Two supplies"
+  source: "bank_csv"
+  Assets:Checking                       -2.00 USD
+    project: "Office"
+  Expenses:Office-Expense                2.00 USD
+    project: "Office"
+
+2026-02-04 * "Two supplies"
+  source: "bank_csv"
+  Assets:Checking                       -2.00 USD
+    project: "Office"
+  Expenses:Office-Expense                2.00 USD
+    project: "Office"
+
+2026-02-05 * "January utilities bill"
+  event-date: 2026-01-28
+  Expenses:Office-Expense               15.00 USD
+    project: "Office"
+  Liabilities:Supplier-Balances        -15.00 USD
+
+2026-02-06 * "Courier"
+  event-date: 2026-01-30
+  source: "bank_csv"
+  Assets:Checking                       -3.00 USD
+    project: "Office"
+  Expenses:Office-Expense                3.00 USD
+    project: "Office"
+
+2026-02-07 * "Invoice INV-03"
+  source: "invoice"
+  Assets:Customer-Balances               1.00 USD
+  Income:Service-Revenue                -1.00 USD
+
+2026-02-08 * "Void Invoice INV-03"
+  source: "reversal"
+  Assets:Customer-Balances              -1.00 USD
+  Income:Service-Revenue                 1.00 USD
+
+2026-02-10 * "Bill B-100 from Paper Supplier"
+  source: "bill"
+  Expenses:Office-Expense               60.00 USD
+    project: "Office"
+  Liabilities:Bills-Payable            -60.00 USD
+
+2026-02-10 * "Invoice INV-04"
+  source: "invoice"
+  Assets:Customer-Balances             500.00 USD
+  Income:Service-Revenue              -500.00 USD
+
+2026-02-10 * "Invoice INV-05"
+  source: "invoice"
+  Assets:Customer-Balances              80.00 USD
+  Income:Service-Revenue               -80.00 USD
+
+2026-02-12 * "Paper Supplier"
+  source: "bank_csv"
+  Assets:Checking                      -25.00 USD
+  Liabilities:Bills-Payable             25.00 USD
+
+2026-02-12 * "Payment for Invoice INV-04"
+  source: "invoice_payment"
+  Assets:Checking                      200.00 USD
+  Assets:Customer-Balances            -200.00 USD
+
+2026-02-13 * "Credit for Invoice INV-04: Late delivery"
+  source: "invoice_credit"
+  Income:Service-Revenue                50.00 USD
+  Assets:Customer-Balances             -50.00 USD
+
+2026-02-15 * "Customer transfer"
+  source: "bank_csv"
+  Assets:Checking                      275.00 USD
+  Assets:Customer-Balances            -250.00 USD
+  Liabilities:Customer-Credits         -25.00 USD
+
+2026-02-16 * "Customer credit for Invoice INV-05"
+  source: "customer_credit_application"
+  Liabilities:Customer-Credits          25.00 USD
+  Assets:Customer-Balances             -25.00 USD
+
+2026-02-20 * "Payment of Bill B-100"
+  source: "bill_payment"
+  Liabilities:Bills-Payable             35.00 USD
+  Assets:Checking                      -35.00 USD
+
+2026-02-28 * "Write-off of Invoice INV-05: Customer closed"
+  source: "invoice_write_off"
+  Expenses:Bad-Debt-Expense             55.00 USD
+  Assets:Customer-Balances             -55.00 USD
+
+2026-03-01 * "Card payment"
+  source: "bank_csv"
+  Assets:Checking                     -500.00 USD
+  Liabilities:Credit-Card              500.00 USD
+
+2026-03-04 * "Draw"
+  source: "bank_csv"
+  Liabilities:HELOC                   -250.00 USD
+  Assets:Checking                      250.00 USD
+
+2026-03-05 * "Monthly fee"
+  source: "bank_csv"
+  Assets:Checking                      -10.00 USD
+    project: "Office"
+  Expenses:Office-Expense               10.00 USD
+    project: "Office"
+
+2026-03-05 * "Reversal of Monthly fee"
+  source: "reversal"
+  Assets:Checking                       10.00 USD
+    project: "Office"
+  Expenses:Office-Expense              -10.00 USD
+    project: "Office"
+
+2026-03-05 * "Monthly fee"
+  source: "bank_csv"
+  Assets:Checking                      -12.00 USD
+    project: "Office"
+  Expenses:Office-Expense               12.00 USD
+    project: "Office"
+
+2026-03-06 * "New purchase"
+  source: "bank_csv"
+  Assets:Checking                      -17.00 USD
+    project: "Office"
+  Expenses:Office-Expense               17.00 USD
+    project: "Office"
+
+2026-03-06 * "Fee entered by hand"
+  Assets:Checking                      -13.00 USD
+  Expenses:Office-Expense               13.00 USD
+    project: "Office"
+
+2026-03-06 * "Invoice INV-CORRECTION"
+  source: "invoice"
+  Assets:Customer-Balances              10.00 USD
+  Income:Service-Revenue               -10.00 USD
+
+2026-03-07 * "Invoice payment"
+  source: "bank_csv"
+  Assets:Checking                       10.00 USD
+  Assets:Customer-Balances             -10.00 USD
+
+2026-03-07 * "Reversal of Invoice payment"
+  source: "reversal"
+  Assets:Checking                      -10.00 USD
+  Assets:Customer-Balances              10.00 USD
+
+2026-03-07 * "Invoice payment"
+  source: "bank_csv"
+  Assets:Checking                        9.00 USD
+  Assets:Customer-Balances              -9.00 USD
+
+2026-03-10 * "Invoice INV-CREDITS"
+  source: "invoice"
+  Assets:Customer-Balances              11.00 USD
+  Income:Service-Revenue               -10.00 USD
+  Liabilities:Tax-Payable               -1.00 USD
+
+2026-03-11 * "Credit for Invoice INV-CREDITS: Price correction"
+  source: "invoice_credit"
+  Income:Service-Revenue                 1.00 USD
+  Liabilities:Tax-Payable                0.60 USD
+  Assets:Customer-Balances              -1.60 USD
+
+2026-03-11 * "Credit for Invoice INV-CREDITS: Price correction"
+  source: "invoice_credit"
+  Income:Service-Revenue                 9.00 USD
+  Assets:Customer-Balances              -9.00 USD
+
+;; Balances that the Worker reports at the end of 2025-12-31.
+2026-01-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
+2026-01-01 balance Assets:Checking                      120.00 ~ 0 USD
+2026-01-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
+2026-01-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
+2026-01-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
+2026-01-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
+2026-01-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
+2026-01-01 balance Liabilities:Supplier-Balances          0.00 ~ 0 USD
+2026-01-01 balance Liabilities:Tax-Payable                0.00 ~ 0 USD
+2026-01-01 balance Expenses:Bad-Debt-Expense              0.00 ~ 0 USD
+2026-01-01 balance Expenses:Expense-Credits               0.00 ~ 0 USD
+2026-01-01 balance Expenses:Office-Expense                0.00 ~ 0 USD
+2026-01-01 balance Income:Service-Revenue               -20.00 ~ 0 USD
+
+;; Balances that the Worker reports at the end of 2026-01-31.
+2026-02-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
+2026-02-01 balance Assets:Checking                      243.00 ~ 0 USD
+2026-02-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
+2026-02-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
+2026-02-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
+2026-02-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
+2026-02-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
+2026-02-01 balance Liabilities:Supplier-Balances        -40.00 ~ 0 USD
+2026-02-01 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
+2026-02-01 balance Expenses:Bad-Debt-Expense              0.00 ~ 0 USD
+2026-02-01 balance Expenses:Expense-Credits               0.00 ~ 0 USD
+2026-02-01 balance Expenses:Office-Expense               45.00 ~ 0 USD
+2026-02-01 balance Income:Service-Revenue              -140.00 ~ 0 USD
+
+;; Balances that the Worker reports at the end of 2026-02-06.
+2026-02-07 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
+2026-02-07 balance Assets:Checking                      236.00 ~ 0 USD
+2026-02-07 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
+2026-02-07 balance Liabilities:Credit-Card                0.00 ~ 0 USD
+2026-02-07 balance Assets:Customer-Balances               0.00 ~ 0 USD
+2026-02-07 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
+2026-02-07 balance Liabilities:HELOC                      0.00 ~ 0 USD
+2026-02-07 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
+2026-02-07 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
+2026-02-07 balance Expenses:Bad-Debt-Expense              0.00 ~ 0 USD
+2026-02-07 balance Expenses:Expense-Credits               0.00 ~ 0 USD
+2026-02-07 balance Expenses:Office-Expense               27.00 ~ 0 USD
+2026-02-07 balance Income:Service-Revenue              -140.00 ~ 0 USD
+
+;; Balances that the Worker reports at the end of 2026-02-28.
+2026-03-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
+2026-03-01 balance Assets:Checking                      651.00 ~ 0 USD
+2026-03-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
+2026-03-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
+2026-03-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
+2026-03-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
+2026-03-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
+2026-03-01 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
+2026-03-01 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
+2026-03-01 balance Expenses:Bad-Debt-Expense             55.00 ~ 0 USD
+2026-03-01 balance Expenses:Expense-Credits               0.00 ~ 0 USD
+2026-03-01 balance Expenses:Office-Expense               87.00 ~ 0 USD
+2026-03-01 balance Income:Service-Revenue              -670.00 ~ 0 USD
+
+;; Balances that the Worker reports at the end of 2026-03-31.
+2026-04-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
+2026-04-01 balance Assets:Checking                      368.00 ~ 0 USD
+2026-04-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
+2026-04-01 balance Liabilities:Credit-Card              500.00 ~ 0 USD
+2026-04-01 balance Assets:Customer-Balances               1.40 ~ 0 USD
+2026-04-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
+2026-04-01 balance Liabilities:HELOC                   -250.00 ~ 0 USD
+2026-04-01 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
+2026-04-01 balance Liabilities:Tax-Payable               -8.40 ~ 0 USD
+2026-04-01 balance Expenses:Bad-Debt-Expense             55.00 ~ 0 USD
+2026-04-01 balance Expenses:Expense-Credits               0.00 ~ 0 USD
+2026-04-01 balance Expenses:Office-Expense              129.00 ~ 0 USD
+2026-04-01 balance Income:Service-Revenue              -680.00 ~ 0 USD
