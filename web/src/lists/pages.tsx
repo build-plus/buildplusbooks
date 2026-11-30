@@ -315,8 +315,8 @@ function ContactDetails({ contact, books }: { contact: ContactDetail; books: Boo
 		...(contact.phone ? ([['Phone', contact.phone]] as [string, ReactNode][]) : []),
 		...(address ? ([['Billing address', address]] as [string, ReactNode][]) : []),
 		...(contact.maskedTaxId ? ([['Tax number', <span key="tax" className="font-mono">{contact.maskedTaxId}</span>]] as [string, ReactNode][]) : []),
-		...(contact.invoices.length ? ([['Open on Invoices', books.money(contact.receivable)]] as [string, ReactNode][]) : []),
-		...(contact.bills.length ? ([['Open on Bills', books.money(contact.payable)]] as [string, ReactNode][]) : []),
+		...(contact.invoiceCount ? ([['Open on Invoices', books.money(contact.receivable)]] as [string, ReactNode][]) : []),
+		...(contact.billCount ? ([['Open on Bills', books.money(contact.payable)]] as [string, ReactNode][]) : []),
 		[
 			'Journal Entries',
 			contact.entryCount ? (
@@ -334,17 +334,17 @@ function ContactDetails({ contact, books }: { contact: ContactDetail; books: Boo
 			<div className="px-4 pb-5 sm:px-6">
 				<Facts facts={facts} />
 			</div>
-			<DocumentLinks title="Invoices" books={books} rows={contact.invoices.map((row) => ({ id: row.id, href: `/invoices/${encodeURIComponent(row.id)}`, number: row.number, date: row.issueDate, status: row.status, settlement: row.settlement, total: row.total }))} />
-			<DocumentLinks title="Bills" books={books} rows={contact.bills.map((row) => ({ id: row.id, href: `/payables/${encodeURIComponent(row.id)}`, number: row.number, date: row.billDate, status: row.status, settlement: row.settlement, total: row.total }))} />
+			<DocumentLinks title="Invoices" books={books} count={contact.invoiceCount} rows={contact.invoices.map((row) => ({ id: row.id, href: `/invoices/${encodeURIComponent(row.id)}`, number: row.number, date: row.issueDate, status: row.status, settlement: row.settlement, total: row.total }))} />
+			<DocumentLinks title="Bills" books={books} count={contact.billCount} rows={contact.bills.map((row) => ({ id: row.id, href: `/payables/${encodeURIComponent(row.id)}`, number: row.number, date: row.billDate, status: row.status, settlement: row.settlement, total: row.total }))} />
 			<History books={books} changes={contact.changes} />
 		</div>
 	)
 }
 
-function DocumentLinks({ title, books, rows }: { title: string; books: Books; rows: { id: string; href: string; number: string; date: string; status: string; settlement: InvoiceRow['settlement']; total: string }[] }) {
+function DocumentLinks({ title, books, count, rows }: { title: string; books: Books; count: number; rows: { id: string; href: string; number: string; date: string; status: string; settlement: InvoiceRow['settlement']; total: string }[] }) {
 	if (!rows.length) return null
 	return (
-		<Section title={title} aside={String(rows.length)}>
+		<Section title={title} aside={rows.length < count ? `Latest ${rows.length} of ${count}` : String(count)}>
 			<ul className="divide-y rounded-md border text-[13px]">
 				{rows.map((row) => (
 					<li key={row.id} className="flex items-center gap-3 px-3 py-2">

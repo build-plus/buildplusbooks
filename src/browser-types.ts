@@ -243,9 +243,13 @@ export type ContactDetail = {
 	billingAddress: Record<string, string> | null
 	tax: Record<string, string> | null
 	maskedTaxId: string | null
+	/** The latest 200 Invoices and Bills of the contact. */
 	invoices: InvoiceRow[]
 	bills: BillRow[]
-	/** The balance due of the issued Invoices and of the approved Bills. */
+	/** The number of Invoices and Bills of the contact, which can be more than the lists show. */
+	invoiceCount: number
+	billCount: number
+	/** The balance due of every issued Invoice and every approved Bill of the contact. */
 	receivable: string
 	payable: string
 	entryCount: number

@@ -155,6 +155,8 @@ type Candidate = {
 	date: string
 	description: string | null
 	amount: string
+	/** The line waited for the bank at the latest reconciliation of the account, so it can match at any date. */
+	outstanding?: true
 }
 
 type ValidRow = {
@@ -233,13 +235,19 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 	}
 	const { results: lines } = await db.prepare(`
 		SELECT journal_entry_id AS journalEntryId, journal_line_id AS journalLineId,
-			match_date AS date, memo AS description, CAST(amount AS TEXT) AS amount
+			match_date AS date, memo AS description, CAST(amount AS TEXT) AS amount,
+			journal_line_id IN (SELECT value FROM json_each(?5)) AS waiting
 		FROM unmatched_statement_lines
-		WHERE account_id = ? AND match_date BETWEEN ? AND ?
-			AND amount IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+		WHERE account_id = ?1 AND amount IN (SELECT CAST(value AS INTEGER) FROM json_each(?4))
+			AND (match_date BETWEEN ?2 AND ?3 OR journal_line_id IN (SELECT value FROM json_each(?5)))
 		ORDER BY match_date, journal_line_id
-	`).bind(accountId, addDays(first, -7), addDays(last, 7), JSON.stringify(rows.map((row) => row.amount)))
-		.all<Omit<Candidate, 'kind'>>()
+	`).bind(accountId, addDays(first, -7), addDays(last, 7), JSON.stringify(rows.map((row) => row.amount)),
+		// The lines that waited for the bank at the latest reconciliation, such as a check that clears weeks later.
+		(await db.prepare(`
+			SELECT outstanding FROM bank_reconciliations WHERE account_id = ? AND reopened_at IS NULL
+			ORDER BY through_date DESC LIMIT 1
+		`).bind(accountId).first<{ outstanding: string }>())?.outstanding ?? '[]')
+		.all<Omit<Candidate, 'kind' | 'outstanding'> & { waiting: number }>()
 	const linesByAmount = new Map<string, typeof lines>()
 	for (const line of lines) {
 		const matches = linesByAmount.get(line.amount) ?? []
@@ -289,8 +297,9 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 		const after = addDays(row.postingDate, -7)
 		const before = addDays(row.postingDate, 7)
 		for (const line of linesByAmount.get(row.amount) ?? []) {
-			if (line.date >= after && line.date <= before) {
-				row.candidates.push({ kind: 'match', ...line })
+			const { waiting, ...candidate } = line
+			if ((line.date >= after && line.date <= before) || (waiting && line.date <= row.postingDate)) {
+				row.candidates.push({ kind: 'match', ...candidate, ...(waiting ? { outstanding: true as const } : {}) })
 			}
 		}
 		if (exact) continue
@@ -347,6 +356,10 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 	const preview = await Promise.all(rows.map(async (record, index): Promise<PreviewRow> => {
 		const rowNumber = index + 2
 		try {
+			// Some banks end each row with a comma that the header does not have. Empty fields after the header's columns are left out.
+			if (record.length > names.length && record.slice(names.length).every((value) => !value.trim())) {
+				record.length = names.length
+			}
 			if (record.length !== names.length) throw new LedgerError('The column count differs from the header.')
 			const date = postingDate(record[dateColumn], mapping.dateFormat ?? 'iso')
 			const description = record[descriptionColumn].trim().slice(0, 300)

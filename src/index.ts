@@ -284,7 +284,7 @@ async function appPage(url: URL, env: Env) {
 }
 
 function jsonError(message: string, status: number, headers?: HeadersInit) {
-	return Response.json({ error: message }, { status, headers })
+	return Response.json({ error: message }, { status, headers: { ...securityHeaders, ...Object.fromEntries(new Headers(headers)) } })
 }
 
 function redirect(location: string, cookie?: string) {
@@ -353,7 +353,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
 	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
-	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. Each account lists its column amounts in amounts, in the order of columns. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
+	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. With groupBy dimension or compareWith, each account lists its column amounts in amounts, in the order of columns. With groupBy contact, each row in contacts lists the accounts of that Contact. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
 	tool('viewer', 'get_balance_sheet', 'Read the accrual Balance Sheet through the given date. Equity shows retained earnings and the earnings of the fiscal year. Optional: compareWith for a column per earlier or later date, and difference.', balanceSheetReportSchema, (args) => getBalanceSheetReport(db, args))
 	tool('viewer', 'get_trial_balance', 'Read each account balance through the given date in a debit or credit column.', trialBalanceSchema, (args) => getTrialBalance(db, args))
 	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line. Optional coding, codingAsOf, and contactId filters select the lines of one P&L column or row.', accountLedgerSchema, (args) => getAccountLedger(db, args))
@@ -433,7 +433,12 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 /** The JSON reads of the browser app. Each one needs a browser session, and none writes. */
 async function serveApi(url: URL, env: Env, actor: Actor | null) {
 	const db = env.DB
-	const path = url.pathname.slice('/ledger/api/'.length).split('/').map(decodeURIComponent)
+	let path: string[]
+	try {
+		path = url.pathname.slice('/ledger/api/'.length).split('/').map(decodeURIComponent)
+	} catch {
+		return jsonError('The path is not valid.', 400)
+	}
 	const query = queryOf(url)
 	const parse = <Schema extends z.ZodType>(schema: Schema) => {
 		const parsed = schema.safeParse(query)
@@ -490,15 +495,17 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 	if (request.method === 'POST' && url.pathname === '/ledger/login') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 		if (!env.LEDGER_AGENT_TOKEN) return html(renderLogin({ error: 'Set the owner token on this Worker.' }), 503)
-		const token = new URLSearchParams(await boundedText(request, 4096)).get('token') ?? ''
+		const form = new URLSearchParams(await boundedText(request, 4096))
+		const token = form.get('token') ?? ''
+		const next = ledgerPage(form.get('next'), url)
 		// The view token or the token of a grant opens the read-only Ledger.
 		const session = await matchesToken(token, env.LEDGER_VIEW_TOKEN)
 			? viewTokenSession
 			: (await actorOfToken(env.DB, token))?.id
-		if (!session) return html(renderLogin({ error: 'The token is incorrect.' }), 401)
+		if (!session) return html(renderLogin({ error: 'The token is incorrect.', next }), 401)
 		const expiration = String(Math.floor(Date.now() / 1000) + sessionSeconds)
 		const signature = await signSession(session, expiration, sessionSecret(session, env) ?? env.LEDGER_AGENT_TOKEN)
-		return redirect('/ledger', sessionCookie(session + '.' + expiration + '.' + signature, sessionSeconds, url))
+		return redirect(next, sessionCookie(session + '.' + expiration + '.' + signature, sessionSeconds, url))
 	}
 	if (request.method === 'POST' && url.pathname === '/ledger/logout') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
@@ -511,8 +518,19 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 		if (!session) return jsonError('Sign in to read the Ledger.', 401)
 		return serveApi(url, env, session.actor)
 	}
-	if (!session) return html(renderLogin({}))
+	if (!session) return html(renderLogin({ next: url.pathname + url.search }))
 	return appPage(url, env)
+}
+
+/** A page of the browser app on this origin to open after sign-in, or the Ledger. */
+function ledgerPage(next: string | null, url: URL) {
+	if (!next || !next.startsWith('/ledger')) return '/ledger'
+	try {
+		const target = new URL(next, url)
+		return target.origin === url.origin && appPaths.test(target.pathname) ? target.pathname + target.search : '/ledger'
+	} catch {
+		return '/ledger'
+	}
 }
 
 export default {

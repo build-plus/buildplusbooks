@@ -526,11 +526,14 @@ async function reviewOnce(
 
 	// ?1 account, ?2 through, ?3 start, ?4 the last day of the previous reconciliation, ?5 its last entry number,
 	// ?6 its outstanding lines, ?7 its last statement row id, ?8 its last duplicate record id, ?9 the statement start,
-	// ?10 the entries outstanding at the start of a first reconciliation.
+	// ?10 the entries outstanding at the start of a first reconciliation, ?11 the outstanding lines of a completed
+	// first reconciliation of this date.
 	const scope = [
 		accountId, through, start.periodStart, previous?.through ?? null, previous?.lastSequence ?? null,
 		JSON.stringify(previous?.outstandingLineIds ?? []), previous?.lastRowId ?? null, previous?.lastDuplicateId ?? null,
 		statement?.periodStart ?? null, JSON.stringify(options.outstandingAtStart ?? []),
+		// A completed first reconciliation of this date keeps its outstanding lines, so a later read gives the same result.
+		JSON.stringify(!previous && existing ? existing.outstandingLineIds : []),
 	] as const
 	const unpaired = `e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2 AND NOT EXISTS (
 		SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date <= ?2 AND ${liveRow('r')}
@@ -539,7 +542,7 @@ async function reviewOnce(
 	// its statement row is dated after the date or the caller names its entry as outstanding at the start.
 	const opening = `?4 IS NULL AND ?3 IS NOT NULL AND e.posting_date < ?3
 		AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date > ?2 AND ${liveRow('r')})
-		AND l.entry_id NOT IN (SELECT value FROM json_each(?10))`
+		AND l.entry_id NOT IN (SELECT value FROM json_each(?10)) AND l.id NOT IN (SELECT value FROM json_each(?11))`
 	// After a reconciliation: a line is new when it is dated after it or posted after it, or it was outstanding.
 	const newLine = `(e.posting_date > ?4 OR e.sequence > ?5 OR l.id IN (SELECT value FROM json_each(?6)))`
 	// A statement row was on the statement at the previous reconciliation, and nothing replaced or withdrew it then.
@@ -708,6 +711,8 @@ async function reviewOnce(
 		notImported.push(shown)
 	}
 	const notImportedAmount = sum(notImported.map(({ explains }) => explains))
+	// The movement that the imported rows leave unexplained before the rows of the file.
+	const missingBeforeFile = missing
 	if (preview && missing !== null) missing -= notImportedAmount
 
 	// The lines that wait. A reversal and the entry it reverses, both waiting, net to zero and leave the list.
@@ -758,7 +763,7 @@ async function reviewOnce(
 	if (rowsWithoutLine.length) {
 		exceptions.push({
 			code: 'statement_rows_without_journal_line',
-			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}.${rowsWithoutLine.some(({ repeatsRow }) => repeatsRow) ? ' A reversed row with repeatsRow has the date and amount of another row that stands: if it repeats that row, record it with mark_duplicate_statement_row and do not import it again.' : ''}${rowsWithoutLine.some(({ reason, repeatsRow }) => reason === 'entry_reversed' && !repeatsRow) ? ' Import a row whose entry was reversed by mistake again with repostReversed.' : ''}${rowsWithoutLine.some(({ reason }) => reason === 'journal_line_after_through_date') ? ` A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.` : ''}`,
+			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}.${rowsWithoutLine.some(({ repeatsRow }) => repeatsRow) ? ' A reversed row with repeatsRow has the date and amount of another row that stands. If it is the same transaction, record it with mark_duplicate_statement_row and do not import it again. If it is a separate transaction, such as a second charge of the same amount, import it again with repostReversed.' : ''}${rowsWithoutLine.some(({ reason, repeatsRow }) => reason === 'entry_reversed' && !repeatsRow) ? ' Import a row whose entry was reversed by mistake again with repostReversed.' : ''}${rowsWithoutLine.some(({ reason }) => reason === 'journal_line_after_through_date') ? ` A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.` : ''}`,
 			count: rowsWithoutLine.length,
 			amount: rowsWithoutLineAmount.toString(),
 		})
@@ -768,7 +773,10 @@ async function reviewOnce(
 			`row ${rowNumber} (${bankDate}, ${description}, ${show(amount)}${status === 'changed_transaction' ? ', changed by the bank' : ''})`)
 		exceptions.push({
 			code: 'statement_rows_not_imported',
-			message: `The statement file has ${notImported.length} row(s) dated in the period that the Books do not have: ${named.join('; ')}${notImported.length > 10 ? '; and more' : ''}. They explain ${show(notImportedAmount)}. Import them with the same file.`,
+			message: `The statement file has ${notImported.length} row(s) dated in the period that the Books do not have: ${named.join('; ')}${notImported.length > 10 ? '; and more' : ''}. They explain ${show(notImportedAmount)}.` + (missingBeforeFile === 0n
+				// The imported rows already explain the statement, so these rows may be imported from another export.
+				? ' The imported statement rows already explain the statement balance, so these rows may be imported from another export with other descriptions. Compare each one with the rows of the Books before you import it.'
+				: ' Import them with the same file.'),
 			count: notImported.length,
 			amount: notImportedAmount.toString(),
 		})
@@ -796,7 +804,7 @@ async function reviewOnce(
 	if (fileDuplicates.length) {
 		warnings.push({
 			code: 'statement_file_possible_duplicates',
-			message: `${fileDuplicates.length} row(s) of the statement file may repeat a row imported from another file. Preview the file with import_bank_csv and compare each one with its candidates.`,
+			message: `${fileDuplicates.length} row(s) of the statement file may repeat an imported row. Preview the file with import_bank_csv and compare each one with its candidates.`,
 			rows: fileDuplicates,
 		})
 	}

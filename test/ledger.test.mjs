@@ -1258,6 +1258,17 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		})
 		assert.equal(login.status, 303)
 		const cookie = login.headers.get('set-cookie').split(';')[0]
+		// Sign-in opens the page that was asked for, on this origin only.
+		const signIn = (next) => fetch(url + '/ledger/login', {
+			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: viewToken, next }),
+		})
+		assert.match(await (await fetch(url + '/ledger/invoices/inv-1?q=a')).text(), /name="next" value="\/ledger\/invoices\/inv-1\?q=a"/)
+		assert.equal((await signIn('/ledger/invoices/inv-1?q=a')).headers.get('location'), '/ledger/invoices/inv-1?q=a')
+		assert.equal((await signIn('//example.com/ledger')).headers.get('location'), '/ledger')
+		assert.equal((await signIn('/ledger/../admin')).headers.get('location'), '/ledger')
+		// A malformed escape in an API path is a bad request, and an error is not cached.
+		const malformed = await fetch(url + '/ledger/api/invoices/%E0%A4%A', { headers: { Cookie: cookie } })
+		assert.deepEqual([malformed.status, malformed.headers.get('cache-control')], [400, 'no-store'])
 		// The browser app opens only with a session, and its page loads scripts from this origin only.
 		const page = await fetch(url + '/ledger/contacts', { headers: { Cookie: cookie } })
 		assert.equal(page.status, 200)
@@ -1613,7 +1624,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual(reversedTwice.statementRowsWithoutJournalLine.map(({ reason, bankDate, amount, repeatsRow }) => [reason, bankDate, amount, repeatsRow]),
 			[['entry_reversed', '2026-05-03', '-6000', true]])
 		assert.match(reversedTwice.exceptions[0].message, /mark_duplicate_statement_row/)
-		assert.doesNotMatch(reversedTwice.exceptions[0].message, /repostReversed/)
+		// A second charge of the same amount is a separate transaction, so the message keeps both choices.
+		assert.match(reversedTwice.exceptions[0].message, /separate transaction.*repostReversed/)
 		assert.equal((await clerk.call('import_bank_csv', { ...appExport, mode: 'preview' })).rows[0].status, 'reversed_transaction')
 		await refuse(clerk, 'Record the row of the bank statement as the duplicate', 'mark_duplicate_statement_row',
 			{ accountId: 'operating', journalEntryId: check.id, duplicateOfJournalEntryId: checkTwice.journalEntryId }, /whose entry is reversed/)
@@ -1643,6 +1655,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const bankCheckAt = async (periodEnd) => (await call('get_close_status', { periodEnd })).review.checks
 			.find(({ check: name }) => name === 'bank_accounts_reconciled').passed
 		assert.deepEqual([await bankCheckAt('2026-04-30'), await bankCheckAt('2026-05-31')], [true, false])
+		assert.equal((await call('get_close_status', { periodEnd: '2026-04-30' })).review.unreconciledAccounts, undefined)
 		// No reconciliation starts early enough to cover February.
 		assert.equal(await bankCheckAt('2026-02-28'), false)
 
@@ -1686,6 +1699,12 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			statementRowsMissing: '-200', openingDifference: '0',
 		})
 
+		// Some banks end each row with a comma that the header does not have. The row reads with the columns of the header.
+		const trailing = await viewer.call('import_bank_csv', {
+			accountId: 'savings', mapping: savingsMapping, mode: 'preview', csv: 'Date,Details,Amount\n2026-06-30,Interest,2.00,\n',
+		})
+		assert.deepEqual(trailing.rows.map(({ status, amount, error }) => [status, amount, error]), [['ready', '200', undefined]])
+
 		// The first reconciliation of an account starts from the opening balance of its statement, and a line
 		// before the start is part of the opening. A check of May that the bank shows after June waits instead.
 		await call('configure_books', { accounts: [account('payroll', 'Payroll Account', 'asset', 'debit')] })
@@ -1706,6 +1725,18 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			['reconciled', '10000', '0', [[wages.id, '-10000']]])
 		const payrollDone = await reconcile(clerk, { ...payroll, outstandingAtStart: [wages.id], complete: true })
 		assert.deepEqual(payrollDone.reconciliation.outstandingLineIds, [namedAtStart.outstandingJournalLines[0].journalLineId])
+		// A later read of the date keeps the outstanding lines of the completed reconciliation.
+		assert.deepEqual([(await reconcile(viewer, payroll)).status, lines(await reconcile(viewer, payroll))], ['reconciled', [[wages.id, '-10000']]])
+		// The check clears in July, seven weeks after it was written. The outstanding line is a match at any date.
+		const july = { accountId: 'payroll', mapping: savingsMapping, csv: 'Date,Details,Amount\n2026-07-15,Check 2001,-100.00' }
+		const clears = (await clerk.call('import_bank_csv', { ...july, mode: 'preview' })).rows[0]
+		assert.deepEqual([clears.status, clears.candidates.map(({ journalEntryId, outstanding }) => [journalEntryId, outstanding])],
+			['possible_match', [[wages.id, true]]])
+		const matchedLate = await clerk.call('import_bank_csv', { ...july, mode: 'post', rows: [{ rowNumber: 2, matchJournalLineId: clears.candidates[0].journalLineId }] })
+		assert.equal(matchedLate.rows[0].status, 'matched')
+		// One call names each account once.
+		await refused('configure_books', { accounts: [account('payroll', 'Payroll Account', 'asset', 'debit'), account('payroll', 'Payroll', 'asset', 'debit')] },
+			/List payroll once in accounts/)
 
 		reconciliation.statementRows = [
 			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
@@ -2276,6 +2307,11 @@ test('Reports break the P&L down by coding, Contact, and period, and each view t
 	await refused('get_account_ledger', { accountId: 'sales', cursor: firstPage.nextCursor }, /cursor is invalid/)
 	const secondPage = await call('get_account_ledger', { accountId: 'sales', coding: { project: ['Alpha'] }, cursor: firstPage.nextCursor })
 	assert.deepEqual([secondPage.openingBalance, secondPage.closingBalance], ['-30000', '-50000'])
+	// The cursor keeps a hash of the filters, so a long filter still reads its next page.
+	const longFilter = { project: ['Alpha', ...Array.from({ length: 30 }, (_, index) => 'A project with a long name, number ' + index)] }
+	const longFirst = await call('get_account_ledger', { accountId: 'sales', coding: longFilter, limit: 1 })
+	assert.ok(longFirst.nextCursor.length < 400)
+	assert.equal((await call('get_account_ledger', { accountId: 'sales', coding: longFilter, cursor: longFirst.nextCursor })).closingBalance, '-50000')
 
 	await refused('get_profit_and_loss', { ...november, groupBy: 'dimension' }, /Give dimensionId/)
 	await refused('get_profit_and_loss', { ...november, dimensionId: 'project' }, /with groupBy dimension/)

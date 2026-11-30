@@ -301,6 +301,11 @@ function defaultCurrencyScale(currency: string) {
 
 export async function configureBooks(db: D1Database, input: BooksInput): Promise<BooksConfig> {
   const config = configureBooksSchema.parse(input);
+  // One call names each account and dimension once, so the change record matches what the upsert writes.
+  for (const [list, ids] of [["accounts", config.accounts?.map(({ id }) => id)], ["dimensions", config.dimensions?.map(({ id }) => id)]] as const) {
+    const repeated = ids?.find((id, index) => ids.indexOf(id) !== index);
+    if (repeated) throw new LedgerError(`List ${repeated} once in ${list}.`);
+  }
   const { raw, config: current } = await readBooksConfig(db);
   const existing = current.books ?? undefined;
   const name = config.name ?? existing?.name;
@@ -461,6 +466,12 @@ function orderedJson(value: unknown): unknown {
 async function requestHash(input: JournalInput, reversesEntryId: string | null) {
   const bytes = new TextEncoder().encode(JSON.stringify(orderedJson({ input, reversesEntryId })));
   const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), (part) => part.toString(16).padStart(2, "0")).join("");
+}
+
+/** The SHA-256 of a text as hex. */
+async function sha256(text: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(hash), (part) => part.toString(16).padStart(2, "0")).join("");
 }
 
@@ -923,16 +934,6 @@ export function lineScopeSql(params: SqlParams, scope: LineScope) {
   return sql;
 }
 
-/** The offset of a time zone from UTC at an instant, in milliseconds. */
-function zoneOffset(instant: number, zone: string) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-    timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
-  }).formatToParts(new Date(instant)).map(({ type, value }) => [type, Number(value)]));
-  const wall = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
-  return wall - (instant - (((instant % 1000) + 1000) % 1000));
-}
-
 /**
  * The UTC time of a codingAsOf input. A date means the end of that day in
  * the time zone of the Books, so a change made that day counts.
@@ -941,11 +942,18 @@ export async function codingInstant(db: D1Database, codingAsOf: string | undefin
   if (codingAsOf === undefined) return null;
   if (codingAsOf.length > 10) return new Date(codingAsOf).toISOString();
   const zone = (await currentBooks(db))?.timeZone ?? "UTC";
-  const nextDay = Date.parse(codingAsOf + "T00:00:00Z") + 86_400_000;
-  // The wall time of the next midnight, less the offset of the zone at that time.
-  let start = nextDay - zoneOffset(nextDay, zone);
-  start = nextDay - zoneOffset(start, zone);
-  return new Date(start - 1).toISOString();
+  const nextMidnight = Date.parse(codingAsOf + "T00:00:00Z") + 86_400_000;
+  const nextDate = new Date(nextMidnight).toISOString().slice(0, 10);
+  // The day ends before the first minute whose date in the zone is the next day. That minute is within 16 hours
+  // of the next UTC midnight, since offsets run from -12 to +14 hours, and a zone can skip its midnight.
+  let low = nextMidnight / 60_000 - 16 * 60;
+  let high = nextMidnight / 60_000 + 16 * 60;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (dayIn(zone, new Date(middle * 60_000)) >= nextDate) high = middle;
+    else low = middle;
+  }
+  return new Date(high * 60_000 - 1).toISOString();
 }
 
 /** Refuses a dimension that the Books do not have. */
@@ -1105,7 +1113,7 @@ const ledgerCursor = z.object({
   accountId: identifier,
   from: z.iso.date().nullable(),
   to: z.iso.date().nullable(),
-  /** The filters of the first page as JSON, or null without filters. */
+  /** The SHA-256 of the filters of the first page as JSON, or null without filters. */
   filters: z.string().nullable().default(null),
   postingDate: z.iso.date(),
   sequence: z.number().int().positive(),
@@ -1139,7 +1147,8 @@ export async function getAccountLedger(db: D1Database, input: z.infer<typeof acc
     ...(input.codingAsOf !== undefined ? { codingAsOf: input.codingAsOf } : {}),
     ...(input.contactId !== undefined ? { contactId: input.contactId } : {}),
   };
-  const filters = isEmpty(filterInput) ? null : JSON.stringify(orderedJson(filterInput));
+  // The cursor keeps a hash of the filters, so its length does not grow with them.
+  const filters = isEmpty(filterInput) ? null : await sha256(JSON.stringify(orderedJson(filterInput)));
   let cursor: z.infer<typeof ledgerCursor> | null = null;
   if (input.cursor) {
     try {

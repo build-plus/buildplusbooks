@@ -78,15 +78,17 @@ export function DocumentList<Kind extends ListKind>({
 	const next = index >= 0 ? (rows[index + 1] ?? null) : null
 
 	const end = useRef<HTMLDivElement>(null)
+	const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = list
+	// A failed page waits for the reader to try again, so an error does not repeat the request.
 	useEffect(() => {
 		const element = end.current
-		if (!element || !list.hasNextPage) return
+		if (!element || !hasNextPage || isFetchNextPageError) return
 		const observer = new IntersectionObserver(([entry]) => {
-			if (entry?.isIntersecting && !list.isFetchingNextPage) void list.fetchNextPage()
+			if (entry?.isIntersecting && !isFetchingNextPage) void fetchNextPage()
 		}, { rootMargin: '400px 0px' })
 		observer.observe(element)
 		return () => observer.disconnect()
-	}, [list, rows.length])
+	}, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, rows.length])
 
 	useEffect(() => {
 		if (!id) return
@@ -165,7 +167,11 @@ export function DocumentList<Kind extends ListKind>({
 					<EmptyState>{q ? `No ${noun[0]} matches “${q}”.` : empty}</EmptyState>
 				) : null}
 				<div ref={end} className="text-muted-foreground px-4 py-3 text-xs sm:px-6">
-					{list.hasNextPage ? 'Reading more…' : rows.length ? plural(rows.length, noun[0], noun[1]) : null}
+					{isFetchNextPageError ? (
+						<button type="button" className="underline underline-offset-[3px]" onClick={() => void fetchNextPage()}>
+							Read more again
+						</button>
+					) : hasNextPage ? 'Reading more…' : rows.length ? plural(rows.length, noun[0], noun[1]) : null}
 				</div>
 			</div>
 		</div>

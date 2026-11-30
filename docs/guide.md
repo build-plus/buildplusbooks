@@ -406,7 +406,9 @@ opening balance of the statement. Lines before that date with no statement
 row are part of the opening, except a line whose statement row is dated
 after the reconciliation date. A line that waited for the bank at the start,
 such as a check that clears later, waits instead when you name its entry in
-`outstandingAtStart`. Without that, the reconciliation shows an
+`outstandingAtStart`. A later read of a completed reconciliation keeps its
+outstanding lines. When the row that clears an outstanding line arrives, the
+import preview offers the line as a match at any date, marked `outstanding`. Without that, the reconciliation shows an
 `opening_difference`. With neither a previous reconciliation nor an opening
 balance, it starts from the first entry of the account, and every statement
 row must be imported.

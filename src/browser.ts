@@ -541,19 +541,28 @@ export async function readBill(db: D1Database, billId: string): Promise<BillDeta
 
 /** A contact with its Invoices, its Bills, and what is open with it. The tax number stays masked. */
 export async function readContact(db: D1Database, contactId: string): Promise<ContactDetail> {
-	const [contacts, invoices, bills, entries] = await db.batch<Record<string, unknown>>([
+	// The lists show the latest 200 documents. The counts and the open totals cover every document.
+	const [contacts, invoices, bills, entries, invoiceTotals, billTotals] = await db.batch<Record<string, unknown>>([
 		db.prepare('SELECT id, name, details, tax_last_four FROM contacts WHERE id = ?').bind(contactId),
 		db.prepare(`${invoiceRowSql} WHERE i.contact_id = ? ORDER BY i.issue_date DESC, i.number DESC LIMIT 200`).bind(contactId),
 		db.prepare(`${billRowSql} WHERE b.contact_id = ? ORDER BY b.bill_date DESC, b.number DESC LIMIT 200`).bind(contactId),
 		db.prepare('SELECT COUNT(*) AS count FROM journal_entries WHERE contact_id = ? AND posted = 1').bind(contactId),
+		db.prepare(`
+			SELECT COUNT(*) AS count, CAST(COALESCE(SUM(CASE WHEN status = 'issued' THEN CAST(balanceDue AS INTEGER) END), 0) AS TEXT) AS open
+			FROM (${invoiceRowSql} WHERE i.contact_id = ?)
+		`).bind(contactId),
+		db.prepare(`
+			SELECT COUNT(*) AS count, CAST(COALESCE(SUM(CASE WHEN status = 'approved' THEN CAST(balanceDue AS INTEGER) END), 0) AS TEXT) AS open
+			FROM (${billRowSql} WHERE b.contact_id = ?)
+		`).bind(contactId),
 	])
 	const row = contacts!.results[0] as StoredContact | undefined
 	if (!row) throw new LedgerError('Contact does not exist', 404)
 	const details = detailsOf(row)
 	const invoiceRows = (invoices!.results as Omit<InvoiceRow, 'settlement'>[]).map(settled)
 	const billRows = (bills!.results as Omit<BillRow, 'settlement'>[]).map(settled)
-	const open = (rows: { status: string; balanceDue: string | null }[], status: string) =>
-		rows.filter((item) => item.status === status).reduce((sum, item) => sum + BigInt(item.balanceDue ?? 0), 0n).toString()
+	const totals = (result: D1Result<Record<string, unknown>> | undefined) =>
+		result?.results[0] as { count: number; open: string } | undefined
 	return {
 		id: row.id,
 		name: row.name,
@@ -565,8 +574,10 @@ export async function readContact(db: D1Database, contactId: string): Promise<Co
 		maskedTaxId: row.tax_last_four ? `••••${row.tax_last_four}` : null,
 		invoices: invoiceRows,
 		bills: billRows,
-		receivable: open(invoiceRows, 'issued'),
-		payable: open(billRows, 'approved'),
+		invoiceCount: Number(totals(invoiceTotals)?.count ?? 0),
+		billCount: Number(totals(billTotals)?.count ?? 0),
+		receivable: totals(invoiceTotals)?.open ?? '0',
+		payable: totals(billTotals)?.open ?? '0',
 		entryCount: Number(entries!.results[0]?.count ?? 0),
 		changes: await changesOf(db, 'contact', row.id),
 	}

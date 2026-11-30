@@ -207,7 +207,8 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
 	if (closedThrough && input.periodEnd <= closedThrough) {
 		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
 	}
-	const review = await reviewPeriod(db, input.periodEnd, closedThrough)
+	// The state of the bank accounts is for the close insert, not for the reader.
+	const { unreconciledAccounts: _state, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough)
 	return {
 		...status,
 		review: {

@@ -41,7 +41,9 @@ dated before the start that posted after it is outstanding, with a warning.
 The first reconciliation starts from the opening balance of the statement.
 Lines before its start with no statement row are part of the opening, except
 a line whose statement row is dated after the reconciliation date, and the
-lines of the entries that the caller names as outstanding at the start. With
+lines of the entries that the caller names as outstanding at the start. The
+importer offers a line that waits at the latest reconciliation as a match at
+any date, so a check that clears weeks later links to its line. With
 neither, it starts from the first entry of the account.
 [Statement row order](../../migrations/0004_statement_row_order.sql)
 

@@ -28,7 +28,8 @@ function escapeHtml(value: string) {
 		.replaceAll('"', '&quot;').replaceAll("'", '&#39;')
 }
 
-export function renderLogin({ error }: { error?: string } = {}) {
+/** The sign-in page. `next` is the page of the Ledger to open after sign-in. */
+export function renderLogin({ error, next }: { error?: string; next?: string } = {}) {
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -46,6 +47,7 @@ export function renderLogin({ error }: { error?: string } = {}) {
 		<form action="/ledger/login" method="post">
 			<label for="token">View token</label>
 			<input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+			${next ? `<input type="hidden" name="next" value="${escapeHtml(next)}">` : ''}
 			<button type="submit">Open Ledger</button>
 		</form>
 	</main>
