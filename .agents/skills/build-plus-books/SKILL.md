@@ -91,9 +91,10 @@ Reconcile each statement after you import its rows, and reconcile each account m
 3. Resolve each item in `exceptions`:
    - `statement_rows_not_imported`: the statement file has rows that the Books do not have, each listed by row number in `statementRowsNotImported`. Import them with the same file.
    - `statement_rows_missing`: rows on the statement are not imported, or rows are imported twice. Run the reconciliation with the statement file to name the rows. Post each row that is not `already_posted`, and reverse and record each row imported twice.
-   - `statement_rows_without_journal_line`: a statement row is matched to a line dated after `through`, or its entry was reversed. Read the row in `statementRowsWithoutJournalLine`. Import a row whose entry was reversed again with `repostReversed`, or record it as a duplicate.
+   - `statement_rows_without_journal_line`: a statement row is matched to a line dated after `through`, or its entry was reversed. Read the row in `statementRowsWithoutJournalLine`. A row with `repeatsRow` has the date and amount of another row that stands: if it repeats that row, record it with `mark_duplicate_statement_row`. Import a row again with `repostReversed` only when its reversal was a mistake.
    - `changesBeforeStart` lists bank corrections and rows imported again after the previous reconciliation. Each one nets to zero and needs no action.
-   - `opening_difference` or `opening_balance_mismatch`: the start of the statement does not agree with the Ledger or with the previous reconciliation. Check the statement balances.
+   - `opening_difference`: in the first reconciliation of an account, lines before the start of the statement are part of the opening. If one waited for the bank at the start, such as a check that clears later, give its entry in `outstandingAtStart`. Otherwise check the statement balances and the lines before the start.
+   - `opening_balance_mismatch`: the start of the statement does not agree with the previous reconciliation. Check the statement balances.
    - `no_statement_balance`: record the balance first.
 4. Read each item in `warnings` and check it against the statement:
    - `possible_duplicate`: an outstanding line has the amount of another line within seven days. If both record one transaction, reverse the one with no statement row.
@@ -118,7 +119,7 @@ Reconcile each statement after you import its rows, and reconcile each account m
 ## Close a period
 
 - Call `get_close_status` to read the closed-through date and the close records. Give it a `periodEnd` to run the close checks without a close.
-- Before a close, reconcile each account marked `reconcile` through the period end. The `bank_accounts_reconciled` check fails for an account with no reconciliation on or after the period end that nothing dated through the period end changed after, and lists it in `accountIds`. A statement that ends after the period end covers it.
+- Before a close, reconcile each account marked `reconcile` through the period end. The `bank_accounts_reconciled` check fails for an account with no reconciliation on or after the period end that nothing dated through the period end changed after, and lists it in `accountIds`. A reconciliation covers the period end when it starts on or before the day after it and ends on or after it, so a statement that ends after the period end covers it.
 - Close only when the owner asks. `close_period` needs the accountant role and the last day of a period that has ended in the time zone of the Books. Resolve a failed check first. Issue, approve, or move a draft Invoice or Bill dated in the period. Give each receivable and payable line its document as the source, or reverse a line that has none. Use `acceptFailedChecks` only when the owner accepts the failed check, and say so in the `note`.
 - After a close, no entry, reversal, document, or bank row posts on or before the closed-through date. Post a late event in the open period with the original date as `eventDate`. For a bank CSV row, set `postingDate` on the selected row.
 - Reopen only when the owner asks. `reopen_period` takes the closed-through date and a reason. Post the correction, then close the period again. Each close and reopen stays in the close records with its grant.

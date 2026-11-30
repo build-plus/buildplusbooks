@@ -204,6 +204,13 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 		)
 	`).bind(accountId, first, last, fingerprint, JSON.stringify(rows.flatMap((row) => row.bankIdentity ?? []))).all<ImportedRow>()
 	const superseded = new Set(results.map((row) => row.supersedes_source_key))
+	// The row that replaced each row. A posted row of an earlier file points to the entry of the latest row.
+	const successor = new Map(results.filter((row) => row.supersedes_source_key).map((row) => [row.supersedes_source_key, row]))
+	const latest = (row: ImportedRow) => {
+		let current = row
+		for (let next = successor.get(current.source_key); next; next = successor.get(current.source_key)) current = next
+		return current
+	}
 	// A row of this file that was imported again has a later row with the same row number. The later one counts.
 	const uploaded = new Map<number, ImportedRow>()
 	for (const row of results) {
@@ -260,6 +267,7 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 				if (exact.is_reversed && !superseded.has(exact.source_key)) row.status = 'reversed_transaction'
 				else {
 					row.status = 'already_posted'
+					row.journalEntryId = latest(exact).journal_entry_id
 					row.candidates.push(importedCandidate('duplicate', exact))
 				}
 			} else {
@@ -419,7 +427,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				}
 				row.status = 'already_posted'
 				row.journalEntryId = match.journalEntryId
-				outcomes.push({ rowNumber: row.rowNumber, status: 'matched', journalEntryId: match.journalEntryId })
+				outcomes.push({ rowNumber: row.rowNumber, status: reposted ? 'rematched' : 'matched', journalEntryId: match.journalEntryId })
 				continue
 			}
 			if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {

@@ -402,9 +402,14 @@ row dated before the start, is in `changesBeforeStart` and nets to zero once
 the Journal has the reversal of the old entry and the new entry. A line dated
 before the start that posted after it is outstanding, with the warning
 `posted_after_reconciliation`. The first reconciliation starts from the
-opening balance of the statement. Lines before that date are part of the
-opening. With neither, it starts from the first entry of the account, and
-every statement row must be imported.
+opening balance of the statement. Lines before that date with no statement
+row are part of the opening, except a line whose statement row is dated
+after the reconciliation date. A line that waited for the bank at the start,
+such as a check that clears later, waits instead when you name its entry in
+`outstandingAtStart`. Without that, the reconciliation shows an
+`opening_difference`. With neither a previous reconciliation nor an opening
+balance, it starts from the first entry of the account, and every statement
+row must be imported.
 
 A completed reconciliation is permanent. It is stale when something dated
 through its date changes after it: a posted line, a statement row that links,
@@ -415,10 +420,17 @@ in a closed period reopens after the period reopens. `list_reconciliations`
 shows the accounts to reconcile, the date each is reconciled through and
 whether that reconciliation is stale, and each record.
 
-A statement that ends after the period end covers the period. If a card
-statement runs from January 15 to February 14, its reconciliation covers the
-January close as long as nothing dated through January 31 changes after it.
-A charge dated February 10 does not change January.
+A reconciliation covers a period end when it starts on or before the day
+after it and ends on or after it. If a card statement runs from January 15
+to February 14, its reconciliation covers the January close as long as
+nothing dated through January 31 changes after it. A charge dated February 10
+does not change January. A reconciliation that starts in June does not cover
+March.
+
+A statement row whose entry was reversed has `repeatsRow` when another row
+with the same date and amount stands. If it repeats that row, record it with
+`mark_duplicate_statement_row`. Import it again only when the reversal was a
+mistake. A row imported again by a match returns `rematched`.
 
 ## Close a period
 
@@ -432,8 +444,9 @@ A period closes after it ends in the time zone of the Books, and each close
 ends after the close before it. The Worker checks that the Journal balances, that no draft Invoice
 or Bill has a date in the period, and that the lines of a receivable or
 payable account with no Invoice or Bill as their source net to zero. It
-also checks that each account with `reconcile` has a reconciliation on or
-after the period end that nothing dated through the period end changed after
+also checks that each account with `reconcile` has a reconciliation that
+covers the period end: it starts on or before the day after it, ends on or
+after it, and nothing dated through the period end changed after it
 (`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
 failed check stops the close unless the request sets `acceptFailedChecks`.
 

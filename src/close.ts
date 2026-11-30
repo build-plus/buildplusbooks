@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, reportTotals } from './core'
-import { unreconciledAccountsSql } from './reconcile'
+import { unreconciledAccounts } from './reconcile'
 
 /**
  * The close of a period of the Books. A close locks the Journal through its
@@ -118,7 +118,7 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 					)
 					AND NOT (line.source_type IS 'invoice' AND line.source_id IN (SELECT id FROM invoices))
 			) AS unlinkedReceivables,
-			(${unreconciledAccountsSql}) AS unreconciledAccounts
+			(${unreconciledAccounts('?1')}) AS unreconciledAccounts
 	`).bind(periodEnd, periodStart).first<{
 		entryCount: number; periodEntryCount: number; draftInvoices: number; draftBills: number
 		unlinkedReceivables: string; unlinkedPayables: string; unreconciledAccounts: string
@@ -175,7 +175,7 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		expenses: period.totals.expense.toString(),
 		netProfit: (-period.totals.revenue - period.totals.expense).toString(),
 	}
-	return { checks, snapshot }
+	return { checks, snapshot, unreconciledAccounts: counts.unreconciledAccounts }
 }
 
 /** The current day in the time zone of the Books. */
@@ -239,7 +239,7 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 	const { day, timeZone } = await today(db)
 	if (periodEnd >= day) throw notEnded(periodEnd, timeZone)
 
-	const { checks, snapshot } = await reviewPeriod(db, periodEnd, closedThrough)
+	const { checks, snapshot, unreconciledAccounts: reconciliationState } = await reviewPeriod(db, periodEnd, closedThrough)
 	const failed = checks.filter(({ passed }) => !passed).map(({ check }) => check)
 	if (failed.length && !input.acceptFailedChecks) {
 		throw new LedgerError(
@@ -253,12 +253,14 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 			INSERT INTO period_closes (id, period_end, closed_at, note, checks, snapshot, closed_by)
 			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?8
 			WHERE (SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?2) = ?7
+				-- A reconciliation, a reopen, a statement balance, or a statement row can change the bank check after the review.
+				AND (${unreconciledAccounts('?2')}) IS ?9
 		`).bind(
 			id, periodEnd, new Date().toISOString(), input.note ?? null,
-			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id,
+			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id, reconciliationState,
 		).run()
 		if (!result.meta.changes) {
-			throw new LedgerError('A Journal Entry posted in the period during the close. Run the close again.', 409)
+			throw new LedgerError('A Journal Entry, a statement row, or a reconciliation changed during the close. Run the close again.', 409)
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error

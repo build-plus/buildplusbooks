@@ -77,9 +77,16 @@ export const reconcileAccountSchema = z.strictObject({
 	 * lists each row of the statement period that is not imported, by name.
 	 */
 	statementFile: z.strictObject({ csv: statementCsvSchema, mapping: statementMappingSchema }).optional(),
+	/**
+	 * For the first reconciliation of an account: the Journal Entries before the
+	 * start of the statement that the bank had not shown by the start, such as a
+	 * check that clears later. Their lines wait instead of being part of the opening.
+	 */
+	outstandingAtStart: z.array(identifier).min(1).max(200).optional(),
 })
 
 type StatementFile = NonNullable<z.infer<typeof reconcileAccountSchema>['statementFile']>
+type ReviewOptions = { file?: StatementFile; outstandingAtStart?: string[] }
 
 export const reopenReconciliationSchema = z.strictObject({ accountId: identifier, through: date, reason: text })
 export const listReconciliationsSchema = z.strictObject({ accountId: identifier.optional() })
@@ -120,21 +127,26 @@ export const staleThrough = (alias: string, day: string) => `(
 )`
 
 /**
- * The accounts that the close check finds unreconciled at a period end (?1):
- * each account with reconcile = 1 and no reconciliation on or after that date
- * that nothing dated through the period end changed after. A statement that
- * ends after the period end covers it while the period stays the same.
+ * The accounts that the close check finds unreconciled at a period end (the
+ * SQL value `day`): each account with reconcile = 1 and no reconciliation that
+ * covers that date. A reconciliation covers it when it starts on or before the
+ * day after it, ends on or after it, and nothing dated through it changed
+ * after the reconciliation. So a statement from January 15 to February 14
+ * covers the January close, and a statement that starts in June does not
+ * cover March. A first reconciliation with no opening balance starts at the
+ * first entry.
  */
-export const unreconciledAccountsSql = `
+export const unreconciledAccounts = (day: string) => `
 	SELECT json_group_array(json_object('accountId', account.id, 'balance', CAST((
 		SELECT COALESCE(SUM(line.amount), 0) FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
-		WHERE entry.posted = 1 AND line.account_id = account.id AND entry.posting_date <= ?1
+		WHERE entry.posted = 1 AND line.account_id = account.id AND entry.posting_date <= ${day}
 	) AS TEXT)))
-	FROM accounts AS account
-	WHERE account.reconcile = 1 AND NOT EXISTS (
+	FROM (SELECT id FROM accounts WHERE reconcile = 1 ORDER BY id) AS account
+	WHERE NOT EXISTS (
 		SELECT 1 FROM bank_reconciliations AS done
-		WHERE done.account_id = account.id AND done.reopened_at IS NULL AND done.through_date >= ?1
-			AND NOT ${staleThrough('done', '?1')}
+		WHERE done.account_id = account.id AND done.reopened_at IS NULL AND done.through_date >= ${day}
+			AND COALESCE(json_extract(done.result, '$.start.periodStart'), '0000-01-01') <= date(${day}, '+1 day')
+			AND NOT ${staleThrough('done', day)}
 	)
 `
 
@@ -385,6 +397,8 @@ type RowWithoutLine = {
 	journalLineId: string
 	lineDate?: string
 	reversalEntryId?: string
+	/** Another statement row with the same date and amount stands: this row may repeat it. */
+	repeatsRow?: boolean
 }
 
 /** A change after the previous reconciliation to a statement row dated before the start. Each one nets to zero. */
@@ -398,6 +412,7 @@ type Change = {
 
 const reversedRowSchema = z.object({
 	bankDate: z.string(), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
+	repeatsRow: z.union([z.boolean(), z.number()]).transform(Boolean),
 })
 
 const money = (amount: bigint | string, scale: number) => {
@@ -416,7 +431,12 @@ const lineColumns = `
 		(SELECT posting_date FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1) AS reversedOn,
 		(SELECT MIN(r.bank_date) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate,
 		(SELECT json_object('bankDate', r.bank_date, 'description', r.description, 'amount', r.amount,
-				'journalEntryId', r.journal_entry_id, 'journalLineId', r.journal_line_id)
+				'journalEntryId', r.journal_entry_id, 'journalLineId', r.journal_line_id,
+				-- Another live row with the same date and amount whose entry stands: the reversed row may repeat it.
+				'repeatsRow', EXISTS (SELECT 1 FROM bank_import_rows AS other
+					WHERE other.account_id = r.account_id AND other.source_key != r.source_key
+						AND other.bank_date = r.bank_date AND other.amount = r.amount AND ${liveRow('other')}
+						AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE reverses_entry_id = other.journal_entry_id AND posted = 1)))
 			FROM journal_lines AS original JOIN bank_import_rows AS r ON r.journal_line_id = original.id
 			WHERE original.entry_id = e.reverses_entry_id AND original.line_number = l.line_number
 				AND original.account_id = l.account_id AND r.bank_date <= ?2 AND ${liveRow('r')}) AS reversedRow
@@ -436,13 +456,14 @@ const rowColumns = `
  * reads, with the preview of the statement file, come from one state of the
  * Books: when a write lands between them, it reads again.
  */
-async function review(db: D1Database, accountId: string, through: string, file?: StatementFile) {
+async function review(db: D1Database, accountId: string, through: string, options: ReviewOptions = {}) {
+	const file = options.file
 	for (let attempt = 0; attempt < 3; attempt++) {
 		const before = file ? (await db.prepare(versionSql).first<{ version: string }>())?.version : undefined
 		const preview = file
 			? await importBankCsv(db, { mode: 'preview', csv: file.csv, accountId, mapping: file.mapping })
 			: null
-		const report = await reviewOnce(db, accountId, through, preview)
+		const report = await reviewOnce(db, accountId, through, preview, options)
 		if (report && (!file || report.journal.version === before)) return report
 	}
 	throw new LedgerError('The Journal or the statement rows kept changing during the reconciliation. Run it again.', 409)
@@ -463,7 +484,9 @@ type RowNotImported = {
 }
 
 /** One read of the reconciliation, or null when a write landed between its two batches. */
-async function reviewOnce(db: D1Database, accountId: string, through: string, preview: FilePreview | null) {
+async function reviewOnce(
+	db: D1Database, accountId: string, through: string, preview: FilePreview | null, options: ReviewOptions,
+) {
 	const account = await readAccount(db, accountId)
 	const books = await currentBooks(db)
 	if (!books) throw new LedgerError('Configure the Books before a reconciliation.', 409)
@@ -495,19 +518,28 @@ async function reviewOnce(db: D1Database, accountId: string, through: string, pr
 	if (previous) start = { from: 'previous_reconciliation', periodStart: addDays(previous.through, 1), openingBalance: previous.statementBalance }
 	else if (statement?.periodStart) start = { from: 'statement_opening', periodStart: statement.periodStart, openingBalance: statement.openingBalance }
 	else start = { from: 'none', periodStart: null, openingBalance: null }
+	if (options.outstandingAtStart && start.from !== 'statement_opening') {
+		throw new LedgerError(start.from === 'previous_reconciliation'
+			? `${account.name} is reconciled through ${previous?.through}, and its outstanding lines carry over. outstandingAtStart is for the first reconciliation of an account.`
+			: 'outstandingAtStart needs a statement with its periodStart and openingBalance.')
+	}
 
 	// ?1 account, ?2 through, ?3 start, ?4 the last day of the previous reconciliation, ?5 its last entry number,
-	// ?6 its outstanding lines, ?7 its last statement row id, ?8 its last duplicate record id, ?9 the statement start.
+	// ?6 its outstanding lines, ?7 its last statement row id, ?8 its last duplicate record id, ?9 the statement start,
+	// ?10 the entries outstanding at the start of a first reconciliation.
 	const scope = [
 		accountId, through, start.periodStart, previous?.through ?? null, previous?.lastSequence ?? null,
 		JSON.stringify(previous?.outstandingLineIds ?? []), previous?.lastRowId ?? null, previous?.lastDuplicateId ?? null,
-		statement?.periodStart ?? null,
+		statement?.periodStart ?? null, JSON.stringify(options.outstandingAtStart ?? []),
 	] as const
 	const unpaired = `e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2 AND NOT EXISTS (
 		SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date <= ?2 AND ${liveRow('r')}
 	)`
-	// The first reconciliation: a line before the start with no statement row is part of the opening.
-	const opening = `?4 IS NULL AND ?3 IS NOT NULL AND e.posting_date < ?3`
+	// The first reconciliation: a line before the start with no statement row is part of the opening, unless
+	// its statement row is dated after the date or the caller names its entry as outstanding at the start.
+	const opening = `?4 IS NULL AND ?3 IS NOT NULL AND e.posting_date < ?3
+		AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date > ?2 AND ${liveRow('r')})
+		AND l.entry_id NOT IN (SELECT value FROM json_each(?10))`
 	// After a reconciliation: a line is new when it is dated after it or posted after it, or it was outstanding.
 	const newLine = `(e.posting_date > ?4 OR e.sequence > ?5 OR l.id IN (SELECT value FROM json_each(?6)))`
 	// A statement row was on the statement at the previous reconciliation, and nothing replaced or withdrew it then.
@@ -569,6 +601,11 @@ async function reviewOnce(db: D1Database, accountId: string, through: string, pr
 	if (version(firstVersion) !== version(secondVersion)) return null
 	const totals = totalsResult.results[0] as Totals
 	const lineRows = lineResult.results as LineRow[]
+	for (const entryId of options.outstandingAtStart ?? []) {
+		if (!lineRows.some((line) => line.journalEntryId === entryId && start.periodStart && line.postingDate < start.periodStart)) {
+			throw new LedgerError(`Journal Entry ${entryId} has no line of ${account.name} before ${start.periodStart} that waits for the bank.`)
+		}
+	}
 	const rows = rowResult.results as RowRow[]
 	const removed = removedResult.results as RemovedRow[]
 
@@ -721,7 +758,7 @@ async function reviewOnce(db: D1Database, accountId: string, through: string, pr
 	if (rowsWithoutLine.length) {
 		exceptions.push({
 			code: 'statement_rows_without_journal_line',
-			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}. Import a row whose entry was reversed again. A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.`,
+			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}.${rowsWithoutLine.some(({ repeatsRow }) => repeatsRow) ? ' A reversed row with repeatsRow has the date and amount of another row that stands: if it repeats that row, record it with mark_duplicate_statement_row and do not import it again.' : ''}${rowsWithoutLine.some(({ reason, repeatsRow }) => reason === 'entry_reversed' && !repeatsRow) ? ' Import a row whose entry was reversed by mistake again with repostReversed.' : ''}${rowsWithoutLine.some(({ reason }) => reason === 'journal_line_after_through_date') ? ` A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.` : ''}`,
 			count: rowsWithoutLine.length,
 			amount: rowsWithoutLineAmount.toString(),
 		})
@@ -750,7 +787,7 @@ async function reviewOnce(db: D1Database, accountId: string, through: string, pr
 	if (openingDifference) {
 		exceptions.push({
 			code: 'opening_difference',
-			message: `At the start of ${start.periodStart} the statement balance is ${show(start.openingBalance ?? '0')}, and the Ledger with its statement rows gives ${show(BigInt(start.openingBalance ?? '0') - openingDifference)}. A line or statement row dated before ${start.periodStart} changed or is missing.`,
+			message: `At the start of ${start.periodStart} the statement balance is ${show(start.openingBalance ?? '0')}, and the Ledger with its statement rows gives ${show(BigInt(start.openingBalance ?? '0') - openingDifference)}. Lines dated before ${start.periodStart} with no statement row are part of the opening. If one waited for the bank at the start, such as a check that clears later, name its entry in outstandingAtStart, or import the statement row that clears it. Otherwise a line or statement row dated before ${start.periodStart} is wrong or missing.`,
 			amount: openingDifference.toString(),
 		})
 	}
@@ -905,6 +942,8 @@ async function reviewOnce(db: D1Database, accountId: string, through: string, pr
 			lineCount: totals.lineCount, rowCount: totals.rowCount, lastSequence: totals.lastSequence,
 			lastRowId: totals.lastRowId, lastDuplicateId: totals.lastDuplicateId,
 			version: version(firstVersion),
+			/** The latest active reconciliation of the account at the review. The completion needs it to stay the latest. */
+			latestId: active[0]?.id ?? null,
 		},
 	}
 }
@@ -923,7 +962,7 @@ function publicReview({ journal, reconciliation, ...report }: Review, record: Re
  * remains and each warning is accepted.
  */
 export async function reconcileAccount(db: D1Database, input: z.infer<typeof reconcileAccountSchema>) {
-	const report = await review(db, input.accountId, input.through, input.statementFile)
+	const report = await review(db, input.accountId, input.through, { file: input.statementFile, outstandingAtStart: input.outstandingAtStart })
 	if (!input.complete) return publicReview(report)
 	const laterDates = report.laterReconciliations.map(({ through }) => through)
 	if (report.reconciliation) {
@@ -957,19 +996,28 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 	const id = crypto.randomUUID()
 	const { journal, reconciliation, ...result } = report
 	try {
-		await db.prepare(`
+		// The insert writes only while the reconciliation it starts from is still the latest of the account.
+		const inserted = await db.prepare(`
 			INSERT INTO bank_reconciliations (
 				id, account_id, through_date, statement_balance_id, statement_balance, ledger_balance,
 				line_count, row_count, last_sequence, last_row_id, last_duplicate_id, outstanding, result, note,
 				completed_at, completed_by
-			) VALUES (?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) SELECT ?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER), ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+			WHERE (
+				SELECT id FROM bank_reconciliations WHERE account_id = ?2 AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
+			) IS ?17
 		`).bind(
 			id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
 			journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
 			JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
 			JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
+			journal.latestId,
 		).run()
+		if (!inserted.meta.changes) {
+			throw new LedgerError('A reconciliation of this account was reopened or completed during this one. Run it again.', 409)
+		}
 	} catch (error) {
+		if (error instanceof LedgerError) throw error
 		const message = error instanceof Error ? error.message : ''
 		if (/reconciliation_ledger_changed|reconciliation_unexplained/.test(message)) {
 			throw new LedgerError('The Journal or the statement rows changed during the reconciliation. Run it again.', 409)

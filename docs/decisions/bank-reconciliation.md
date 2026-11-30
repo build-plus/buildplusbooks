@@ -39,7 +39,10 @@ a row imported again after it, for a row dated before the start, nets to zero
 once the Journal has the reversal of the old entry and the new entry. A line
 dated before the start that posted after it is outstanding, with a warning.
 The first reconciliation starts from the opening balance of the statement.
-With neither, it starts from the first entry of the account.
+Lines before its start with no statement row are part of the opening, except
+a line whose statement row is dated after the reconciliation date, and the
+lines of the entries that the caller names as outstanding at the start. With
+neither, it starts from the first entry of the account.
 [Statement row order](../../migrations/0004_statement_row_order.sql)
 
 A reconciliation writes nothing until a bookkeeper completes it. It completes
@@ -60,10 +63,12 @@ An account is marked to reconcile with `reconcile` in the chart of accounts.
 Only an Asset or Liability account can have it. A save of the chart that leaves
 it out keeps its value, so a rename does not turn off the close check. The
 close check `bank_accounts_reconciled` fails for each marked account with no
-reconciliation on or after the period end that nothing dated through the
-period end changed after. A statement that ends after the period end, such as
-a card statement from January 15 to February 14, covers the January close
-while nothing dated through January 31 changes. A close can accept the failed
+reconciliation that covers the period end: one that starts on or before the
+day after it, ends on or after it, and that nothing dated through the period
+end changed after. A statement that spans the period end, such as a card
+statement from January 15 to February 14, covers the January close while
+nothing dated through January 31 changes. The close checks the bank accounts
+again in the statement that writes the close record. A close can accept the failed
 check, as for the other checks.
 [Period close](./period-close.md)
 [Accounting scenarios](../accounting-scenarios.md#reconcile-a-bank-account)

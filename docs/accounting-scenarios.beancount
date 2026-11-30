@@ -6,6 +6,7 @@ option "operating_currency" "USD"
 2025-12-31 open Assets:Checking USD
 2025-12-31 open Assets:Customer-Balances USD
 2025-12-31 open Assets:Operating-Account USD
+2025-12-31 open Assets:Payroll-Account USD
 2025-12-31 open Assets:Savings-Account USD
 2025-12-31 open Equity:Contributed-Capital USD
 2025-12-31 open Expenses:Bad-Debt-Expense USD
@@ -278,6 +279,10 @@ option "operating_currency" "USD"
   Expenses:Office-Expense               -5.00 USD
     project: "Office"
 
+2026-05-01 * "Fund the payroll account"
+  Assets:Payroll-Account              1000.00 USD
+  Equity:Contributed-Capital         -1000.00 USD
+
 2026-05-03 * "Check 1001"
   source: "bank_csv"
   Assets:Operating-Account             -60.00 USD
@@ -327,6 +332,11 @@ option "operating_currency" "USD"
   Expenses:Office-Expense               15.00 USD
     project: "Office"
 
+2026-05-28 * "Check 2001 for wages"
+  Assets:Payroll-Account              -100.00 USD
+  Expenses:Office-Expense              100.00 USD
+    project: "Office"
+
 2026-06-01 * "Transfer in"
   source: "bank_csv"
   Assets:Savings-Account               500.00 USD
@@ -355,6 +365,7 @@ option "operating_currency" "USD"
 2026-01-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
 2026-01-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
 2026-01-01 balance Assets:Operating-Account               0.00 ~ 0 USD
+2026-01-01 balance Assets:Payroll-Account                 0.00 ~ 0 USD
 2026-01-01 balance Assets:Savings-Account                 0.00 ~ 0 USD
 2026-01-01 balance Liabilities:Supplier-Balances          0.00 ~ 0 USD
 2026-01-01 balance Liabilities:Tax-Payable                0.00 ~ 0 USD
@@ -372,6 +383,7 @@ option "operating_currency" "USD"
 2026-02-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
 2026-02-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
 2026-02-01 balance Assets:Operating-Account               0.00 ~ 0 USD
+2026-02-01 balance Assets:Payroll-Account                 0.00 ~ 0 USD
 2026-02-01 balance Assets:Savings-Account                 0.00 ~ 0 USD
 2026-02-01 balance Liabilities:Supplier-Balances        -40.00 ~ 0 USD
 2026-02-01 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
@@ -389,6 +401,7 @@ option "operating_currency" "USD"
 2026-02-07 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
 2026-02-07 balance Liabilities:HELOC                      0.00 ~ 0 USD
 2026-02-07 balance Assets:Operating-Account               0.00 ~ 0 USD
+2026-02-07 balance Assets:Payroll-Account                 0.00 ~ 0 USD
 2026-02-07 balance Assets:Savings-Account                 0.00 ~ 0 USD
 2026-02-07 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
 2026-02-07 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
@@ -406,6 +419,7 @@ option "operating_currency" "USD"
 2026-03-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
 2026-03-01 balance Liabilities:HELOC                      0.00 ~ 0 USD
 2026-03-01 balance Assets:Operating-Account               0.00 ~ 0 USD
+2026-03-01 balance Assets:Payroll-Account                 0.00 ~ 0 USD
 2026-03-01 balance Assets:Savings-Account                 0.00 ~ 0 USD
 2026-03-01 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
 2026-03-01 balance Liabilities:Tax-Payable               -8.00 ~ 0 USD
@@ -423,6 +437,7 @@ option "operating_currency" "USD"
 2026-04-01 balance Liabilities:Customer-Credits           0.00 ~ 0 USD
 2026-04-01 balance Liabilities:HELOC                   -250.00 ~ 0 USD
 2026-04-01 balance Assets:Operating-Account               0.00 ~ 0 USD
+2026-04-01 balance Assets:Payroll-Account                 0.00 ~ 0 USD
 2026-04-01 balance Assets:Savings-Account                 0.00 ~ 0 USD
 2026-04-01 balance Liabilities:Supplier-Balances        -15.00 ~ 0 USD
 2026-04-01 balance Liabilities:Tax-Payable               -8.40 ~ 0 USD

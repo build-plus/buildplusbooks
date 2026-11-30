@@ -1607,6 +1607,13 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 
 		// The agent reverses the second entry and records its row as a duplicate of the row of the bank statement.
 		await clerk.call('reverse_journal_entry', { entryId: checkTwice.journalEntryId, postingDate: '2026-05-03', idempotencyKey: 'Reverse check 1001 posted twice' })
+		// Before the duplicate record, the reversed row repeats a row that stands. The reconciliation says to record it, not to import it again.
+		const reversedTwice = await run('Through May 31, after the second check is reversed', { through: '2026-05-31' })
+		assert.deepEqual(codes(reversedTwice.exceptions), ['statement_rows_without_journal_line', 'statement_rows_missing'])
+		assert.deepEqual(reversedTwice.statementRowsWithoutJournalLine.map(({ reason, bankDate, amount, repeatsRow }) => [reason, bankDate, amount, repeatsRow]),
+			[['entry_reversed', '2026-05-03', '-6000', true]])
+		assert.match(reversedTwice.exceptions[0].message, /mark_duplicate_statement_row/)
+		assert.doesNotMatch(reversedTwice.exceptions[0].message, /repostReversed/)
 		assert.equal((await clerk.call('import_bank_csv', { ...appExport, mode: 'preview' })).rows[0].status, 'reversed_transaction')
 		await refuse(clerk, 'Record the row of the bank statement as the duplicate', 'mark_duplicate_statement_row',
 			{ accountId: 'operating', journalEntryId: check.id, duplicateOfJournalEntryId: checkTwice.journalEntryId }, /whose entry is reversed/)
@@ -1636,6 +1643,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const bankCheckAt = async (periodEnd) => (await call('get_close_status', { periodEnd })).review.checks
 			.find(({ check: name }) => name === 'bank_accounts_reconciled').passed
 		assert.deepEqual([await bankCheckAt('2026-04-30'), await bankCheckAt('2026-05-31')], [true, false])
+		// No reconciliation starts early enough to cover February.
+		assert.equal(await bankCheckAt('2026-02-28'), false)
 
 		// The totals can hide a skipped row. The agent skips the interest of June 30 and imports the refund of
 		// June 15 twice, the second time from an export with another description.
@@ -1676,6 +1685,27 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '0', statementRowsNotImported: '200',
 			statementRowsMissing: '-200', openingDifference: '0',
 		})
+
+		// The first reconciliation of an account starts from the opening balance of its statement, and a line
+		// before the start is part of the opening. A check of May that the bank shows after June waits instead.
+		await call('configure_books', { accounts: [account('payroll', 'Payroll Account', 'asset', 'debit')] })
+		await book('2026-05-01', 'Fund the payroll account', [line('payroll', '100000'), line('capital', '-100000')])
+		const wages = await book('2026-05-28', 'Check 2001 for wages', [line('payroll', '-10000'), line('supplies', '10000', coding)])
+		await clerk.call('record_statement_balance', {
+			accountId: 'payroll', statementDate: '2026-06-30', closingBalance: '100000', periodStart: '2026-06-01', openingBalance: '100000',
+		})
+		const payroll = { accountId: 'payroll', through: '2026-06-30' }
+		const payrollOpening = await run('Payroll through June 30, with a check of May that has not cleared', payroll)
+		assert.deepEqual([payrollOpening.status, codes(payrollOpening.exceptions), payrollOpening.differenceExplained.openingDifference],
+			['not_reconciled', ['opening_difference'], '10000'])
+		assert.match(payrollOpening.exceptions[0].message, /outstandingAtStart/)
+		// The response names the entry, so it stays out of the scenario document.
+		await clerk.refused('reconcile_account', { ...payroll, outstandingAtStart: [appRefund.rows[0].journalEntryId] }, /has no line of Payroll Account/)
+		const namedAtStart = await run('Payroll through June 30, with the check outstanding at the start', { ...payroll, outstandingAtStart: [wages.id] })
+		assert.deepEqual([namedAtStart.status, namedAtStart.difference, namedAtStart.differenceExplained.openingDifference, lines(namedAtStart)],
+			['reconciled', '10000', '0', [[wages.id, '-10000']]])
+		const payrollDone = await reconcile(clerk, { ...payroll, outstandingAtStart: [wages.id], complete: true })
+		assert.deepEqual(payrollDone.reconciliation.outstandingLineIds, [namedAtStart.outstandingJournalLines[0].journalLineId])
 
 		reconciliation.statementRows = [
 			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
@@ -1721,7 +1751,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
 		assert.equal(journal.nextCursor, null)
-		assert.equal(journal.entries.length, 57)
+		assert.equal(journal.entries.length, 59)
 		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
 		// Each balance comes from the reports of the Worker, with debits positive.
 		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']
