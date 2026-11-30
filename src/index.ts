@@ -41,23 +41,19 @@ import {
 } from './receivables'
 import {
 	accountLedgerSchema,
-	balanceSheetSchema,
 	getAccountLedger,
 	getTrialBalance,
 	trialBalanceSchema,
 	configureBooks,
 	configureBooksSchema,
-	getBalanceSheet,
 	getBooksConfig,
 	getJournalEntry,
 	getJournalEntrySchema,
-	getProfitAndLoss,
 	LedgerError,
 	listJournalEntries,
 	listJournalEntriesSchema,
 	postJournalEntry,
 	postJournalEntrySchema,
-	profitAndLossSchema,
 	recodeJournalEntry,
 	recodeJournalEntrySchema,
 	reverseJournalEntry,
@@ -72,6 +68,7 @@ import {
 	reopenPeriodSchema,
 } from './close'
 import { importBankCsv, importBankCsvSchema } from './csv'
+import { balanceSheetReportSchema, getBalanceSheetReport, getProfitAndLossReport, profitAndLossReportSchema } from './reports'
 import { changesOf, listChanges, listChangesSchema } from './changes'
 import {
 	getContact,
@@ -344,10 +341,10 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
 	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
-	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range.', profitAndLossSchema, (args) => getProfitAndLoss(db, args))
-	tool('viewer', 'get_balance_sheet', 'Read the accrual Balance Sheet through the given date. Equity shows retained earnings and the earnings of the fiscal year.', balanceSheetSchema, (args) => getBalanceSheet(db, args))
+	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. Each account lists its column amounts in amounts, in the order of columns. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
+	tool('viewer', 'get_balance_sheet', 'Read the accrual Balance Sheet through the given date. Equity shows retained earnings and the earnings of the fiscal year. Optional: compareWith for a column per earlier or later date, and difference.', balanceSheetReportSchema, (args) => getBalanceSheetReport(db, args))
 	tool('viewer', 'get_trial_balance', 'Read each account balance through the given date in a debit or credit column.', trialBalanceSchema, (args) => getTrialBalance(db, args))
-	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line.', accountLedgerSchema, (args) => getAccountLedger(db, args))
+	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line. Optional coding, codingAsOf, and contactId filters select the lines of one P&L column or row.', accountLedgerSchema, (args) => getAccountLedger(db, args))
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
 	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))

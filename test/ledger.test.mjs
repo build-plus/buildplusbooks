@@ -1577,3 +1577,232 @@ test('Without LEDGER_TAX_KEY a tax registration number is encrypted with the own
 	assert.equal(row.encrypted_tax_id.includes('987654321'), false)
 	assert.equal(row.tax_last_four, '4321')
 })
+
+// The views of a P&L add up to the plain P&L of the same lines. This test has
+// its own Books, so the scenario documents above stay as they are.
+test('Reports break the P&L down by coding, Contact, and period, and each view ties to the plain reports', { timeout: 120_000 }, async (t) => {
+	const { url } = await startWorker(t)
+	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
+	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+	}))
+	t.after(() => mcp.close())
+	async function call(name, args = {}) {
+		const result = await mcp.callTool({ name, arguments: args })
+		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+		return result.structuredContent.result
+	}
+	async function refused(name, args, expected) {
+		const result = await mcp.callTool({ name, arguments: args })
+		assert.equal(result.isError, true, name + ' was accepted: ' + result.content[0]?.text)
+		assert.match(result.content[0].text, expected)
+	}
+	const zone = 'America/New_York'
+	await call('configure_books', {
+		name: 'Report Books', currency: 'USD', currencyScale: 2, timeZone: zone,
+		accounts: [
+			account('cash', 'Checking', 'asset', 'debit'),
+			account('capital', 'Owner Capital', 'equity', 'credit'),
+			account('sales', 'Sales', 'revenue', 'credit'),
+			account('rent', 'Rent', 'expense', 'debit'),
+			account('supplies', 'Supplies', 'expense', 'debit'),
+		],
+		dimensions: [
+			{ id: 'project', name: 'Project', values: ['Alpha', 'Beta'] },
+			{ id: 'department', name: 'Department', values: ['East', 'West'] },
+		],
+	})
+	const [acme, birch, landlord, supplier] = await Promise.all(['Acme Builders', 'Birch Homes', 'Landlord', 'Supply Co']
+		.map(async (name) => (await call('save_contact', { name })).id))
+	const post = (postingDate, memo, lines, contactId) =>
+		call('post_journal_entry', { postingDate, memo, idempotencyKey: memo, lines, ...(contactId ? { contactId } : {}) })
+	const alphaEast = { project: 'Alpha', department: 'East' }
+	await post('2026-09-15', 'Owner capital', [line('cash', '100000'), line('capital', '-100000')])
+	await post('2026-10-05', 'Acme job', [line('cash', '30000'), line('sales', '-30000', alphaEast)], acme)
+	await post('2026-10-20', 'October rent', [line('rent', '8000', { department: 'East' }), line('cash', '-8000')], landlord)
+	await post('2026-11-03', 'Birch job', [
+		line('cash', '50000'),
+		line('sales', '-20000', { project: 'Alpha', department: 'West' }),
+		line('sales', '-30000', { project: 'Beta', department: 'East' }),
+	], birch)
+	const supplies = await post('2026-11-10', 'Beta supplies', [line('supplies', '6000', { project: 'Beta', department: 'West' }), line('cash', '-6000')], supplier)
+	await post('2026-11-12', 'Counter sale', [line('cash', '5000'), line('sales', '-5000')])
+	const mistaken = await post('2026-11-20', 'Duplicate supplies', [line('supplies', '1500', alphaEast), line('cash', '-1500')], supplier)
+	await call('reverse_journal_entry', { entryId: mistaken.id, postingDate: '2026-11-25', idempotencyKey: 'reverse duplicate supplies' })
+
+	const november = { from: '2026-11-01', to: '2026-11-30' }
+	const october = { from: '2026-10-01', to: '2026-10-31' }
+	const plain = await call('get_profit_and_loss', november)
+	assert.deepEqual([plain.revenue, plain.expenses, plain.netProfit], ['55000', '6000', '49000'])
+	assert.equal(plain.columns, undefined)
+	const profitTotals = ({ revenue, expenses, netProfit }) => [revenue, expenses, netProfit]
+	const accountAmounts = (report) => report.accounts.map(({ accountId, amount }) => [accountId, amount])
+	const columnsOf = (report) => report.columns.map((column) => [column.label, ...profitTotals(column)])
+	const sum = (amounts) => amounts.reduce((total, amount) => total + BigInt(amount), 0n).toString()
+	const signed = ({ normalBalance }, amount) => normalBalance === 'debit' ? BigInt(amount) : -BigInt(amount)
+
+	/** Each total of a grouped report is the plain P&L, and each account is the sum of its columns. */
+	function assertTies(grouped, reference) {
+		assert.deepEqual(profitTotals(grouped), profitTotals(reference))
+		assert.deepEqual(accountAmounts(grouped), accountAmounts(reference))
+		for (const { accountId, amount, amounts } of grouped.accounts) assert.equal(sum(amounts), amount, accountId)
+		for (const key of ['revenue', 'expenses', 'netProfit']) assert.equal(sum(grouped.columns.map((column) => column[key])), grouped[key], key)
+	}
+	/** The lines that get_account_ledger lists for each cell add up to that cell. */
+	async function assertLedgerCells(report, filterOf) {
+		const cells = report.accounts.flatMap((row) => report.columns.map((column, index) => ({ row, column, amount: row.amounts[index] })))
+		for (const { row, column, amount } of cells) {
+			const ledger = await call('get_account_ledger', { accountId: row.accountId, ...filterOf(column), limit: 500 })
+			assert.equal(ledger.nextCursor, null)
+			assert.equal(sum(ledger.lines.map((ledgerLine) => ledgerLine.amount)), signed(row, amount).toString(), row.accountId + ' ' + column.label)
+		}
+	}
+
+	// A column for each project and one for lines with no project. The total is the plain P&L.
+	const byProject = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project' })
+	assert.deepEqual(byProject.groupBy, { dimensionId: 'project', dimensionName: 'Project' })
+	assert.deepEqual(columnsOf(byProject), [
+		['Alpha', '20000', '0', '20000'],
+		['Beta', '30000', '6000', '24000'],
+		['Uncoded', '5000', '0', '5000'],
+	])
+	assert.deepEqual(byProject.accounts.map(({ accountId, amounts }) => [accountId, amounts]), [
+		['rent', ['0', '0', '0']], ['sales', ['20000', '30000', '5000']], ['supplies', ['0', '6000', '0']],
+	])
+	assertTies(byProject, plain)
+	assert.deepEqual(byProject.columns[2].ledgerFilter, { ...november, coding: { project: [null] } })
+	await assertLedgerCells(byProject, (column) => column.ledgerFilter)
+
+	// A filter on another dimension keeps the lines of East. The totals are the plain P&L of the same filter.
+	const east = { department: ['East'] }
+	const eastByProject = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project', coding: east })
+	assert.deepEqual(columnsOf(eastByProject), [['Alpha', '0', '0', '0'], ['Beta', '30000', '0', '30000'], ['Uncoded', '0', '0', '0']])
+	const plainEast = await call('get_profit_and_loss', { ...november, coding: east })
+	assert.deepEqual(profitTotals(plainEast), ['30000', '0', '30000'])
+	assertTies(eastByProject, plainEast)
+	assert.deepEqual(eastByProject.columns[1].ledgerFilter.coding, { department: ['East'], project: ['Beta'] })
+	await assertLedgerCells(eastByProject, (column) => column.ledgerFilter)
+	// null selects the lines with no value. East, West, and no department make up the whole P&L.
+	const departments = await Promise.all([['East'], ['West'], [null]].map((values) =>
+		call('get_profit_and_loss', { ...november, coding: { department: values } })))
+	assert.deepEqual(departments.map(profitTotals), [['30000', '0', '30000'], ['20000', '6000', '14000'], ['5000', '0', '5000']])
+	assert.equal(sum(departments.map(({ netProfit }) => netProfit)), plain.netProfit)
+
+	// A row for each Contact and one for entries with no Contact, for revenue by customer and expenses by supplier.
+	const byContact = await call('get_profit_and_loss', { ...november, groupBy: 'contact' })
+	assert.deepEqual(byContact.contacts.map(({ contactId, contactName, ...totals }) => [contactId, contactName, ...profitTotals(totals)]), [
+		[birch, 'Birch Homes', '50000', '0', '50000'],
+		[supplier, 'Supply Co', '0', '6000', '-6000'],
+		[null, 'Unassigned', '5000', '0', '5000'],
+	])
+	assert.deepEqual(byContact.contacts[1].accounts.map(({ accountId, amount }) => [accountId, amount]), [['supplies', '6000']])
+	assert.deepEqual(profitTotals(byContact), profitTotals(plain))
+	assert.deepEqual(accountAmounts(byContact), accountAmounts(plain))
+	for (const key of ['revenue', 'expenses', 'netProfit']) assert.equal(sum(byContact.contacts.map((row) => row[key])), plain[key])
+	for (const row of byContact.contacts) {
+		for (const { accountId, amount } of row.accounts) {
+			const ledger = await call('get_account_ledger', { accountId, ...row.ledgerFilter })
+			const reportAccount = plain.accounts.find((reported) => reported.accountId === accountId)
+			assert.equal(sum(ledger.lines.map(({ amount: lineAmount }) => lineAmount)), signed(reportAccount, amount).toString())
+		}
+	}
+	const octoberByContact = await call('get_profit_and_loss', { ...october, groupBy: 'contact' })
+	assert.deepEqual(octoberByContact.contacts.map(({ contactName, revenue, expenses }) => [contactName, revenue, expenses]),
+		[['Acme Builders', '30000', '0'], ['Landlord', '0', '8000'], ['Unassigned', '0', '0']])
+
+	// A recode moves the amount between columns. The total stays.
+	const before = new Date(Date.now() - 1).toISOString()
+	await delay(20)
+	const suppliesLine = supplies.lines.find(({ accountId }) => accountId === 'supplies')
+	await call('recode_journal_entry', { entryId: supplies.id, lines: [{ lineId: suppliesLine.id, coding: { project: 'Alpha' } }] })
+	await delay(20)
+	const recoded = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project' })
+	assert.deepEqual(columnsOf(recoded), [
+		['Alpha', '20000', '6000', '14000'],
+		['Beta', '30000', '0', '30000'],
+		['Uncoded', '5000', '0', '5000'],
+	])
+	assertTies(recoded, plain)
+	await assertLedgerCells(recoded, (column) => column.ledgerFilter)
+	// The coding as of a time before the change gives the columns before it.
+	const asBefore = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project', codingAsOf: before })
+	assert.deepEqual(columnsOf(asBefore), columnsOf(byProject))
+	assert.equal(asBefore.columns[0].ledgerFilter.codingAsOf, before)
+	await assertLedgerCells(asBefore, (column) => column.ledgerFilter)
+	// A date means the end of that day in the time zone of the Books.
+	const dayOf = (offsetDays) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' })
+		.format(new Date(Date.now() + offsetDays * 86_400_000))
+	const yesterday = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project', codingAsOf: dayOf(-1) })
+	assert.deepEqual(columnsOf(yesterday), columnsOf(byProject))
+	const today = await call('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project', codingAsOf: dayOf(0) })
+	assert.deepEqual(columnsOf(today), columnsOf(recoded))
+	// A coding filter reads the same coding time.
+	const betaThen = await call('get_profit_and_loss', { ...november, coding: { project: ['Beta'] }, codingAsOf: before })
+	const betaNow = await call('get_profit_and_loss', { ...november, coding: { project: ['Beta'] } })
+	assert.deepEqual([profitTotals(betaThen), profitTotals(betaNow)], [['30000', '6000', '24000'], ['30000', '0', '30000']])
+
+	// A column for each period, and the difference to each compared period.
+	const months = await call('get_profit_and_loss', { ...november, compareWith: [october, { from: '2026-09-01', to: '2026-09-30' }], difference: true })
+	assert.deepEqual(columnsOf(months), [
+		['2026-11-01 to 2026-11-30', '55000', '6000', '49000'],
+		['2026-10-01 to 2026-10-31', '30000', '8000', '22000'],
+		['2026-09-01 to 2026-09-30', '0', '0', '0'],
+		['2026-11-01 to 2026-11-30 minus 2026-10-01 to 2026-10-31', '25000', '-2000', '27000'],
+		['2026-11-01 to 2026-11-30 minus 2026-09-01 to 2026-09-30', '55000', '6000', '49000'],
+	])
+	assert.deepEqual(months.accounts.map(({ accountId, amounts }) => [accountId, amounts]), [
+		['rent', ['0', '8000', '0', '-8000', '0']],
+		['sales', ['55000', '30000', '0', '25000', '55000']],
+		['supplies', ['6000', '0', '0', '6000', '6000']],
+	])
+	assert.deepEqual(profitTotals(months), profitTotals(plain))
+	for (const column of months.columns.filter(({ kind }) => kind === 'period')) {
+		const reference = await call('get_profit_and_loss', { from: column.from, to: column.to })
+		assert.deepEqual(profitTotals(column), profitTotals(reference))
+	}
+	await assertLedgerCells({ ...months, columns: months.columns.slice(0, 3) }, (column) => column.ledgerFilter)
+
+	// This year against last year on the Balance Sheet. Each column is the Balance Sheet and trial balance of its date.
+	const sheets = await call('get_balance_sheet', { asOf: '2026-11-30', compareWith: ['2026-10-31', '2025-11-30'], difference: true })
+	const sheetTotals = ({ assets, liabilities, equity, currentYearEarnings }) => [assets, liabilities, equity, currentYearEarnings]
+	assert.deepEqual(sheets.columns.map((column) => [column.label, ...sheetTotals(column)]), [
+		['2026-11-30', '171000', '0', '171000', '71000'],
+		['2026-10-31', '122000', '0', '122000', '22000'],
+		['2025-11-30', '0', '0', '0', '0'],
+		['2026-11-30 minus 2026-10-31', '49000', '0', '49000', '49000'],
+		['2026-11-30 minus 2025-11-30', '171000', '0', '171000', '71000'],
+	])
+	// The change in equity over November is the net profit of November.
+	assert.equal(sheets.columns[3].equity, plain.netProfit)
+	assert.deepEqual(sheets.accounts.map(({ accountId, amounts }) => [accountId, amounts]), [
+		['cash', ['171000', '122000', '0', '49000', '171000']],
+		['capital', ['100000', '100000', '0', '0', '100000']],
+	])
+	for (const [index, asOf] of ['2026-11-30', '2026-10-31', '2025-11-30'].entries()) {
+		const [sheet, trial] = await Promise.all([call('get_balance_sheet', { asOf }), call('get_trial_balance', { asOf })])
+		assert.deepEqual(sheetTotals(sheets.columns[index]), sheetTotals(sheet))
+		assert.equal(trial.totalDebit, trial.totalCredit)
+		for (const row of sheets.accounts) {
+			const balance = trial.accounts.find(({ accountId }) => accountId === row.accountId)
+			assert.equal(signed(row, row.amounts[index]), BigInt(balance.debit) - BigInt(balance.credit), row.accountId + ' ' + asOf)
+		}
+	}
+	assert.equal((await call('get_balance_sheet', { asOf: '2026-11-30' })).columns, undefined)
+
+	// A ledger cursor keeps the filters of its first page.
+	const firstPage = await call('get_account_ledger', { accountId: 'sales', coding: { project: ['Alpha'] }, limit: 1 })
+	assert.equal(firstPage.lines.length, 1)
+	await refused('get_account_ledger', { accountId: 'sales', cursor: firstPage.nextCursor }, /cursor is invalid/)
+	const secondPage = await call('get_account_ledger', { accountId: 'sales', coding: { project: ['Alpha'] }, cursor: firstPage.nextCursor })
+	assert.deepEqual([secondPage.openingBalance, secondPage.closingBalance], ['-30000', '-50000'])
+
+	await refused('get_profit_and_loss', { ...november, groupBy: 'dimension' }, /Give dimensionId/)
+	await refused('get_profit_and_loss', { ...november, dimensionId: 'project' }, /with groupBy dimension/)
+	await refused('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'phase' }, /no dimension phase/)
+	await refused('get_profit_and_loss', { ...november, coding: { phase: ['Design'] } }, /no dimension phase/)
+	await refused('get_profit_and_loss', { ...november, groupBy: 'dimension', dimensionId: 'project', coding: { project: ['Alpha'] } }, /other than the dimensionId/)
+	await refused('get_profit_and_loss', { ...november, groupBy: 'contact', compareWith: [october] }, /groupBy or compareWith/)
+	await refused('get_profit_and_loss', { ...november, difference: true }, /difference needs compareWith/)
+	await refused('get_profit_and_loss', { ...november, compareWith: [{ from: '2026-10-31', to: '2026-10-01' }] }, /start date/)
+	await refused('get_balance_sheet', { asOf: '2026-11-30', difference: true }, /difference needs compareWith/)
+})

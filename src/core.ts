@@ -11,7 +11,7 @@ export class LedgerError extends Error {
 
 const identifier = z.string().trim().min(1).max(160);
 const label = z.string().trim().min(1).max(240);
-const dimensionId = z.string().min(1).max(80).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+export const dimensionId = z.string().min(1).max(80).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
 const codingValue = z.string().trim().min(1).max(240);
 const classification = z.enum(["asset", "liability", "equity", "revenue", "expense"]);
 const normalBalance = z.enum(["debit", "credit"]);
@@ -847,46 +847,176 @@ type TotalRow = {
   accountName: string;
   normalBalance: z.infer<typeof normalBalance>;
   classification: z.infer<typeof classification>;
-  high: string;
-  low: string;
   currency: string;
 };
 
 const totalBase = 1_000_000;
 
-export async function reportTotals(db: D1Database, from: string | null, to: string, profitOnly: boolean) {
-  const { results } = await db.prepare(`
-    WITH totals AS (
-      SELECT line.account_id,
-        CAST(SUM(line.amount / ${totalBase}) AS TEXT) AS high,
-        CAST(SUM(line.amount % ${totalBase}) AS TEXT) AS low
-      FROM journal_lines AS line JOIN journal_entries AS entry ON line.entry_id = entry.id
-      WHERE entry.posted = 1 AND entry.posting_date <= ? AND (? IS NULL OR entry.posting_date >= ?)
-      GROUP BY line.account_id
-    )
-    SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
-      account.classification, COALESCE(totals.high, '0') AS high, COALESCE(totals.low, '0') AS low, books.currency
-    FROM books LEFT JOIN accounts AS account
-      ON (? = 0 OR account.classification IN ('revenue', 'expense'))
-    LEFT JOIN totals ON totals.account_id = account.id
-    WHERE books.id = 1 ORDER BY account.name COLLATE NOCASE, account.id
-  `).bind(to, from, from, Number(profitOnly)).all<TotalRow | (Omit<TotalRow, "accountId"> & { accountId: null })>();
-  const first = results[0];
-  if (!first) throw new LedgerError("Configure the Books before running reports.", 409);
+/** Only lines with one of these values in each named dimension. Null selects lines with no value. */
+export const codingFilterSchema = z.record(dimensionId, z.array(codingValue.nullable()).min(1).max(250))
+  .refine((coding) => Object.keys(coding).length >= 1 && Object.keys(coding).length <= 10, "Name 1 to 10 dimensions.");
+/** A date means the end of that day in the time zone of the Books. A time with an offset is exact. */
+export const codingAsOfSchema = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 
-  const accounts = results.flatMap(({ high, low, currency: _currency, ...account }) => {
-    if (account.accountId === null) return [];
-    const signed = BigInt(high) * BigInt(totalBase) + BigInt(low);
-    return [{
+/** Which lines a report or ledger reads, beyond the dates and the accounts. */
+export type LineScope = {
+  coding?: Record<string, (string | null)[]>;
+  /** The UTC time of the coding to read, as `toISOString` writes it. Null reads the current coding. */
+  codingAt?: string | null;
+  /** A Contact ID, or null for entries with no Contact. Undefined reads every entry. */
+  contactId?: string | null;
+};
+
+/** Numbered SQL parameters, so a fragment can use a value twice and go in any part of a statement. */
+export class SqlParams {
+  readonly values: (string | number | null)[] = [];
+  constructor(...initial: (string | number | null)[]) {
+    this.values.push(...initial);
+  }
+  add(value: string | number | null) {
+    this.values.push(value);
+    return "?" + this.values.length;
+  }
+}
+
+/**
+ * The value of a dimension on `line` at a time. A change after that time
+ * holds the value before it, so the first such change gives the value. With
+ * no change after the time, or no time, the value is the current coding.
+ * JSON keeps "no change" apart from a change from no value.
+ */
+export function codingAtSql(params: SqlParams, dimension: string, codingAt: string | null) {
+  const dimensionRef = params.add(dimension);
+  const atRef = params.add(codingAt);
+  return `(COALESCE(
+    (SELECT json_array(change.previous_value) FROM journal_coding_changes AS change
+      WHERE change.line_id = line.id AND change.dimension_id = ${dimensionRef} AND change.changed_at > ${atRef}
+      ORDER BY change.id LIMIT 1),
+    json_array((SELECT code.value FROM journal_line_coding AS code
+      WHERE code.line_id = line.id AND code.dimension_id = ${dimensionRef}))
+  ) ->> '$[0]')`;
+}
+
+/** SQL conditions on `line` and `entry` for a scope, each starting with AND. */
+export function lineScopeSql(params: SqlParams, scope: LineScope) {
+  let sql = "";
+  for (const [dimension, values] of Object.entries(scope.coding ?? {})) {
+    // A coding value is never empty, so '' stands for no value.
+    const list = params.add(JSON.stringify(values.map((value) => value ?? "")));
+    sql += ` AND IFNULL(${codingAtSql(params, dimension, scope.codingAt ?? null)}, '') IN (SELECT value FROM json_each(${list}))`;
+  }
+  if (scope.contactId !== undefined) sql += ` AND entry.contact_id IS ${params.add(scope.contactId)}`;
+  return sql;
+}
+
+/** The offset of a time zone from UTC at an instant, in milliseconds. */
+function zoneOffset(instant: number, zone: string) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(new Date(instant)).map(({ type, value }) => [type, Number(value)]));
+  const wall = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  return wall - (instant - (((instant % 1000) + 1000) % 1000));
+}
+
+/**
+ * The UTC time of a codingAsOf input. A date means the end of that day in
+ * the time zone of the Books, so a change made that day counts.
+ */
+export async function codingInstant(db: D1Database, codingAsOf: string | undefined) {
+  if (codingAsOf === undefined) return null;
+  if (codingAsOf.length > 10) return new Date(codingAsOf).toISOString();
+  const zone = (await currentBooks(db))?.timeZone ?? "UTC";
+  const nextDay = Date.parse(codingAsOf + "T00:00:00Z") + 86_400_000;
+  // The wall time of the next midnight, less the offset of the zone at that time.
+  let start = nextDay - zoneOffset(nextDay, zone);
+  start = nextDay - zoneOffset(start, zone);
+  return new Date(start - 1).toISOString();
+}
+
+/** Refuses a dimension that the Books do not have. */
+export async function checkDimensions(db: D1Database, ids: string[]) {
+  if (!ids.length) return new Map<string, string>();
+  const { results } = await db.prepare("SELECT id, name FROM dimensions WHERE id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(ids)).all<{ id: string; name: string }>();
+  const names = new Map(results.map(({ id, name }) => [id, name]));
+  const missing = ids.find((id) => !names.has(id));
+  if (missing) throw new LedgerError(`The Books have no dimension ${missing}. Read the dimensions with get_books_config.`, 404);
+  return names;
+}
+
+/** What a report adds up each account by: nothing, the value of a dimension, or the Contact of the entry. */
+export type Grouping = { kind: "none" } | { kind: "dimension"; dimensionId: string } | { kind: "contact" };
+
+/**
+ * The accounts of the chart in report order, and the signed sum of the lines
+ * of each account in the dates and scope, by group. A group key is a coding
+ * value or a Contact ID, and null for no value or no Contact. Both reads run
+ * in one batch, so they see the same Journal.
+ */
+export async function accountSums(
+  db: D1Database,
+  input: { from: string | null; to: string; profitOnly: boolean; scope?: LineScope; grouping?: Grouping },
+) {
+  const scope = input.scope ?? {};
+  const grouping = input.grouping ?? { kind: "none" };
+  const params = new SqlParams();
+  const groupKey = grouping.kind === "dimension" ? codingAtSql(params, grouping.dimensionId, scope.codingAt ?? null)
+    : grouping.kind === "contact" ? "entry.contact_id" : "NULL";
+  const fromRef = params.add(input.from);
+  const conditions = `entry.posted = 1 AND entry.posting_date <= ${params.add(input.to)}
+    AND (${fromRef} IS NULL OR entry.posting_date >= ${fromRef})
+    AND (${params.add(Number(input.profitOnly))} = 0 OR account.classification IN ('revenue', 'expense'))`;
+  const where = conditions + lineScopeSql(params, scope);
+  const [chart, sums] = await db.batch<TotalRow | { accountId: string; groupKey: string | null; high: string; low: string }>([
+    db.prepare(`
+      SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
+        account.classification, books.currency
+      FROM books LEFT JOIN accounts AS account ON (? = 0 OR account.classification IN ('revenue', 'expense'))
+      WHERE books.id = 1 ORDER BY account.name COLLATE NOCASE, account.id
+    `).bind(Number(input.profitOnly)),
+    db.prepare(`
+      SELECT line.account_id AS accountId, ${groupKey} AS groupKey,
+        CAST(SUM(line.amount / ${totalBase}) AS TEXT) AS high, CAST(SUM(line.amount % ${totalBase}) AS TEXT) AS low
+      FROM journal_lines AS line
+      JOIN journal_entries AS entry ON entry.id = line.entry_id
+      JOIN accounts AS account ON account.id = line.account_id
+      WHERE ${where}
+      GROUP BY line.account_id, groupKey
+    `).bind(...params.values),
+  ]);
+  const rows = chart.results as (TotalRow | (Omit<TotalRow, "accountId"> & { accountId: null }))[];
+  const first = rows[0];
+  if (!first) throw new LedgerError("Configure the Books before running reports.", 409);
+  const groups = new Map<string, Map<string | null, bigint>>();
+  for (const row of sums.results as { accountId: string; groupKey: string | null; high: string; low: string }[]) {
+    const signed = BigInt(row.high) * BigInt(totalBase) + BigInt(row.low);
+    if (!groups.has(row.accountId)) groups.set(row.accountId, new Map());
+    groups.get(row.accountId)!.set(row.groupKey, signed);
+  }
+  const accounts = rows.flatMap(({ currency: _currency, ...account }) => account.accountId === null ? [] : [{
+    ...account,
+    groups: groups.get(account.accountId) ?? new Map<string | null, bigint>(),
+  }]);
+  return { currency: first.currency, accounts };
+}
+
+export async function reportTotals(
+  db: D1Database, from: string | null, to: string, profitOnly: boolean, scope: LineScope = {},
+) {
+  const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly, scope });
+  const accounts = sums.map(({ groups, ...account }) => {
+    const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n);
+    return {
       ...account,
       signedAmount: signed.toString(),
       amount: (account.normalBalance === "debit" ? signed : -signed).toString(),
-    }];
+    };
   });
   const totals = { asset: 0n, liability: 0n, equity: 0n, revenue: 0n, expense: 0n };
   for (const account of accounts) totals[account.classification] += BigInt(account.signedAmount);
 
-  return { currency: first.currency, accounts, totals };
+  return { currency, accounts, totals };
 }
 
 export async function getProfitAndLoss(db: D1Database, { from, to }: z.infer<typeof profitAndLossSchema>) {
@@ -948,6 +1078,12 @@ export const accountLedgerSchema = z.object({
   accountId: identifier,
   from: z.iso.date().optional(),
   to: z.iso.date().optional(),
+  coding: codingFilterSchema.optional()
+    .describe("Only lines with one of these values in each named dimension. null selects lines with no value. A column of a grouped P&L gives its filter."),
+  codingAsOf: codingAsOfSchema.optional()
+    .describe("Read the coding as it was at this time. A date means the end of that day in the time zone of the Books."),
+  contactId: identifier.nullable().optional()
+    .describe("Only lines of entries with this Contact. null selects entries with no Contact."),
   cursor: z.string().min(1).max(1000).optional(),
   limit: z.number().int().min(1).max(500).optional(),
 });
@@ -955,6 +1091,8 @@ const ledgerCursor = z.object({
   accountId: identifier,
   from: z.iso.date().nullable(),
   to: z.iso.date().nullable(),
+  /** The filters of the first page as JSON, or null without filters. */
+  filters: z.string().nullable().default(null),
   postingDate: z.iso.date(),
   sequence: z.number().int().positive(),
   lineNumber: z.number().int().positive(),
@@ -976,10 +1114,18 @@ type LedgerLineRow = {
  * The lines of one account in the order of the Journal, each with the
  * balance of the account after it. Amounts are signed: a debit is positive.
  * The opening balance is the balance before the first line of the page.
+ * A coding or Contact filter limits every line and balance to the lines that
+ * it selects, so the lines of a P&L cell add up to that cell.
  */
 export async function getAccountLedger(db: D1Database, input: z.infer<typeof accountLedgerSchema>) {
   checkDateRange(input.from, input.to);
   const scope = { accountId: input.accountId, from: input.from ?? null, to: input.to ?? null };
+  const filterInput = {
+    ...(input.coding ? { coding: input.coding } : {}),
+    ...(input.codingAsOf !== undefined ? { codingAsOf: input.codingAsOf } : {}),
+    ...(input.contactId !== undefined ? { contactId: input.contactId } : {}),
+  };
+  const filters = isEmpty(filterInput) ? null : JSON.stringify(orderedJson(filterInput));
   let cursor: z.infer<typeof ledgerCursor> | null = null;
   if (input.cursor) {
     try {
@@ -987,7 +1133,8 @@ export async function getAccountLedger(db: D1Database, input: z.infer<typeof acc
     } catch {
       cursor = null;
     }
-    if (!cursor || cursor.accountId !== scope.accountId || cursor.from !== scope.from || cursor.to !== scope.to) {
+    if (!cursor || cursor.accountId !== scope.accountId || cursor.from !== scope.from || cursor.to !== scope.to
+      || cursor.filters !== filters) {
       throw new LedgerError("The page cursor is invalid for these filters.");
     }
   }
@@ -995,17 +1142,27 @@ export async function getAccountLedger(db: D1Database, input: z.infer<typeof acc
     SELECT id, name, normal_balance AS normalBalance, classification FROM accounts WHERE id = ?
   `).bind(scope.accountId).first<{ id: string; name: string; normalBalance: string; classification: string }>();
   if (!account) throw new LedgerError("Ledger Account not found.", 404);
+  await checkDimensions(db, Object.keys(input.coding ?? {}));
 
   const limit = input.limit ?? 100;
   const key = "(entry.posting_date, entry.sequence, line.line_number)";
   const after = cursor ? [cursor.postingDate, cursor.sequence, cursor.lineNumber] : [null, null, null];
+  // ?1 to ?7 are the parameters below. The filter takes the next numbers.
+  const params = new SqlParams(scope.accountId, scope.from, ...after, scope.to, limit + 1);
+  const filter = lineScopeSql(params, {
+    coding: input.coding,
+    codingAt: await codingInstant(db, input.codingAsOf),
+    contactId: input.contactId,
+  });
   const lines = "FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id"
-    + " WHERE entry.posted = 1 AND line.account_id = ?1";
+    + " WHERE entry.posted = 1 AND line.account_id = ?1" + filter;
   const [opening, page] = await db.batch<{ balance: string } | LedgerLineRow>([
     db.prepare(`
       SELECT CAST(COALESCE(SUM(line.amount), 0) AS TEXT) AS balance ${lines}
         AND CASE WHEN ?3 IS NULL THEN ?2 IS NOT NULL AND entry.posting_date < ?2 ELSE ${key} <= (?3, ?4, ?5) END
-    `).bind(scope.accountId, scope.from, ...after),
+        -- Both statements name each parameter, so they bind the same list.
+        AND ?6 IS ?6 AND ?7 IS ?7
+    `).bind(...params.values),
     db.prepare(`
       SELECT line.id AS lineId, entry.id AS entryId, entry.sequence, line.line_number AS lineNumber,
         entry.posting_date AS postingDate, entry.memo, CAST(line.amount AS TEXT) AS amount,
@@ -1013,7 +1170,7 @@ export async function getAccountLedger(db: D1Database, input: z.infer<typeof acc
       ${lines} AND (?2 IS NULL OR entry.posting_date >= ?2) AND (?6 IS NULL OR entry.posting_date <= ?6)
         AND (?3 IS NULL OR ${key} > (?3, ?4, ?5))
       ORDER BY entry.posting_date, entry.sequence, line.line_number LIMIT ?7
-    `).bind(scope.accountId, scope.from, ...after, scope.to, limit + 1),
+    `).bind(...params.values),
   ]);
   const openingBalance = BigInt((opening.results[0] as { balance: string }).balance);
   let balance = openingBalance;
@@ -1025,12 +1182,13 @@ export async function getAccountLedger(db: D1Database, input: z.infer<typeof acc
   return {
     account,
     ...scope,
+    ...filterInput,
     openingBalance: openingBalance.toString(),
     lines: rows,
     closingBalance: balance.toString(),
     nextCursor: page.results.length > limit && last
       ? btoa(encodeURIComponent(JSON.stringify({
-        ...scope, postingDate: last.postingDate, sequence: last.sequence, lineNumber: last.lineNumber,
+        ...scope, filters, postingDate: last.postingDate, sequence: last.sequence, lineNumber: last.lineNumber,
       })))
       : null,
   };

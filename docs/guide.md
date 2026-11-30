@@ -33,9 +33,12 @@ statement that does not go through the Worker.
 
 2. **Work out which projects make money.** Add a Project dimension and ask
    your agent to apply your coding rules when it posts income and costs.
-   Review the project codes on the posted Journal Lines. A P&L grouped by
-   dimension, with links from each total to the entries, is planned.
+   Review the project codes on the posted Journal Lines. Ask for the P&L
+   grouped by Project: each project is a column, lines with no project are
+   in an Uncoded column, and the total is the ordinary P&L. Each column
+   names the filter that lists its lines in the account ledger.
    [Chart and dimensions](#example-settings-and-chart)
+   [Reports](#reports)
 
 3. **Change agents and keep the same Books.** Revoke the old agent's grant and
    give the next agent its own grant. Ask it to run the same reports for a
@@ -139,7 +142,9 @@ with its key. Their last four characters still show.
   `record_bill_payment`.
 - Reports: `get_profit_and_loss({from,to})`, `get_balance_sheet({asOf})`,
   `get_trial_balance({asOf})`, `get_account_ledger({accountId,from,to})`,
-  `get_receivables_aging({asOf})`, `get_payables_aging({asOf})`.
+  `get_receivables_aging({asOf})`, `get_payables_aging({asOf})`. The P&L
+  also groups by a dimension or by Contact and compares periods. The
+  Balance Sheet compares dates. See [Reports](#reports).
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows.
 - Close: `get_close_status`, `close_period`, `reopen_period`.
@@ -155,6 +160,55 @@ fresh idempotency key for a different Journal Entry. A reversal posts on its own
 date, on or after the date of its original. A line with no source takes the
 source of its entry. Report dates are inclusive. Each tool description gives
 the role that it needs.
+
+## Reports
+
+All reports use accrual accounting and inclusive dates. `get_profit_and_loss`
+with only `from` and `to` is the ordinary P&L. Its optional parameters give
+other views of the same lines. Each view keeps the ordinary totals at the top
+of the result (`accounts`, `revenue`, `expenses`, `netProfit`) and adds up to
+them.
+
+| Parameters | Result |
+| --- | --- |
+| `groupBy: "dimension"`, `dimensionId` | A column for each value of the dimension and an Uncoded column for lines with no value. |
+| `groupBy: "contact"` | A row in `contacts` for each Contact of the entries and an Unassigned row for entries with no Contact. Read revenue by customer and expenses by supplier from these rows. Invoices, Bills, and their payments and credits name their Contact. Give `contactId` to `post_journal_entry` for other entries. |
+| `compareWith: [{from,to}, …]`, `difference` | A column for the `from`–`to` period and one for each compared period. `difference` adds, for each compared period, the `from`–`to` period minus that period. |
+| `coding: {dimension: [values]}` | Only the lines with one of the values in each named dimension. `null` in the list selects lines with no value. Combines with each view. |
+| `codingAsOf` | The coding as it was at a time instead of the current coding. A date means the end of that day in the time zone of the Books. |
+
+`columns` describes each column, with its `label`, `kind`, and its revenue,
+expense, and profit totals. The `amounts` of each account follow the order of
+`columns`. Amounts show in the sign of the normal balance of the account, as
+in the ordinary P&L. `groupBy` does not combine with `compareWith`: run the
+grouped report once for each period.
+
+```json
+{ "from": "2026-11-01", "to": "2026-11-30", "groupBy": "dimension", "dimensionId": "project",
+  "coding": { "department": ["East"] } }
+```
+
+Each column and Contact row has a `ledgerFilter`. Call `get_account_ledger`
+with an account ID and that filter to list the lines behind the amount.
+`get_account_ledger` takes the same `coding`, `codingAsOf`, and a `contactId`
+(`null` for entries with no Contact).
+
+Reports read the current coding, so a `recode_journal_entry` moves an amount
+from one column to another and leaves the total. With `codingAsOf`, each line
+shows the value it had at that time. An entry recorded after that time shows
+the coding it was posted with. `codingAsOf` changes only the coding, never the
+entries, dates, or amounts that a report includes.
+
+`get_balance_sheet` takes `compareWith` as a list of dates and `difference`.
+Each date column is the Balance Sheet of that date, with its own retained
+earnings and earnings of the fiscal year. The difference of `equity` between
+two dates is the profit between them when no Equity account posts.
+
+The test of the reports checks that each view ties out: the columns and rows
+add up to the ordinary P&L of the same dates and filter, each period column is
+the P&L of its period, each date column agrees with the Balance Sheet and the
+trial balance of its date, and the lines that `ledgerFilter` selects add up to
+each amount.
 
 ## Invoices and Bills
 
