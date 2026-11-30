@@ -5,16 +5,19 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "wrangler dev",
     "db:local": "wrangler d1 migrations apply DB --local",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/ledger.test.mjs",
+    "check:beancount": "REQUIRE_BEANCOUNT=1 node --test test/ledger.test.mjs",
+    "check:slowbooks": "sh scripts/check-slowbooks.sh",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "deploy:book": "node scripts/deploy-book.mjs",
     "import:bank": "node scripts/import-bank.mjs",
+    "backup": "node scripts/backup-book.mjs",
     "docs:scenarios": "node --input-type=module -e \"process.env.UPDATE_SCENARIOS='1'; await import('./test/ledger.test.mjs')\""
   },
   "dependencies": {
