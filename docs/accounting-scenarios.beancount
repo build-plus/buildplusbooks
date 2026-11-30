@@ -277,11 +277,53 @@ option "operating_currency" "USD"
   Expenses:Office-Expense               -5.00 USD
     project: "Office"
 
+2026-05-03 * "Check 1001"
+  source: "bank_csv"
+  Assets:Operating-Account             -60.00 USD
+    project: "Office"
+  Expenses:Office-Expense               60.00 USD
+    project: "Office"
+
+2026-05-03 * "Reversal of Check 1001"
+  source: "reversal"
+  Assets:Operating-Account              60.00 USD
+    project: "Office"
+  Expenses:Office-Expense              -60.00 USD
+    project: "Office"
+
 2026-05-04 * "Reversal of Monthly fee"
   source: "reversal"
   Assets:Operating-Account               5.00 USD
     project: "Office"
   Expenses:Office-Expense               -5.00 USD
+    project: "Office"
+
+2026-05-04 * "Monthly fee"
+  event-date: 2026-04-30
+  source: "bank_csv"
+  Assets:Operating-Account              -5.00 USD
+    project: "Office"
+  Expenses:Office-Expense                5.00 USD
+    project: "Office"
+
+2026-05-05 * "Reversal of Office supplies"
+  source: "reversal"
+  Assets:Operating-Account              45.00 USD
+    project: "Office"
+  Expenses:Office-Expense              -45.00 USD
+    project: "Office"
+
+2026-05-05 * "Office supplies"
+  event-date: 2026-04-06
+  source: "bank_csv"
+  Assets:Operating-Account             -46.00 USD
+    project: "Office"
+  Expenses:Office-Expense               46.00 USD
+    project: "Office"
+
+2026-05-20 * "Card terminal fee"
+  Assets:Operating-Account             -15.00 USD
+  Expenses:Office-Expense               15.00 USD
     project: "Office"
 
 ;; Balances that the Worker reports at the end of 2025-12-31.

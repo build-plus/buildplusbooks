@@ -14,12 +14,24 @@ import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } fro
  *     + statement rows missing from the import
  *     + the opening difference
  *
- * The statement rows are the rows of bank_import_rows. A reconciliation starts
- * from the previous completed reconciliation of the account, or else from the
- * opening balance of the statement. Lines before that start are part of the
- * opening, except the outstanding lines of the previous reconciliation and the
- * lines posted after it. A completed reconciliation is permanent. See
- * migrations/0003_bank_reconciliation.sql.
+ * The statement rows are the live rows of bank_import_rows: no later row
+ * replaces them and no duplicate record withdraws them.
+ *
+ * A reconciliation starts from the previous completed reconciliation of the
+ * account. That reconciliation keeps the latest entry number, statement row
+ * id, and duplicate record id at its completion, so each line and row that
+ * came after it is known exactly. Its statement balance less its outstanding
+ * lines is its ledger balance, and the database checked that at its insert.
+ * A bank correction or a row imported again after the previous reconciliation
+ * shows as a change before the start, and it nets to zero once the Journal has
+ * its reversal and its new line.
+ *
+ * The first reconciliation of an account starts from the opening balance of
+ * its statement: lines before that date with no statement row are part of the
+ * opening. With no opening balance it starts from the first entry.
+ *
+ * A completed reconciliation is permanent. See
+ * migrations/0003_bank_reconciliation.sql and migrations/0004_statement_row_order.sql.
  */
 
 const date = z.iso.date()
@@ -64,23 +76,46 @@ export const reconcileAccountSchema = z.strictObject({
 export const reopenReconciliationSchema = z.strictObject({ accountId: identifier, through: date, reason: text })
 export const listReconciliationsSchema = z.strictObject({ accountId: identifier.optional() })
 
-/** The SQL condition of a statement row that a later row of a bank correction has not replaced. */
-const liveRow = (alias: string) =>
-	`NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ${alias}.source_key)`
+/** The SQL condition of a statement row that no later row replaces and no duplicate record withdraws. */
+export const liveRow = (alias: string) => `(
+	NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ${alias}.source_key)
+	AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS withdrawn WHERE withdrawn.source_key = ${alias}.source_key)
+)`
 
-/** The SQL condition of a completed reconciliation whose lines or statement rows changed after it. */
-export const staleReconciliation = (alias: string) => `(
-	(SELECT COUNT(*) FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
-		WHERE entry.posted = 1 AND line.account_id = ${alias}.account_id AND entry.posting_date <= ${alias}.through_date)
-		!= ${alias}.line_count
-	OR (SELECT COUNT(*) FROM bank_import_rows WHERE account_id = ${alias}.account_id AND bank_date <= ${alias}.through_date)
-		!= ${alias}.row_count
+/**
+ * The SQL condition of a completed reconciliation (`alias`) that something
+ * dated through `day` changed after: a posted line, a statement row that links
+ * or is replaced, a duplicate record, or the statement balance of its date. A
+ * reconciliation from before the import order of the rows is always stale.
+ */
+export const staleThrough = (alias: string, day: string) => `(
+	EXISTS (SELECT 1 FROM journal_lines AS stale_line JOIN journal_entries AS stale_entry ON stale_entry.id = stale_line.entry_id
+		WHERE stale_entry.posted = 1 AND stale_line.account_id = ${alias}.account_id
+			AND stale_entry.posting_date <= ${day} AND stale_entry.sequence > ${alias}.last_sequence)
+	OR EXISTS (SELECT 1 FROM bank_import_rows AS stale_row
+		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+			AND stale_row.id > COALESCE(${alias}.last_row_id, -1))
+	OR EXISTS (SELECT 1 FROM bank_import_rows AS stale_row
+		JOIN bank_import_rows AS stale_later ON stale_later.supersedes_source_key = stale_row.source_key
+		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+			AND stale_later.id > COALESCE(${alias}.last_row_id, -1))
+	OR EXISTS (SELECT 1 FROM bank_import_duplicates AS stale_duplicate
+		JOIN bank_import_rows AS stale_row ON stale_row.source_key = stale_duplicate.source_key
+		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+			AND stale_duplicate.id > COALESCE(${alias}.last_duplicate_id, -1))
+	OR EXISTS (SELECT 1 FROM bank_statement_balances AS used JOIN bank_statement_balances AS latest ON latest.id = (
+			SELECT MAX(id) FROM bank_statement_balances
+			WHERE account_id = ${alias}.account_id AND statement_date = ${alias}.through_date
+		)
+		WHERE used.id = ${alias}.statement_balance_id AND (latest.closing_balance IS NOT used.closing_balance
+			OR latest.opening_balance IS NOT used.opening_balance OR latest.period_start IS NOT used.period_start))
 )`
 
 /**
  * The accounts that the close check finds unreconciled at a period end (?1):
- * each account with reconcile = 1 and no current reconciliation on or after
- * that date, with its ledger balance at the period end.
+ * each account with reconcile = 1 and no reconciliation on or after that date
+ * that nothing dated through the period end changed after. A statement that
+ * ends after the period end covers it while the period stays the same.
  */
 export const unreconciledAccountsSql = `
 	SELECT json_group_array(json_object('accountId', account.id, 'balance', CAST((
@@ -91,8 +126,17 @@ export const unreconciledAccountsSql = `
 	WHERE account.reconcile = 1 AND NOT EXISTS (
 		SELECT 1 FROM bank_reconciliations AS done
 		WHERE done.account_id = account.id AND done.reopened_at IS NULL AND done.through_date >= ?1
-			AND NOT ${staleReconciliation('done')}
+			AND NOT ${staleThrough('done', '?1')}
 	)
+`
+
+/** A text that changes when a posting, a statement row, a duplicate record, a statement balance, or a reconciliation is added. */
+const versionSql = `
+	SELECT (SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1)
+		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_import_rows)
+		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_import_duplicates)
+		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_statement_balances)
+		|| '/' || (SELECT COUNT(*) || ':' || COUNT(reopened_at) FROM bank_reconciliations) AS version
 `
 
 type Account = { id: string; name: string; classification: string; reconcile: number }
@@ -130,6 +174,8 @@ type ReconciliationRow = {
 	statementBalance: string
 	ledgerBalance: string
 	lastSequence: number
+	lastRowId: number | null
+	lastDuplicateId: number | null
 	outstanding: string
 	result: string
 	note: string | null
@@ -147,28 +193,33 @@ const reconciliationSelect = `
 	SELECT done.id, done.account_id AS accountId, done.through_date AS through,
 		done.statement_balance_id AS statementBalanceId, CAST(done.statement_balance AS TEXT) AS statementBalance,
 		CAST(done.ledger_balance AS TEXT) AS ledgerBalance, done.last_sequence AS lastSequence,
+		done.last_row_id AS lastRowId, done.last_duplicate_id AS lastDuplicateId,
 		done.outstanding, done.result, done.note, done.completed_at AS completedAt,
 		done.completed_by AS completedById, (SELECT name FROM access_grants WHERE id = done.completed_by) AS completedByName,
 		done.reopened_at AS reopenedAt, done.reopened_by AS reopenedById,
 		(SELECT name FROM access_grants WHERE id = done.reopened_by) AS reopenedByName, done.reopen_reason AS reopenReason,
-		${staleReconciliation('done')} AS stale
+		${staleThrough('done', 'done.through_date')} AS stale
 	FROM bank_reconciliations AS done
 `
 
 function readReconciliation(row: ReconciliationRow) {
-	const { completedById, completedByName, reopenedById, reopenedByName, outstanding, result, stale, lastSequence, ...rest } = row
+	const {
+		completedById, completedByName, reopenedById, reopenedByName, outstanding, result, stale,
+		lastSequence, lastRowId, lastDuplicateId, ...rest
+	} = row
 	return {
 		...rest,
 		outstandingLineIds: z.array(z.string()).parse(JSON.parse(outstanding)),
 		result: JSON.parse(result) as unknown,
 		completedBy: { id: completedById, name: completedByName },
 		reopenedBy: reopenedById ? { id: reopenedById, name: reopenedByName } : null,
-		/** The posted lines or the statement rows of the account through the date changed after the reconciliation. */
+		/** Something dated through the date changed after the reconciliation. */
 		stale: Boolean(stale),
 	}
 }
 
 type Reconciliation = ReturnType<typeof readReconciliation>
+type ActiveReconciliation = Reconciliation & { lastSequence: number; lastRowId: number | null; lastDuplicateId: number | null }
 
 function addDays(day: string, days: number) {
 	const next = new Date(day + 'T00:00:00.000Z')
@@ -194,14 +245,23 @@ async function today(db: D1Database) {
 	return { day: dayIn(books.timeZone), timeZone: books.timeZone }
 }
 
-async function activeReconciliations(db: D1Database, accountId: string) {
-	const { results } = await db.prepare(reconciliationSelect + `
+function activeReconciliationsStatement(db: D1Database, accountId: string) {
+	return db.prepare(reconciliationSelect + `
 		WHERE done.account_id = ? AND done.reopened_at IS NULL ORDER BY done.through_date DESC
-	`).bind(accountId).all<ReconciliationRow>()
-	return results.map((row) => ({ ...readReconciliation(row), lastSequence: row.lastSequence }))
+	`).bind(accountId)
 }
 
-/** Records the balance of a bank or card statement. A second call with the same values returns the first record. */
+function readActive(rows: ReconciliationRow[]): ActiveReconciliation[] {
+	return rows.map((row) => ({
+		...readReconciliation(row), lastSequence: row.lastSequence, lastRowId: row.lastRowId, lastDuplicateId: row.lastDuplicateId,
+	}))
+}
+
+/**
+ * Records the balance of a bank or card statement. A second call with the same
+ * values and note returns the first record. Another note adds a record with the
+ * same values.
+ */
 export async function recordStatementBalance(db: D1Database, input: z.infer<typeof recordStatementBalanceSchema>) {
 	await readAccount(db, input.accountId)
 	const { day, timeZone } = await today(db)
@@ -210,10 +270,12 @@ export async function recordStatementBalance(db: D1Database, input: z.infer<type
 	}
 	const same = await db.prepare(statementSelect + `
 		WHERE balance.account_id = ?1 AND balance.statement_date = ?2 AND balance.closing_balance = CAST(?3 AS INTEGER)
-			AND balance.period_start IS ?4 AND balance.opening_balance IS CAST(?5 AS INTEGER)
+			AND balance.period_start IS ?4 AND balance.opening_balance IS CAST(?5 AS INTEGER) AND balance.note IS ?6
 			AND balance.id = (SELECT MAX(id) FROM bank_statement_balances WHERE account_id = ?1 AND statement_date = ?2)
-	`).bind(input.accountId, input.statementDate, input.closingBalance, input.periodStart ?? null, input.openingBalance ?? null)
-		.first<StatementRow>()
+	`).bind(
+		input.accountId, input.statementDate, input.closingBalance, input.periodStart ?? null,
+		input.openingBalance ?? null, input.note ?? null,
+	).first<StatementRow>()
 	if (same) return readStatement(same)
 	try {
 		const row = await db.prepare(`
@@ -243,13 +305,13 @@ type LineRow = {
 	memo: string | null
 	amount: string
 	reversesEntryId: string | null
-	reversedByEntryId: string | null
 	reversedOn: string | null
 	statementRowDate: string | null
 	reversedRow: string | null
 }
 
 type RowRow = {
+	id: number
 	sourceKey: string
 	bankDate: string
 	description: string
@@ -263,7 +325,72 @@ type RowRow = {
 	linkedBy: string
 }
 
+type RemovedRow = {
+	bankDate: string
+	description: string
+	amount: string
+	journalEntryId: string
+	journalLineId: string
+	lineNumber: number
+	sequence: number
+	postingDate: string
+	eventDate: string | null
+	memo: string | null
+	duplicate: number
+}
+
+type Totals = {
+	ledgerBalance: string
+	lineCount: number
+	rowCount: number
+	lastSequence: number
+	lastRowId: number
+	lastDuplicateId: number
+	rowsBefore: string
+	rowsInPeriod: string
+	openingLines: string
+	openingShift: string
+}
+
 type Finding = { code: string; message: string; [key: string]: unknown }
+
+type Outstanding = {
+	journalLineId: string
+	journalEntryId: string
+	sequence: number
+	postingDate: string
+	eventDate: string | null
+	memo: string | null
+	amount: string
+	reversedOn?: string
+	statementRowDate?: string
+	/** The statement row of this line was replaced or withdrawn after the previous reconciliation. */
+	statementRowRemoved?: true
+}
+
+type RowWithoutLine = {
+	reason: 'journal_line_after_through_date' | 'entry_reversed' | 'journal_line_reconciled_before'
+	bankDate: string
+	description: string
+	amount: string
+	journalEntryId: string
+	journalLineId: string
+	lineDate?: string
+	reversalEntryId?: string
+}
+
+/** A change after the previous reconciliation to a statement row dated before the start. Each one nets to zero. */
+type Change = {
+	change: 'row_added' | 'row_replaced' | 'row_withdrawn_as_duplicate'
+	bankDate: string
+	description: string
+	amount: string
+	journalEntryId: string
+}
+
+const reversedRowSchema = z.object({
+	bankDate: z.string(), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
+})
 
 const money = (amount: bigint | string, scale: number) => {
 	const value = BigInt(amount)
@@ -271,8 +398,42 @@ const money = (amount: bigint | string, scale: number) => {
 	return (value < 0n ? '-' : '') + digits.slice(0, digits.length - scale) + (scale ? '.' + digits.slice(-scale) : '')
 }
 
-/** The reconciliation of an account through a date. It writes nothing. */
+const sum = (amounts: string[]) => amounts.reduce((total, amount) => total + BigInt(amount), 0n)
+
+/** The lines of an account with their statement row and the statement row of the entry they reverse (through ?2). */
+const lineColumns = `
+	SELECT l.id AS journalLineId, l.entry_id AS journalEntryId, l.line_number AS lineNumber, e.sequence,
+		e.posting_date AS postingDate, e.event_date AS eventDate, e.memo, CAST(l.amount AS TEXT) AS amount,
+		e.reverses_entry_id AS reversesEntryId,
+		(SELECT posting_date FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1) AS reversedOn,
+		(SELECT MIN(r.bank_date) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate,
+		(SELECT json_object('bankDate', r.bank_date, 'description', r.description, 'amount', r.amount,
+				'journalEntryId', r.journal_entry_id, 'journalLineId', r.journal_line_id)
+			FROM journal_lines AS original JOIN bank_import_rows AS r ON r.journal_line_id = original.id
+			WHERE original.entry_id = e.reverses_entry_id AND original.line_number = l.line_number
+				AND original.account_id = l.account_id AND r.bank_date <= ?2 AND ${liveRow('r')}) AS reversedRow
+	FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
+`
+
+const rowColumns = `
+	SELECT r.id, r.source_key AS sourceKey, r.bank_date AS bankDate, r.description, r.amount,
+		r.file_fingerprint AS fileFingerprint, r.journal_entry_id AS journalEntryId, r.journal_line_id AS journalLineId,
+		e.sequence, e.posting_date AS lineDate, e.event_date AS lineEventDate,
+		(SELECT name FROM access_grants WHERE id = r.linked_by) AS linkedBy
+	FROM bank_import_rows AS r JOIN journal_entries AS e ON e.id = r.journal_entry_id
+`
+
+/** The reconciliation of an account through a date. It writes nothing. Its reads come from one snapshot. */
 async function review(db: D1Database, accountId: string, through: string) {
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const report = await reviewOnce(db, accountId, through)
+		if (report) return report
+	}
+	throw new LedgerError('The Journal or the statement rows kept changing during the reconciliation. Run it again.', 409)
+}
+
+/** One read of the reconciliation, or null when a write landed between its two batches. */
+async function reviewOnce(db: D1Database, accountId: string, through: string) {
 	const account = await readAccount(db, accountId)
 	const books = await currentBooks(db)
 	if (!books) throw new LedgerError('Configure the Books before a reconciliation.', 409)
@@ -280,53 +441,56 @@ async function review(db: D1Database, accountId: string, through: string) {
 	const exceptions: Finding[] = []
 	const warnings: Finding[] = []
 
-	const [{ results: statements }, active] = await Promise.all([
+	const [statementResult, activeResult, firstVersion] = await db.batch([
 		db.prepare(statementSelect + ' WHERE balance.account_id = ? AND balance.statement_date = ? ORDER BY balance.id')
-			.bind(accountId, through).all<StatementRow>(),
-		activeReconciliations(db, accountId),
+			.bind(accountId, through),
+		activeReconciliationsStatement(db, accountId),
+		db.prepare(versionSql),
 	])
+	const statements = statementResult.results as StatementRow[]
+	const active = readActive(activeResult.results as ReconciliationRow[])
 	const statement = statements.length ? readStatement(statements[statements.length - 1]) : null
 	const existing = active.find((done) => done.through === through) ?? null
-	const later = active.find((done) => done.through > through) ?? null
-	const previous = active.find((done) => done.through < through) ?? null
-
-	// Where this reconciliation starts.
-	let start: { from: 'previous_reconciliation' | 'statement_opening' | 'none'; periodStart: string | null; openingBalance: string | null }
-	let carried: string[] = []
-	let previousSequence: number | null = null
-	if (previous) {
-		start = { from: 'previous_reconciliation', periodStart: addDays(previous.through, 1), openingBalance: previous.statementBalance }
-		carried = previous.outstandingLineIds
-		previousSequence = previous.lastSequence
-		if (previous.stale) {
-			warnings.push({
-				code: 'previous_reconciliation_stale',
-				message: `Posted lines or statement rows dated through ${previous.through} changed after the reconciliation of that date. Its outstanding lines may be out of date.`,
-				through: previous.through,
-			})
-		}
-		if (statement?.periodStart === start.periodStart && statement.openingBalance !== previous.statementBalance) {
-			exceptions.push({
-				code: 'opening_balance_mismatch',
-				message: `The statement opens at ${show(statement.openingBalance ?? '0')} on ${statement.periodStart}, but the reconciliation through ${previous.through} closed at ${show(previous.statementBalance)}. Check both statement balances.`,
-				amount: (BigInt(statement.openingBalance ?? '0') - BigInt(previous.statementBalance)).toString(),
-			})
-		}
-	} else if (statement?.periodStart) {
-		start = { from: 'statement_opening', periodStart: statement.periodStart, openingBalance: statement.openingBalance }
-	} else {
-		start = { from: 'none', periodStart: null, openingBalance: null }
+	const later = active.filter((done) => done.through > through)
+	let previous = active.find((done) => done.through < through) ?? null
+	if (previous && (previous.lastRowId === null || previous.lastDuplicateId === null)) {
+		warnings.push({
+			code: 'previous_reconciliation_unversioned',
+			message: `The reconciliation through ${previous.through} is from before statement rows had an import order. This one starts from the opening balance of its statement.`,
+		})
+		previous = null
 	}
 
+	let start: { from: 'previous_reconciliation' | 'statement_opening' | 'none'; periodStart: string | null; openingBalance: string | null }
+	if (previous) start = { from: 'previous_reconciliation', periodStart: addDays(previous.through, 1), openingBalance: previous.statementBalance }
+	else if (statement?.periodStart) start = { from: 'statement_opening', periodStart: statement.periodStart, openingBalance: statement.openingBalance }
+	else start = { from: 'none', periodStart: null, openingBalance: null }
+
+	// ?1 account, ?2 through, ?3 start, ?4 the last day of the previous reconciliation, ?5 its last entry number,
+	// ?6 its outstanding lines, ?7 its last statement row id, ?8 its last duplicate record id, ?9 the statement start.
+	const scope = [
+		accountId, through, start.periodStart, previous?.through ?? null, previous?.lastSequence ?? null,
+		JSON.stringify(previous?.outstandingLineIds ?? []), previous?.lastRowId ?? null, previous?.lastDuplicateId ?? null,
+		statement?.periodStart ?? null,
+	] as const
 	const unpaired = `e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2 AND NOT EXISTS (
 		SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date <= ?2 AND ${liveRow('r')}
 	)`
-	// A line before the start is part of the opening unless it waits from the previous reconciliation or posted after it.
-	const opening = `?3 IS NOT NULL AND e.posting_date < ?3 AND l.id NOT IN (SELECT value FROM json_each(?4))
-		AND (?5 IS NULL OR e.sequence <= ?5)`
-	const scope = [accountId, through, start.periodStart, JSON.stringify(carried), previousSequence] as const
-	const [totals, lineResult, rowResult] = await Promise.all([
-		db.prepare(`
+	// The first reconciliation: a line before the start with no statement row is part of the opening.
+	const opening = `?4 IS NULL AND ?3 IS NOT NULL AND e.posting_date < ?3`
+	// After a reconciliation: a line is new when it is dated after it or posted after it, or it was outstanding.
+	const newLine = `(e.posting_date > ?4 OR e.sequence > ?5 OR l.id IN (SELECT value FROM json_each(?6)))`
+	// A statement row was on the statement at the previous reconciliation, and nothing replaced or withdrew it then.
+	const liveThen = (alias: string) => `(${alias}.id <= ?7
+		AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ${alias}.source_key AND later.id <= ?7)
+		AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS withdrawn WHERE withdrawn.source_key = ${alias}.source_key AND withdrawn.id <= ?8))`
+	// D1 takes as many values as the highest parameter number of a statement.
+	const bound = (sql: string) => {
+		const count = Math.max(0, ...[...sql.matchAll(/\?(\d+)/g)].map((match) => Number(match[1])))
+		return db.prepare(sql).bind(...scope.slice(0, count))
+	}
+	const [totalsResult, lineResult, rowResult, removedResult, secondVersion] = await db.batch([
+		bound(`
 			SELECT
 				(SELECT CAST(COALESCE(SUM(l.amount), 0) AS TEXT) FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
 					WHERE e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2) AS ledgerBalance,
@@ -334,98 +498,149 @@ async function review(db: D1Database, accountId: string, through: string) {
 					WHERE e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2) AS lineCount,
 				(SELECT COUNT(*) FROM bank_import_rows WHERE account_id = ?1 AND bank_date <= ?2) AS rowCount,
 				(SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1) AS lastSequence,
+				(SELECT COALESCE(MAX(id), 0) FROM bank_import_rows) AS lastRowId,
+				(SELECT COALESCE(MAX(id), 0) FROM bank_import_duplicates) AS lastDuplicateId,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
 					WHERE r.account_id = ?1 AND ?3 IS NOT NULL AND r.bank_date < ?3 AND ${liveRow('r')}) AS rowsBefore,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
 					WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND (?3 IS NULL OR r.bank_date >= ?3) AND ${liveRow('r')}) AS rowsInPeriod,
 				(SELECT CAST(COALESCE(SUM(l.amount), 0) AS TEXT) FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
-					WHERE ${unpaired} AND ${opening}) AS openingLines
-		`).bind(...scope).first<{
-			ledgerBalance: string; lineCount: number; rowCount: number; lastSequence: number
-			rowsBefore: string; rowsInPeriod: string; openingLines: string
-		}>(),
-		db.prepare(`
-			SELECT l.id AS journalLineId, l.entry_id AS journalEntryId, l.line_number AS lineNumber, e.sequence,
-				e.posting_date AS postingDate, e.event_date AS eventDate, e.memo, CAST(l.amount AS TEXT) AS amount,
-				e.reverses_entry_id AS reversesEntryId,
-				(SELECT id FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1) AS reversedByEntryId,
-				(SELECT posting_date FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1) AS reversedOn,
-				(SELECT MIN(r.bank_date) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate,
-				(SELECT json_object('sourceKey', r.source_key, 'bankDate', r.bank_date, 'description', r.description,
-						'amount', r.amount, 'journalEntryId', r.journal_entry_id, 'journalLineId', r.journal_line_id)
-					FROM journal_lines AS original JOIN bank_import_rows AS r ON r.journal_line_id = original.id
-					WHERE original.entry_id = e.reverses_entry_id AND original.line_number = l.line_number
-						AND original.account_id = l.account_id AND r.bank_date <= ?2 AND ${liveRow('r')}) AS reversedRow
-			FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
-			WHERE ${unpaired} AND NOT (${opening})
-			ORDER BY e.posting_date, e.sequence, l.line_number
-		`).bind(...scope).all<LineRow>(),
-		db.prepare(`
-			SELECT r.source_key AS sourceKey, r.bank_date AS bankDate, r.description, r.amount,
-				r.file_fingerprint AS fileFingerprint, r.journal_entry_id AS journalEntryId, r.journal_line_id AS journalLineId,
-				e.sequence, e.posting_date AS lineDate, e.event_date AS lineEventDate,
-				(SELECT name FROM access_grants WHERE id = r.linked_by) AS linkedBy
-			FROM bank_import_rows AS r JOIN journal_entries AS e ON e.id = r.journal_entry_id
-			WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND ${liveRow('r')}
-				AND (?3 IS NULL OR r.bank_date >= ?3 OR e.posting_date > ?2)
+					WHERE ${unpaired} AND ${opening}) AS openingLines,
+				-- The statement rows between the previous reconciliation and the start of this statement.
+				(SELECT CAST(COALESCE(SUM(CASE
+						WHEN r.bank_date > ?4 AND r.bank_date < ?9 THEN CAST(r.amount AS INTEGER)
+						WHEN r.bank_date >= ?9 AND r.bank_date <= ?4 THEN -CAST(r.amount AS INTEGER)
+						ELSE 0 END), 0) AS TEXT)
+					FROM bank_import_rows AS r WHERE r.account_id = ?1 AND ${liveRow('r')}) AS openingShift
+		`),
+		previous
+			? bound(lineColumns + `WHERE e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2 AND ${newLine}
+				ORDER BY e.posting_date, e.sequence, l.line_number`)
+			: bound(lineColumns + `WHERE ${unpaired} AND NOT (${opening}) ORDER BY e.posting_date, e.sequence, l.line_number`),
+		previous
+			// Rows dated after the previous reconciliation, and earlier rows that linked after it.
+			? bound(rowColumns + `WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND ${liveRow('r')} AND (r.bank_date > ?4 OR r.id > ?7)
+				ORDER BY r.bank_date, e.sequence`)
+			: bound(rowColumns + `WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND ${liveRow('r')}
+				AND (?3 IS NULL OR r.bank_date >= ?3 OR e.posting_date > ?2) ORDER BY r.bank_date, e.sequence`),
+		// Rows dated through the previous reconciliation that it counted, replaced or withdrawn since.
+		bound(`
+			SELECT r.bank_date AS bankDate, r.description, r.amount, r.journal_entry_id AS journalEntryId,
+				r.journal_line_id AS journalLineId, l.line_number AS lineNumber, e.sequence, e.posting_date AS postingDate,
+				e.event_date AS eventDate, e.memo,
+				EXISTS (SELECT 1 FROM bank_import_duplicates WHERE source_key = r.source_key) AS duplicate
+			FROM bank_import_rows AS r JOIN journal_lines AS l ON l.id = r.journal_line_id JOIN journal_entries AS e ON e.id = r.journal_entry_id
+			WHERE ?4 IS NOT NULL AND r.account_id = ?1 AND r.bank_date <= ?4 AND ${liveThen('r')} AND NOT ${liveRow('r')}
 			ORDER BY r.bank_date, e.sequence
-		`).bind(accountId, through, start.periodStart).all<RowRow>(),
+		`),
+		db.prepare(versionSql),
 	])
-	if (!totals) throw new Error('The reconciliation query returned no data.')
-
-	// A reversal and the entry it reverses, both with no statement row, net to zero and leave the list.
-	const listed = new Map(lineResult.results.map((line) => [line.journalEntryId + '/' + line.lineNumber, line]))
-	const dropped = new Set<string>()
-	for (const line of lineResult.results) {
-		const original = line.reversesEntryId && listed.get(line.reversesEntryId + '/' + line.lineNumber)
-		if (original) dropped.add(line.journalLineId).add(original.journalLineId)
-	}
-	const outstanding: (Omit<LineRow, 'reversedRow' | 'reversesEntryId' | 'reversedByEntryId' | 'reversedOn' | 'statementRowDate' | 'lineNumber'> & {
-		reversedOn?: string; statementRowDate?: string
-	})[] = []
-	const rowsWithoutLine: {
-		reason: 'journal_line_after_through_date' | 'entry_reversed'; bankDate: string; description: string; amount: string
-		journalEntryId: string; journalLineId: string; lineDate?: string; reversalEntryId?: string
-	}[] = []
-	const postedAfterPrevious: string[] = []
-	for (const line of lineResult.results) {
-		if (dropped.has(line.journalLineId)) continue
-		// The reversal of an entry with a statement row leaves that row with no journal line.
-		if (line.reversedRow) {
-			const row = z.object({
-				bankDate: z.string(), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
-			}).parse(JSON.parse(line.reversedRow))
-			rowsWithoutLine.push({ reason: 'entry_reversed', ...row, reversalEntryId: line.journalEntryId })
-			continue
-		}
-		const { reversedRow, reversesEntryId, reversedByEntryId, reversedOn, statementRowDate, lineNumber, ...shown } = line
-		outstanding.push({
-			...shown,
-			...(reversedOn ? { reversedOn } : {}),
-			...(statementRowDate ? { statementRowDate } : {}),
-		})
-		if (start.periodStart && line.postingDate < start.periodStart && !carried.includes(line.journalLineId)) {
-			postedAfterPrevious.push(line.journalLineId)
-		}
-	}
-	const rows = rowResult.results
-	for (const row of rows) {
-		if (row.lineDate <= through) continue
-		rowsWithoutLine.push({
-			reason: 'journal_line_after_through_date', bankDate: row.bankDate, description: row.description, amount: row.amount,
-			journalEntryId: row.journalEntryId, journalLineId: row.journalLineId, lineDate: row.lineDate,
-		})
-	}
-	rowsWithoutLine.sort((left, right) => left.bankDate.localeCompare(right.bankDate))
+	const version = (result: D1Result) => (result.results[0] as { version: string }).version
+	if (version(firstVersion) !== version(secondVersion)) return null
+	const totals = totalsResult.results[0] as Totals
+	const lineRows = lineResult.results as LineRow[]
+	const rows = rowResult.results as RowRow[]
+	const removed = removedResult.results as RemovedRow[]
 
 	const ledgerBalance = BigInt(totals.ledgerBalance)
 	const statementBalance = statement ? BigInt(statement.closingBalance) : null
-	const sum = (amounts: string[]) => amounts.reduce((total, amount) => total + BigInt(amount), 0n)
+	const outstanding: Outstanding[] = []
+	const rowsWithoutLine: RowWithoutLine[] = []
+	const changes: Change[] = []
+	const postedAfterPrevious: string[] = []
+	const rowWithoutLine = (row: RowRow, reason: RowWithoutLine['reason']): RowWithoutLine => ({
+		reason, bankDate: row.bankDate, description: row.description, amount: row.amount,
+		journalEntryId: row.journalEntryId, journalLineId: row.journalLineId,
+		...(reason === 'journal_line_after_through_date' ? { lineDate: row.lineDate } : {}),
+	})
+
+	// The lines that a statement row through the date clears.
+	const cleared = new Set<string>()
+	let missing: bigint | null
+	let openingDifference = 0n
+	if (previous) {
+		const lines = new Set(lineRows.map((line) => line.journalLineId))
+		for (const row of rows) {
+			if (row.lineDate > through) rowsWithoutLine.push(rowWithoutLine(row, 'journal_line_after_through_date'))
+			else if (!lines.has(row.journalLineId)) rowsWithoutLine.push(rowWithoutLine(row, 'journal_line_reconciled_before'))
+			else {
+				cleared.add(row.journalLineId)
+				if (row.bankDate <= previous.through) {
+					changes.push({ change: 'row_added', bankDate: row.bankDate, description: row.description, amount: row.amount, journalEntryId: row.journalEntryId })
+				}
+			}
+		}
+		// A replaced or withdrawn row nets to zero with the reversal of its line. Before the reversal, its line waits.
+		for (const row of removed) {
+			const reversal = lineRows.find((line) => line.reversesEntryId === row.journalEntryId && line.lineNumber === row.lineNumber
+				&& !cleared.has(line.journalLineId))
+			if (reversal) {
+				cleared.add(reversal.journalLineId)
+				changes.push({
+					change: row.duplicate ? 'row_withdrawn_as_duplicate' : 'row_replaced',
+					bankDate: row.bankDate, description: row.description, amount: row.amount, journalEntryId: row.journalEntryId,
+				})
+			} else {
+				outstanding.push({
+					journalLineId: row.journalLineId, journalEntryId: row.journalEntryId, sequence: row.sequence,
+					postingDate: row.postingDate, eventDate: row.eventDate, memo: row.memo, amount: row.amount, statementRowRemoved: true,
+				})
+			}
+		}
+		const rowsAmount = sum(rows.map(({ amount }) => amount)) - sum(removed.map(({ amount }) => amount))
+		missing = statementBalance === null ? null : statementBalance - BigInt(previous.statementBalance) - rowsAmount
+		if (statement?.periodStart) {
+			const expected = BigInt(previous.statementBalance) + BigInt(totals.openingShift)
+			if (BigInt(statement.openingBalance ?? '0') !== expected) {
+				exceptions.push({
+					code: 'opening_balance_mismatch',
+					message: `The statement opens at ${show(statement.openingBalance ?? '0')} on ${statement.periodStart}. The reconciliation through ${previous.through} closed at ${show(previous.statementBalance)}, and with the statement rows between the two dates that gives ${show(expected)}. Check both statement balances and the rows between them.`,
+					amount: (BigInt(statement.openingBalance ?? '0') - expected).toString(),
+				})
+			}
+		}
+	} else {
+		for (const row of rows) {
+			if (row.lineDate > through) rowsWithoutLine.push(rowWithoutLine(row, 'journal_line_after_through_date'))
+		}
+		const openingBalance = BigInt(start.openingBalance ?? '0')
+		openingDifference = openingBalance - BigInt(totals.rowsBefore) - BigInt(totals.openingLines)
+		missing = statementBalance === null ? null : statementBalance - openingBalance - BigInt(totals.rowsInPeriod)
+	}
+
+	// The lines that wait. A reversal and the entry it reverses, both waiting, net to zero and leave the list.
+	const waiting = lineRows.filter((line) => !cleared.has(line.journalLineId)
+		&& (!previous || !line.statementRowDate || line.statementRowDate > through))
+	const byPosition = new Map(waiting.map((line) => [line.journalEntryId + '/' + line.lineNumber, line]))
+	const dropped = new Set<string>()
+	for (const line of waiting) {
+		const original = line.reversesEntryId && byPosition.get(line.reversesEntryId + '/' + line.lineNumber)
+		if (original) dropped.add(line.journalLineId).add(original.journalLineId)
+	}
+	const carried = new Set(previous?.outstandingLineIds ?? [])
+	for (const line of waiting) {
+		if (dropped.has(line.journalLineId)) continue
+		// The reversal of an entry with a statement row leaves that row with no journal line.
+		if (line.reversedRow) {
+			const row = reversedRowSchema.parse(JSON.parse(line.reversedRow))
+			rowsWithoutLine.push({ reason: 'entry_reversed', ...row, reversalEntryId: line.journalEntryId })
+			continue
+		}
+		outstanding.push({
+			journalLineId: line.journalLineId, journalEntryId: line.journalEntryId, sequence: line.sequence,
+			postingDate: line.postingDate, eventDate: line.eventDate, memo: line.memo, amount: line.amount,
+			...(line.reversedOn ? { reversedOn: line.reversedOn } : {}),
+			...(line.statementRowDate ? { statementRowDate: line.statementRowDate } : {}),
+		})
+		if (previous && line.postingDate <= previous.through && !carried.has(line.journalLineId)) {
+			postedAfterPrevious.push(line.journalLineId)
+		}
+	}
+	outstanding.sort((left, right) => left.postingDate.localeCompare(right.postingDate) || left.sequence - right.sequence)
+	rowsWithoutLine.sort((left, right) => left.bankDate.localeCompare(right.bankDate))
+
 	const outstandingAmount = sum(outstanding.map(({ amount }) => amount))
 	const rowsWithoutLineAmount = sum(rowsWithoutLine.map(({ amount }) => amount))
-	const openingBalance = BigInt(start.openingBalance ?? '0')
-	const openingDifference = openingBalance - BigInt(totals.rowsBefore) - BigInt(totals.openingLines)
-	const missing = statementBalance === null ? null : statementBalance - openingBalance - BigInt(totals.rowsInPeriod)
 	const difference = statementBalance === null ? null : statementBalance - ledgerBalance
 	if (difference !== null && missing !== null &&
 		difference !== rowsWithoutLineAmount - outstandingAmount + missing + openingDifference) {
@@ -441,25 +656,24 @@ async function review(db: D1Database, accountId: string, through: string) {
 	if (rowsWithoutLine.length) {
 		exceptions.push({
 			code: 'statement_rows_without_journal_line',
-			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}. A row whose entry was reversed needs a new posting. A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.`,
+			message: `${rowsWithoutLine.length} statement row(s) dated through ${through} have no journal line through that date. They add to ${show(rowsWithoutLineAmount)}. Import a row whose entry was reversed again. A row whose line is dated after ${through} is matched to the wrong line or posted on the wrong date.`,
 			count: rowsWithoutLine.length,
 			amount: rowsWithoutLineAmount.toString(),
 		})
 	}
 	if (missing) {
-		const from = start.periodStart ? `from ${start.periodStart} ` : ''
 		exceptions.push({
 			code: 'statement_rows_missing',
 			message: start.from === 'none'
 				? `The imported statement rows through ${through} add to ${show(totals.rowsInPeriod)}, and the statement balance is ${show(statementBalance ?? 0n)}. Rows that add to ${show(missing)} are missing from the import. If the import starts after the account opened, record the statement with its periodStart and openingBalance.`
-				: `The statement moves by ${show((statementBalance ?? 0n) - openingBalance)} ${from}through ${through}, and the imported statement rows move by ${show(totals.rowsInPeriod)}. Statement rows that add to ${show(missing)} are missing from the import, or rows that add to ${show(-missing)} are imported twice. Preview the statement file with import_bank_csv: a row that is not already_posted is not imported.`,
+				: `The statement moves by ${show((statementBalance ?? 0n) - BigInt(start.openingBalance ?? '0'))} from ${start.periodStart} through ${through}, and the statement rows explain all but ${show(missing)}. Statement rows that add to ${show(missing)} are missing from the import, or rows that add to ${show(-missing)} are imported twice. Preview the statement file with import_bank_csv: a row that is not already_posted is not imported.`,
 			amount: missing.toString(),
 		})
 	}
 	if (openingDifference) {
 		exceptions.push({
 			code: 'opening_difference',
-			message: `At the start of ${start.periodStart} the statement balance is ${show(openingBalance)}, and the Ledger with its statement rows gives ${show(openingBalance - openingDifference)}. A line or statement row dated before ${start.periodStart} changed or is missing.`,
+			message: `At the start of ${start.periodStart} the statement balance is ${show(start.openingBalance ?? '0')}, and the Ledger with its statement rows gives ${show(BigInt(start.openingBalance ?? '0') - openingDifference)}. A line or statement row dated before ${start.periodStart} changed or is missing.`,
 			amount: openingDifference.toString(),
 		})
 	}
@@ -477,7 +691,7 @@ async function review(db: D1Database, accountId: string, through: string) {
 	if (distinct.size > 1 && statement) {
 		warnings.push({
 			code: 'statement_balance_changed',
-			message: `The statement balance of ${through} was recorded ${statements.length} times with different values. The latest is ${show(statement.closingBalance)}, by ${statement.recordedBy.name}. Check it against the statement.`,
+			message: `The statement balance of ${through} was recorded with different values. The latest is ${show(statement.closingBalance)}, by ${statement.recordedBy.name}. Check it against the statement.`,
 			recorded: statements.map(readStatement).map(({ id, closingBalance, openingBalance: open, recordedAt, recordedBy }) => ({
 				id, closingBalance, openingBalance: open, recordedAt, recordedBy: recordedBy.name,
 			})),
@@ -503,15 +717,17 @@ async function review(db: D1Database, accountId: string, through: string) {
 		for (const line of closer) wrongMatchLines.add(line.journalLineId)
 		warnings.push({
 			code: 'possible_wrong_match',
-			message: `The statement row of ${row.bankDate} (${row.description}, ${show(row.amount)}) is matched to entry ${row.sequence} of ${matchDate(row.lineDate, row.lineEventDate)}. Outstanding entry ${closer.map(({ sequence }) => sequence).join(', ')} has the same amount and a closer date.`,
+			message: `The statement row of ${row.bankDate} (${row.description}, ${show(row.amount)}) is matched to entry ${row.sequence} of ${matchDate(row.lineDate, row.lineEventDate)}. Outstanding entry ${closer.map(({ sequence }) => sequence).join(', ')} has the same amount and a closer date. To move the match, reverse entry ${row.sequence}, import the row again and match it to the closer line, then post the transaction of entry ${row.sequence} again.`,
 			statementRow: { bankDate: row.bankDate, description: row.description, amount: row.amount, linkedBy: row.linkedBy },
 			matchedJournalLineId: row.journalLineId,
 			closerJournalLineIds: closer.map(({ journalLineId }) => journalLineId),
 		})
 	}
 
-	// An outstanding line with the same amount as another line of the account within seven days.
-	const candidates = outstanding.filter((line) => !line.reversedOn && !wrongMatchLines.has(line.journalLineId))
+	// An outstanding line with the same amount as another line of the account within seven days. A line that
+	// waited at the previous reconciliation was reviewed then.
+	const candidates = outstanding.filter((line) => !line.reversedOn && !line.statementRowRemoved
+		&& !wrongMatchLines.has(line.journalLineId) && !carried.has(line.journalLineId))
 	if (candidates.length) {
 		const dates = candidates.map((line) => matchDate(line.postingDate, line.eventDate)).sort()
 		const { results: nearby } = await db.prepare(`
@@ -529,13 +745,13 @@ async function review(db: D1Database, accountId: string, through: string) {
 			memo: string | null; statementRowDate: string | null
 		}>()
 		for (const line of candidates) {
-			const date = matchDate(line.postingDate, line.eventDate)
+			const day = matchDate(line.postingDate, line.eventDate)
 			const twins = nearby.filter((other) => other.journalEntryId !== line.journalEntryId && other.amount === line.amount &&
-				dayGap(other.date, date) <= 7)
+				dayGap(other.date, day) <= 7)
 			if (!twins.length) continue
 			warnings.push({
 				code: 'possible_duplicate',
-				message: `Outstanding entry ${line.sequence} of ${date} (${line.memo ?? 'no memo'}, ${show(line.amount)}) has the same amount as entry ${twins.map(({ sequence, statementRowDate }) => sequence + (statementRowDate ? ' (statement row of ' + statementRowDate + ')' : '')).join(', ')}. If it records the same transaction, reverse it.`,
+				message: `Outstanding entry ${line.sequence} of ${day} (${line.memo ?? 'no memo'}, ${show(line.amount)}) has the same amount as entry ${twins.map(({ sequence, statementRowDate }) => sequence + (statementRowDate ? ' (statement row of ' + statementRowDate + ')' : '')).join(', ')}. If it records the same transaction, reverse it.`,
 				journalLineId: line.journalLineId,
 				duplicateOf: twins.map(({ journalEntryId, journalLineId, sequence, date: twinDate, statementRowDate }) => ({
 					journalEntryId, journalLineId, sequence, date: twinDate, statementRowDate,
@@ -554,7 +770,7 @@ async function review(db: D1Database, accountId: string, through: string) {
 		if (group.length < 2 || new Set(group.map(({ fileFingerprint }) => fileFingerprint)).size < 2) continue
 		warnings.push({
 			code: 'duplicate_statement_rows',
-			message: `${group.length} statement rows from different files have the date ${group[0].bankDate}, the amount ${show(group[0].amount)}, and the description "${group[0].description}". They post entries ${group.map(({ sequence }) => sequence).join(', ')}. If the bank shows the transaction once, reverse the extra entry.`,
+			message: `${group.length} statement rows from different files have the date ${group[0].bankDate}, the amount ${show(group[0].amount)}, and the description "${group[0].description}". They post entries ${group.map(({ sequence }) => sequence).join(', ')}. If the bank shows the transaction once, reverse the extra entry and record its row with mark_duplicate_statement_row.`,
 			journalEntryIds: group.map(({ journalEntryId }) => journalEntryId),
 		})
 	}
@@ -562,7 +778,7 @@ async function review(db: D1Database, accountId: string, through: string) {
 	if (existing?.stale) {
 		warnings.push({
 			code: 'reconciliation_stale',
-			message: `Posted lines or statement rows dated through ${through} changed after the reconciliation of that date. Reopen it with a reason and reconcile again.`,
+			message: `A line, a statement row, or the statement balance dated through ${through} changed after the reconciliation of that date.${later.length ? ' Reopen the later reconciliations first, latest first: ' + later.map((done) => done.through).join(', ') + '.' : ''} Reopen it with a reason and reconcile again.`,
 		})
 	}
 
@@ -584,11 +800,16 @@ async function review(db: D1Database, accountId: string, through: string) {
 		warnings,
 		outstandingJournalLines: outstanding,
 		statementRowsWithoutJournalLine: rowsWithoutLine,
+		/** Bank corrections and rows imported again after the previous reconciliation, for rows dated before the start. Each nets to zero. */
+		changesBeforeStart: changes,
 		start,
 		statement,
 		reconciliation: existing,
-		laterReconciliation: later ? { through: later.through, id: later.id } : null,
-		journal: { lineCount: totals.lineCount, rowCount: totals.rowCount, lastSequence: totals.lastSequence },
+		laterReconciliations: later.map(({ through: day, id }) => ({ through: day, id })),
+		journal: {
+			lineCount: totals.lineCount, rowCount: totals.rowCount, lastSequence: totals.lastSequence,
+			lastRowId: totals.lastRowId, lastDuplicateId: totals.lastDuplicateId,
+		},
 	}
 }
 
@@ -596,8 +817,8 @@ type Review = Awaited<ReturnType<typeof review>>
 
 function publicReview({ journal, reconciliation, ...report }: Review, record: Reconciliation | null = reconciliation) {
 	if (!record) return { ...report, reconciliation: null }
-	const { result, ...summary } = record
-	return { ...report, reconciliation: summary }
+	const { result, lastSequence, lastRowId, lastDuplicateId, ...shown } = record as ActiveReconciliation
+	return { ...report, reconciliation: shown }
 }
 
 /**
@@ -608,14 +829,18 @@ function publicReview({ journal, reconciliation, ...report }: Review, record: Re
 export async function reconcileAccount(db: D1Database, input: z.infer<typeof reconcileAccountSchema>) {
 	const report = await review(db, input.accountId, input.through)
 	if (!input.complete) return publicReview(report)
+	const laterDates = report.laterReconciliations.map(({ through }) => through)
 	if (report.reconciliation) {
 		if (report.reconciliation.stale) {
-			throw new LedgerError(`${report.account.name} has a reconciliation through ${input.through}, and its lines or statement rows changed after it. Reopen it with a reason and reconcile again.`, 409)
+			throw new LedgerError(
+				`${report.account.name} has a reconciliation through ${input.through}, and something dated through that date changed after it. ${laterDates.length ? 'Reopen the later reconciliations first, latest first: ' + laterDates.join(', ') + '. Then reopen' : 'Reopen'} it with a reason and reconcile again.`,
+				409,
+			)
 		}
 		return publicReview(report)
 	}
-	if (report.laterReconciliation) {
-		throw new LedgerError(`${report.account.name} is reconciled through ${report.laterReconciliation.through}. Reopen that reconciliation first.`, 409)
+	if (laterDates.length) {
+		throw new LedgerError(`${report.account.name} is reconciled through ${laterDates[0]}. Reopen that reconciliation first.`, 409)
 	}
 	const { day, timeZone } = await today(db)
 	if (input.through > day) throw new LedgerError(`The date ${input.through} is after the current day in ${timeZone}.`)
@@ -639,22 +864,27 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 		await db.prepare(`
 			INSERT INTO bank_reconciliations (
 				id, account_id, through_date, statement_balance_id, statement_balance, ledger_balance,
-				line_count, row_count, last_sequence, outstanding, result, note, completed_at, completed_by
-			) VALUES (?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?, ?, ?, ?, ?, ?)
+				line_count, row_count, last_sequence, last_row_id, last_duplicate_id, outstanding, result, note,
+				completed_at, completed_by
+			) VALUES (?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`).bind(
 			id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
-			journal.lineCount, journal.rowCount, journal.lastSequence,
+			journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
 			JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
 			JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
 		).run()
 	} catch (error) {
-		if (error instanceof Error && /reconciliation_ledger_changed|reconciliation_unexplained/.test(error.message)) {
+		const message = error instanceof Error ? error.message : ''
+		if (/reconciliation_ledger_changed|reconciliation_unexplained/.test(message)) {
 			throw new LedgerError('The Journal or the statement rows changed during the reconciliation. Run it again.', 409)
 		}
-		if (error instanceof Error && /reconciliation_not_latest|bank_reconciliations\.account_id/.test(error.message)) {
+		if (message.includes('reconciliation_statement_invalid')) {
+			throw new LedgerError(`The statement balance of ${input.through} changed during the reconciliation. Read it and run the reconciliation again.`, 409)
+		}
+		if (/reconciliation_not_latest|bank_reconciliations\.account_id/.test(message)) {
 			throw new LedgerError('Another reconciliation of this account completed at the same time. Read it with list_reconciliations.', 409)
 		}
-		if (error instanceof Error && error.message.includes('reconciliation_actor_invalid')) {
+		if (message.includes('reconciliation_actor_invalid')) {
 			throw new LedgerError('Your access cannot complete a reconciliation.', 403)
 		}
 		await databaseError(db, error)
@@ -671,7 +901,7 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
  */
 export async function reopenReconciliation(db: D1Database, input: z.infer<typeof reopenReconciliationSchema>) {
 	const account = await readAccount(db, input.accountId)
-	const [latest] = await activeReconciliations(db, input.accountId)
+	const [latest] = readActive((await activeReconciliationsStatement(db, input.accountId).all<ReconciliationRow>()).results)
 	if (!latest) throw new LedgerError(`${account.name} has no completed reconciliation.`, 409)
 	if (latest.through !== input.through) {
 		throw new LedgerError(`Only the latest reconciliation can reopen. ${account.name} is reconciled through ${latest.through}.`, 409)
@@ -693,41 +923,43 @@ export async function reopenReconciliation(db: D1Database, input: z.infer<typeof
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(latest.id).first<ReconciliationRow>()
 	if (!row) throw new Error('The reconciliation is missing after the reopen.')
-	const [next] = await activeReconciliations(db, input.accountId)
+	const [next] = (await activeReconciliationsStatement(db, input.accountId).all<ReconciliationRow>()).results
 	const { result, ...reopened } = readReconciliation(row)
 	return { reconciledThrough: next?.through ?? null, reopened }
 }
 
 /**
- * The accounts to reconcile with the date each is reconciled through, and the
- * reconciliations and statement balances, latest first.
+ * The accounts to reconcile with the date each is reconciled through and
+ * whether that reconciliation is stale, and the latest 100 reconciliations and
+ * statement balances.
  */
 export async function listReconciliations(db: D1Database, input: z.infer<typeof listReconciliationsSchema>) {
 	const accountId = input.accountId ?? null
-	const [accounts, reconciliations, statements] = await Promise.all([
+	const [accounts, reconciliations, statements] = await db.batch([
 		db.prepare(`
-			SELECT account.id AS accountId, account.name, account.reconcile,
-				(SELECT MAX(through_date) FROM bank_reconciliations WHERE account_id = account.id AND reopened_at IS NULL) AS reconciledThrough
+			SELECT account.id AS accountId, account.name, account.reconcile, latest.through_date AS reconciledThrough,
+				CASE WHEN latest.id IS NULL THEN 0 ELSE ${staleThrough('latest', 'latest.through_date')} END AS stale
 			FROM accounts AS account
+			LEFT JOIN bank_reconciliations AS latest ON latest.id = (
+				SELECT id FROM bank_reconciliations
+				WHERE account_id = account.id AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
+			)
 			WHERE (?1 IS NULL AND account.reconcile = 1) OR account.id = ?1
 			ORDER BY account.name COLLATE NOCASE, account.id
-		`).bind(accountId).all<{ accountId: string; name: string; reconcile: number; reconciledThrough: string | null }>(),
+		`).bind(accountId),
 		db.prepare(reconciliationSelect + `
 			WHERE ?1 IS NULL OR done.account_id = ?1 ORDER BY done.completed_at DESC, done.id DESC LIMIT 100
-		`).bind(accountId).all<ReconciliationRow>(),
+		`).bind(accountId),
 		db.prepare(statementSelect + `
 			WHERE ?1 IS NULL OR balance.account_id = ?1 ORDER BY balance.id DESC LIMIT 100
-		`).bind(accountId).all<StatementRow>(),
+		`).bind(accountId),
 	])
-	const records = reconciliations.results.map(readReconciliation)
+	type AccountRow = { accountId: string; name: string; reconcile: number; reconciledThrough: string | null; stale: number }
 	return {
-		accounts: accounts.results.map(({ reconcile, reconciledThrough, ...account }) => ({
-			...account,
-			reconcile: Boolean(reconcile),
-			reconciledThrough,
-			stale: records.some((done) => done.accountId === account.accountId && done.through === reconciledThrough && !done.reopenedAt && done.stale),
+		accounts: (accounts.results as AccountRow[]).map(({ reconcile, stale, ...account }) => ({
+			...account, reconcile: Boolean(reconcile), stale: Boolean(stale),
 		})),
-		reconciliations: records.map(({ result, ...record }) => record),
-		statementBalances: statements.results.map(readStatement),
+		reconciliations: (reconciliations.results as ReconciliationRow[]).map(readReconciliation).map(({ result, ...record }) => record),
+		statementBalances: (statements.results as StatementRow[]).map(readStatement),
 	}
 }

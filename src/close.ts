@@ -156,8 +156,9 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 			check: 'bank_accounts_reconciled',
 			passed: unreconciled.length === 0,
 			count: unreconciled.length,
-			// The ledger balance at the period end of the accounts with no current reconciliation.
-			amount: unreconciled.reduce((sum, { balance }) => sum + BigInt(balance), 0n).toString(),
+			// The size of the ledger balances at the period end of the accounts with no current reconciliation.
+			// A bank balance and a card balance owed both count, so they do not offset.
+			amount: unreconciled.reduce((sum, { balance }) => sum + (BigInt(balance) < 0n ? -BigInt(balance) : BigInt(balance)), 0n).toString(),
 			accountIds: unreconciled.map(({ accountId }) => accountId),
 		},
 	]

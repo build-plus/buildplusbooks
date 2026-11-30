@@ -526,9 +526,11 @@ Each reconciliation below reads the Journal at a later step. The difference is t
 | After the fee import and the reversal | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
 | After a fee entered by hand on April 30 | 2026-04-30 | 1285.00 | 1150.00 | -135.00 | -135.00 | 0.00 | 0.00 | reconciled | None | possible wrong match, possible duplicate, reconciliation stale |
 | After the reopen and the reversal of the fee | 2026-04-30 | 1290.00 | 1150.00 | -140.00 | -140.00 | 0.00 | 0.00 | reconciled | None | possible wrong match |
-| Through May 31, after the imported fee is reversed | 2026-05-31 | 1295.00 | None | None | -140.00 | -5.00 | None | not reconciled | no statement balance, statement rows without journal line | possible duplicate |
+| Through May 31, after the imported fee is reversed | 2026-05-31 | 1295.00 | None | None | -140.00 | -5.00 | None | not reconciled | no statement balance, statement rows without journal line | None |
+| Through May 31, with check 1001 imported twice | 2026-05-31 | 1229.00 | 1089.00 | -140.00 | -200.00 | 0.00 | 60.00 | not reconciled | statement rows missing | duplicate statement rows |
+| Through May 31, after the duplicate is recorded | 2026-05-31 | 1289.00 | 1089.00 | -200.00 | -200.00 | 0.00 | 0.00 | reconciled | None | None |
 
-The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. A statement row cannot change, so the agent accepts the wrong match with a note: both deposits are 200.00.
+The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.
 
 ### Enter the supplies payment again by hand
 
@@ -559,7 +561,20 @@ The completed reconciliation keeps its outstanding lines. Their sum is the ledge
 | Operating Account | 2026-04-30 | Reconciliation agent | The deposits of April 13 and April 18 are both 200.00. The other one clears in May. | Reopened by Ana Reyes: Remove the fee entered by hand and reconcile again |
 | Operating Account | 2026-04-30 | Reconciliation agent | The deposits of April 13 and April 18 are both 200.00. The other one clears in May. | In effect |
 
-In May the agent reverses the imported fee by mistake. The reconciliation through May 31 shows the statement row of April 30 with no journal line, and it names the reversal. The April reconciliation stays current, because the reversal posts after April 30.
+In May the agent reverses the imported fee by mistake. The reconciliation through May 31 shows the statement row of April 30 with no journal line, and it names the reversal. The agent imports the fee row again: a new statement row replaces the row of the reversed entry. The bank also corrects the supplies payment of April 6 to 46.00 with the same bank ID, and the correction posts in May.
+
+Check 1001 clears on May 3. An export of the banking app shows it a second time, and the agent posts it twice. The reconciliation shows 60.00 of rows imported twice and the two rows with the same date, amount, and description. The agent reverses the second entry and records its row as a duplicate of the statement row. A duplicate record is permanent, and the importer then shows the row of the app export as posted with the statement row.
+
+The May reconciliation starts from the April reconciliation. Each change after it to a row dated in April nets to zero with the reversal of the old entry and the new entry:
+
+| Change | Bank date | Amount |
+| --- | --- | --- |
+| row added | 2026-04-06 | -46.00 |
+| row added | 2026-04-30 | -5.00 |
+| row replaced | 2026-04-06 | -45.00 |
+| row replaced | 2026-04-30 | -5.00 |
+
+The May reconciliation completes with the deposit of April 13 outstanding. The April reconciliation is stale, because rows dated in April changed after it. The April close check passes with the May reconciliation, which covers April 30. A fee dated May 20 that posts after the May reconciliation fails the May close check and leaves the April check as it was.
 
 | Action | Response of the Worker |
 | --- | --- |
@@ -568,11 +583,13 @@ In May the agent reverses the imported fee by mistake. The reconciliation throug
 | The viewer completes the reconciliation | Completing a reconciliation needs the role bookkeeper or a higher role. |
 | Complete the reconciliation with the fee missing | The reconciliation cannot complete. These exceptions remain: statement_rows_missing. Read them with reconcile_account. |
 | Complete the reconciliation with the wrong match unreviewed | Review these warnings before the reconciliation completes: possible_wrong_match. Resolve them, or complete with acceptWarnings. |
-| Complete the stale reconciliation again | Operating Account has a reconciliation through 2026-04-30, and its lines or statement rows changed after it. Reopen it with a reason and reconcile again. |
+| Complete the stale reconciliation again | Operating Account has a reconciliation through 2026-04-30, and something dated through that date changed after it. Reopen it with a reason and reconcile again. |
 | Close April while the reconciliation is stale | The period cannot close. These checks failed: draft_invoices, bank_accounts_reconciled. Read them with get_close_status. Resolve them or close with acceptFailedChecks. |
 | Reopen the reconciliation while April is closed | The Books are closed through 2026-04-30. Reopen the period before the reconciliation of 2026-04-30. |
 | The bookkeeping agent reopens the reconciliation | Your role is bookkeeper. reopen_reconciliation needs the role accountant or a higher role. |
 | Reopen the reconciliation with no reason | MCP error -32602: Input validation error: Invalid arguments for tool reopen_reconciliation: Too small: expected string to have >=1 characters at reason |
+| Import the reversed fee row again with no confirmation | A reversal changed the Journal Entry of this row. To post or match the row again, set repostReversed. If the row repeats another row, record it with mark_duplicate_statement_row. |
+| Record the row of the bank statement as the duplicate | Record a duplicate for a row whose entry is reversed, of a row with the same date and amount whose entry is not reversed. |
 
 The database keeps each statement balance and each reconciliation without the Worker.
 

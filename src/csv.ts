@@ -31,6 +31,8 @@ export const importBankCsvSchema = z.object({
 		postAsSeparate: z.boolean().optional(),
 		matchJournalLineId: label.optional(),
 		replaceJournalEntryId: label.optional(),
+		/** Post or match a row again after a reversal of its entry. A new statement row replaces the old one. */
+		repostReversed: z.boolean().optional(),
 	})).max(5).optional(),
 }).superRefine(({ mode, rows }, ctx) => {
 	if (mode === 'post' && !rows?.length) {
@@ -123,6 +125,7 @@ function descriptionKey(value: string) {
 }
 
 interface ImportedRow {
+	id: number
 	source_key: string
 	bank_date: string
 	description: string
@@ -136,6 +139,9 @@ interface ImportedRow {
 	journal_line_id: string
 	supersedes_source_key: string | null
 	is_reversed: 0 | 1
+	/** A duplicate record withdraws this row. It repeats the row of this Journal Entry. */
+	is_duplicate: 0 | 1
+	duplicate_of_entry: string | null
 }
 
 type Candidate = {
@@ -183,13 +189,24 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 	const { results } = await db.prepare(`
 		SELECT bank_import_rows.*, EXISTS (
 			SELECT 1 FROM journal_entries WHERE reverses_entry_id = bank_import_rows.journal_entry_id AND posted = 1
-		) AS is_reversed FROM bank_import_rows WHERE account_id = ? AND (
+		) AS is_reversed,
+		EXISTS (SELECT 1 FROM bank_import_duplicates WHERE source_key = bank_import_rows.source_key) AS is_duplicate,
+		(SELECT kept.journal_entry_id FROM bank_import_duplicates AS duplicate
+			JOIN bank_import_rows AS kept ON kept.source_key = duplicate.duplicate_of
+			WHERE duplicate.source_key = bank_import_rows.source_key) AS duplicate_of_entry
+		FROM bank_import_rows WHERE account_id = ? AND (
 			bank_date BETWEEN ? AND ? OR file_fingerprint = ?
 			OR bank_identity IN (SELECT value FROM json_each(?))
 		)
 	`).bind(accountId, first, last, fingerprint, JSON.stringify(rows.flatMap((row) => row.bankIdentity ?? []))).all<ImportedRow>()
-	const uploaded = new Map(results.filter((row) => row.file_fingerprint === fingerprint).map((row) => [row.row_number, row]))
 	const superseded = new Set(results.map((row) => row.supersedes_source_key))
+	// A row of this file that was imported again has a later row with the same row number. The later one counts.
+	const uploaded = new Map<number, ImportedRow>()
+	for (const row of results) {
+		if (row.file_fingerprint !== fingerprint) continue
+		const current = uploaded.get(row.row_number)
+		if (!current || superseded.has(current.source_key)) uploaded.set(row.row_number, row)
+	}
 	const live = results.filter((row) => !superseded.has(row.source_key))
 	const identities = new Map(live.map((row) => [row.bank_identity, row]))
 	const content = new Map(live.filter((row) => !row.bank_identity && row.row_fingerprint)
@@ -197,7 +214,7 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 	const byDescription = new Map<string, ImportedRow[]>()
 	const key = (date: string, amount: string, description: string) => JSON.stringify([date, amount, descriptionKey(description)])
 	for (const row of live) {
-		if (row.file_fingerprint === fingerprint) continue
+		if (row.file_fingerprint === fingerprint || row.is_duplicate) continue
 		const candidateKey = key(row.bank_date, row.amount, row.description)
 		const candidates = byDescription.get(candidateKey) ?? []
 		candidates.push(row)
@@ -228,17 +245,31 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 		if (exact) {
 			row.previous = exact
 			row.journalEntryId = exact.journal_entry_id
-			if (exact.bank_date === row.postingDate && exact.amount === row.amount) {
-				row.status = exact.is_reversed && !superseded.has(exact.source_key) ? 'reversed_transaction' : 'already_posted'
+			if (exact.is_duplicate) {
+				// The row repeats another row, so the transaction is posted with that row.
+				row.status = 'already_posted'
+				row.journalEntryId = exact.duplicate_of_entry ?? exact.journal_entry_id
 				row.candidates.push(importedCandidate('duplicate', exact))
+				continue
+			}
+			if (exact.bank_date === row.postingDate && exact.amount === row.amount) {
+				if (exact.is_reversed && !superseded.has(exact.source_key)) row.status = 'reversed_transaction'
+				else {
+					row.status = 'already_posted'
+					row.candidates.push(importedCandidate('duplicate', exact))
+				}
 			} else {
 				row.status = row.bankIdentity && !uploadedRow && !repeatedId ? 'changed_transaction' : 'possible_duplicate'
 				row.candidates.push(importedCandidate(row.status === 'changed_transaction' ? 'correction' : 'duplicate', exact))
 			}
-			// A correction posts a new amount, so it also shows the lines that the new amount can match.
-			if (row.status !== 'changed_transaction') continue
+			// A correction posts a new amount, and a row whose entry was reversed can post again, so both
+			// also show the rows that it may repeat and the lines that it can match.
+			if (row.status !== 'changed_transaction' && row.status !== 'reversed_transaction') continue
 		}
-		const overlaps = exact ? [] : byDescription.get(key(row.postingDate, row.amount, row.description)) ?? []
+		const overlaps = !exact || row.status === 'reversed_transaction'
+			? (byDescription.get(key(row.postingDate, row.amount, row.description)) ?? [])
+				.filter((candidate) => candidate.source_key !== exact?.source_key)
+			: []
 		for (const candidate of overlaps) {
 			if (!row.bankIdentity || !candidate.bank_identity) row.candidates.push(importedCandidate('duplicate', candidate))
 		}
@@ -352,11 +383,19 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				outcomes.push({ rowNumber: row.rowNumber, status: 'already_posted', journalEntryId: row.journalEntryId })
 				continue
 			}
-			if (row.status === 'reversed_transaction') {
-				throw new LedgerError('A reversal changed the Journal Entry linked to this row. Review the statement and the reversal.')
+			if (row.status === 'reversed_transaction' && !selection.repostReversed) {
+				throw new LedgerError('A reversal changed the Journal Entry of this row. To post or match the row again, set repostReversed. If the row repeats another row, record it with mark_duplicate_statement_row.')
 			}
 			if (row.status === 'possible_duplicate' && (!selection.acceptPossibleDuplicate || row.previous)) {
 				throw new LedgerError('Review the existing or possible duplicate before posting.')
+			}
+			// A row whose entry was reversed links again with a new statement row that replaces the old one.
+			const reposted = row.status === 'reversed_transaction' ? row.previous : undefined
+			if (reposted && row.candidates.some(({ kind }) => kind === 'duplicate') && !selection.acceptPossibleDuplicate) {
+				throw new LedgerError('Review the possible duplicate before posting the row again.')
+			}
+			if (reposted) {
+				row.sourceKey = await hash(JSON.stringify([input.accountId, ['row', fingerprint, row.rowNumber], ['after', reposted.source_key]]))
 			}
 			const previous = row.status === 'changed_transaction' ? row.previous : undefined
 			if (selection.replaceJournalEntryId !== previous?.journal_entry_id) {
@@ -370,7 +409,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
 				if (!match) throw new LedgerError('Preview again and choose a current match.')
 				try {
-					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, undefined).run()
+					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, reposted).run()
 				} catch (error) {
 					await databaseError(db, error)
 				}
@@ -429,7 +468,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			})
 			const options = {
 				after: (entryId: string) => [
-					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous, !selection.postAsSeparate),
+					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate),
 				],
 			}
 			const entry = previous
@@ -438,7 +477,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			row.status = 'already_posted'
 			row.journalEntryId = entry.id
 			outcomes.push({
-				rowNumber: row.rowNumber, status: previous ? 'corrected' : 'posted', journalEntryId: entry.id,
+				rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entry.id,
 				...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
 			})
 		} catch (error) {
@@ -450,4 +489,60 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 		}
 	}
 	return { currency: books.currency, fingerprint, rows: outcomes }
+}
+
+export const markDuplicateStatementRowSchema = z.strictObject({
+	accountId: label,
+	/** The reversed Journal Entry of the statement row that repeats another row. */
+	journalEntryId: label,
+	/** The Journal Entry of the row that it repeats. */
+	duplicateOfJournalEntryId: label,
+	note: z.string().trim().min(1).max(2000).optional(),
+})
+
+type StatementRowRef = { sourceKey: string; bankDate: string; description: string; amount: string; journalEntryId: string }
+
+/**
+ * Records that a statement row repeats another row of the same account, such
+ * as one transaction in two overlapping exports. The entry of the repeated
+ * row is reversed first. The record is permanent: the row leaves the
+ * statement, and the importer shows it as posted with the other row.
+ */
+export async function markDuplicateStatementRow(db: D1Database, input: z.infer<typeof markDuplicateStatementRowSchema>) {
+	// The current row of an entry in the account: the one that no later row replaces.
+	const current = (entryId: string) => db.prepare(`
+		SELECT source_key AS sourceKey, bank_date AS bankDate, description, amount, journal_entry_id AS journalEntryId
+		FROM bank_import_rows AS row WHERE row.account_id = ? AND row.journal_entry_id = ?
+			AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
+		ORDER BY row.id DESC LIMIT 1
+	`).bind(input.accountId, entryId).first<StatementRowRef>()
+	const [row, kept] = await Promise.all([current(input.journalEntryId), current(input.duplicateOfJournalEntryId)])
+	if (!row) throw new LedgerError('No statement row of this account links Journal Entry ' + input.journalEntryId + '.', 404)
+	if (!kept) throw new LedgerError('No statement row of this account links Journal Entry ' + input.duplicateOfJournalEntryId + '.', 404)
+	const recorded = await db.prepare(`
+		SELECT duplicate.duplicate_of AS duplicateOf, duplicate.note, duplicate.recorded_at AS recordedAt, grant.name AS recordedBy
+		FROM bank_import_duplicates AS duplicate JOIN access_grants AS grant ON grant.id = duplicate.recorded_by
+		WHERE duplicate.source_key = ?
+	`).bind(row.sourceKey).first<{ duplicateOf: string; note: string | null; recordedAt: string; recordedBy: string }>()
+	if (recorded && recorded.duplicateOf !== kept.sourceKey) {
+		throw new LedgerError('This statement row is already recorded as a duplicate of another row.', 409)
+	}
+	if (!recorded) {
+		try {
+			await db.prepare(`
+				INSERT INTO bank_import_duplicates (source_key, duplicate_of, note, recorded_at, recorded_by) VALUES (?, ?, ?, ?, ?)
+			`).bind(row.sourceKey, kept.sourceKey, input.note ?? null, new Date().toISOString(), currentActor().id).run()
+		} catch (error) {
+			if (error instanceof Error && error.message.includes('bank_import_duplicate_invalid')) {
+				throw new LedgerError('Record a duplicate for a row whose entry is reversed, of a row with the same date and amount whose entry is not reversed.', 409)
+			}
+			if (error instanceof Error && error.message.includes('UNIQUE constraint failed: bank_import_duplicates')) {
+				throw new LedgerError('This statement row is already recorded as a duplicate.', 409)
+			}
+			await databaseError(db, error)
+		}
+	}
+	const { sourceKey: _row, ...shownRow } = row
+	const { sourceKey: _kept, ...shownKept } = kept
+	return { row: shownRow, duplicateOf: shownKept }
 }

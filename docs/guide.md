@@ -149,7 +149,9 @@ with its key. Their last four characters still show.
   also groups by a dimension or by Contact and compares periods. The
   Balance Sheet compares dates. See [Reports](#reports).
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
-- Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows.
+- Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows, and
+  posts a row again after a reversal of its entry. `mark_duplicate_statement_row` records a row
+  imported twice.
 - Reconciliation: `record_statement_balance`, `reconcile_account`,
   `reopen_reconciliation`, `list_reconciliations`. See
   [Reconcile a bank account](#reconcile-a-bank-account).
@@ -323,9 +325,18 @@ flags the other statement row for review and retains its original link.
 
 A statement row keeps its link for good. To move an imported amount to
 another account, post a Journal Entry between the two accounts and leave
-the imported entry in place. If you reverse an imported entry with
-`reverse_journal_entry`, the importer does not post that row again. Post
-the replacement with `post_journal_entry`.
+the imported entry in place. After a reversal of an imported entry, the
+preview shows its row as `reversed_transaction`. Set `"repostReversed": true`
+on the row to post it again or to match it to another line: a new statement
+row replaces the old one, and the old one stays for review. This also moves
+a wrong match: reverse the matched entry, import the row again, and match it
+to the right line.
+
+If a row is imported twice, such as one transaction in two overlapping
+exports, reverse the extra entry and record its row with
+`mark_duplicate_statement_row({accountId, journalEntryId,
+duplicateOfJournalEntryId})`. The record is permanent. The row leaves the
+statement, and the preview shows it as posted with the other row.
 
 ## Reconcile a bank account
 
@@ -371,25 +382,30 @@ the whole difference. Reconcile each statement after you import its rows.
 
 A reconciliation starts from the previous completed reconciliation of the
 account: its statement balance is the opening, and its outstanding lines stay
-listed until a statement row clears them. The first reconciliation starts from
-the opening balance of the statement. Lines before that date are part of the
+listed until a statement row clears them. It keeps the latest entry number
+and statement row at its completion, so the next one knows each line and row
+that came after it. A bank correction or a row imported again after it, for a
+row dated before the start, is in `changesBeforeStart` and nets to zero once
+the Journal has the reversal of the old entry and the new entry. A line dated
+before the start that posted after it is outstanding, with the warning
+`posted_after_reconciliation`. The first reconciliation starts from the
+opening balance of the statement. Lines before that date are part of the
 opening. With neither, it starts from the first entry of the account, and
 every statement row must be imported.
 
-A completed reconciliation is permanent. It is stale when a line or a
-statement row of the account dated through its date posts after it. Only the
-latest reconciliation of an account reopens, with `reopen_reconciliation`, a
-reason, and the accountant role. A reconciliation in a closed period reopens
-after the period reopens. `list_reconciliations` shows the accounts to
-reconcile, the date each is reconciled through, and each record.
+A completed reconciliation is permanent. It is stale when something dated
+through its date changes after it: a posted line, a statement row that links,
+is replaced, or is recorded as a duplicate, or a new value of its statement
+balance. Only the latest reconciliation of an account reopens, with
+`reopen_reconciliation`, a reason, and the accountant role. A reconciliation
+in a closed period reopens after the period reopens. `list_reconciliations`
+shows the accounts to reconcile, the date each is reconciled through and
+whether that reconciliation is stale, and each record.
 
-A statement row cannot change. If a row is matched to the wrong line, the
-reconciliation shows it, and the fix is a note and `acceptWarnings` when the
-amounts agree. If you reverse an imported entry, its row has no journal line,
-and the importer does not post that row again, so a reconciliation through the
-row's date cannot complete. Move an imported amount with an entry between two
-accounts instead, as in [Import a bank CSV](#import-a-bank-csv). To close the
-period anyway, the owner accepts the failed check with `acceptFailedChecks`.
+A statement that ends after the period end covers the period. If a card
+statement runs from January 15 to February 14, its reconciliation covers the
+January close as long as nothing dated through January 31 changes after it.
+A charge dated February 10 does not change January.
 
 ## Close a period
 
@@ -404,7 +420,8 @@ ends after the close before it. The Worker checks that the Journal balances, tha
 or Bill has a date in the period, and that the lines of a receivable or
 payable account with no Invoice or Bill as their source net to zero. It
 also checks that each account with `reconcile` has a reconciliation on or
-after the period end that is not stale (`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
+after the period end that nothing dated through the period end changed after
+(`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
 failed check stops the close unless the request sets `acceptFailedChecks`.
 
 The close record keeps the result of each check, the Balance Sheet totals at

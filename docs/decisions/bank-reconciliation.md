@@ -29,10 +29,16 @@ add up to it:
 
 A reconciliation starts from the previous completed reconciliation of the
 account. Its statement balance is the opening, and its outstanding lines stay
-listed until a statement row clears them. Lines before the start that were not
-outstanding are part of the opening, unless they posted after that
-reconciliation. The first reconciliation starts from the opening balance of the
-statement. With neither, it starts from the first entry of the account.
+listed until a statement row clears them. It keeps the latest entry number,
+the latest statement row, and the latest duplicate record at its completion.
+Statement rows are numbered in the order they link, so the next
+reconciliation knows each line and row that came after. A bank correction or
+a row imported again after it, for a row dated before the start, nets to zero
+once the Journal has the reversal of the old entry and the new entry. A line
+dated before the start that posted after it is outstanding, with a warning.
+The first reconciliation starts from the opening balance of the statement.
+With neither, it starts from the first entry of the account.
+[Statement row order](../../migrations/0004_statement_row_order.sql)
 
 A reconciliation writes nothing until a bookkeeper completes it. It completes
 only when the three parts other than the outstanding lines are zero, so
@@ -41,9 +47,10 @@ when it stores the record. Warnings for a possible duplicate, a possible wrong
 match, duplicate statement rows, and a changed statement balance need an
 explicit acceptance, which the record keeps.
 
-A completed reconciliation is permanent. It keeps the counts of the posted
-lines and the statement rows of the account through its date. When a count
-changes, the reconciliation is stale. Only the latest reconciliation of an
+A completed reconciliation is permanent. It is stale when something dated
+through its date changes after it: a posted line, a statement row that links,
+is replaced, or is recorded as a duplicate, or a new value of its statement
+balance. Only the latest reconciliation of an
 account can reopen, with a reason and the accountant role, as for a period
 close. A reconciliation in a closed period reopens after the period reopens.
 
@@ -51,12 +58,18 @@ An account is marked to reconcile with `reconcile` in the chart of accounts.
 Only an Asset or Liability account can have it. A save of the chart that leaves
 it out keeps its value, so a rename does not turn off the close check. The
 close check `bank_accounts_reconciled` fails for each marked account with no
-reconciliation on or after the period end that is not stale. A close can
-accept the failed check, as for the other checks.
+reconciliation on or after the period end that nothing dated through the
+period end changed after. A statement that ends after the period end, such as
+a card statement from January 15 to February 14, covers the January close
+while nothing dated through January 31 changes. A close can accept the failed
+check, as for the other checks.
 [Period close](./period-close.md)
 [Accounting scenarios](../accounting-scenarios.md#reconcile-a-bank-account)
 
-A statement row cannot change, so a wrong match stays. The reconciliation shows
-it, and the fix is a note when the amounts agree. A row whose entry was
-reversed cannot be imported again. A way to move a statement row to another
-line is later work.
+A statement row cannot change. After a reversal of its entry, the importer
+links the row again with a new row that replaces it. That also moves a wrong
+match: reverse the matched entry, import the row again, and match it to the
+right line. A row imported twice, such as one transaction in two overlapping
+exports, gets a permanent duplicate record after a reversal of its entry. The
+row then leaves the statement, and the importer shows it as posted with the
+other row.

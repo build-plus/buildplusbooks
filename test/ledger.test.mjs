@@ -1517,6 +1517,20 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			[[again.reconciliation.id, null], [done.reconciliation.id, reopen.reason]])
 		reconciliation.status = status
 
+		// A corrected statement balance makes the reconciliation of its date stale, and the close check fails.
+		await clerk.call('record_statement_balance', { ...balance, closingBalance: '115100' })
+		assert.equal((await viewer.call('list_reconciliations')).accounts[0].stale, true)
+		assert.equal((await bankCheck()).passed, false)
+		// The statement shows 1,150.00 after all. The latest record counts, so the reconciliation is current again.
+		await clerk.call('record_statement_balance', balance)
+		assert.equal((await viewer.call('list_reconciliations')).accounts[0].stale, false)
+		assert.equal((await bankCheck()).passed, true)
+		// The same values with another note make a new record.
+		const noted = await clerk.call('record_statement_balance', { ...balance, note: 'Checked against the PDF statement' })
+		assert.notEqual(noted.id, recorded.id)
+		assert.equal(noted.note, 'Checked against the PDF statement')
+		assert.deepEqual(codes((await reconcile(viewer)).warnings), ['statement_balance_changed', 'possible_wrong_match'])
+
 		// Mistake: in May the agent reverses the imported fee. Its statement row of April 30 then has no journal line.
 		const feeMistake = await clerk.call('reverse_journal_entry', { entryId: feeImport.journalEntryId, postingDate: '2026-05-04', idempotencyKey: 'Reverse the imported fee' })
 		const may = await run('Through May 31, after the imported fee is reversed', { through: '2026-05-31' })
@@ -1526,6 +1540,90 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(may.start.from, 'previous_reconciliation')
 		// The April reconciliation stays current: the reversal posts after April 30.
 		assert.equal((await reconcile(viewer)).reconciliation.stale, false)
+
+		// The agent imports the fee row again. A new statement row replaces the row of the reversed entry.
+		const feeRow = { rowNumber: 5, offsetAccountId: 'supplies', coding, postingDate: '2026-05-04' }
+		const rowNumber5 = async () => (await clerk.call('import_bank_csv', { ...statement, mode: 'preview' })).rows.find(({ rowNumber }) => rowNumber === 5)
+		assert.equal((await rowNumber5()).status, 'reversed_transaction')
+		const unconfirmed = (await importRows([feeRow])).rows[0]
+		assert.equal(unconfirmed.status, 'needs_review')
+		reconciliation.refusals.push(['Import the reversed fee row again with no confirmation', unconfirmed.error])
+		const reposted = (await importRows([{ ...feeRow, repostReversed: true }])).rows[0]
+		assert.equal(reposted.status, 'reposted')
+		assert.deepEqual([(await rowNumber5()).status, (await rowNumber5()).journalEntryId], ['already_posted', reposted.journalEntryId])
+
+		// The bank corrects the supplies payment of April 6 to 46.00 with the same bank ID. The correction posts in May.
+		const correction = { ...statement, csv: 'Date,Details,Amount,Id\n2026-04-06,Office supplies,-46.00,op-2' }
+		assert.equal((await clerk.call('import_bank_csv', { ...correction, mode: 'preview' })).rows[0].status, 'changed_transaction')
+		const corrected = (await clerk.call('import_bank_csv', { ...correction, mode: 'post', rows: [{
+			rowNumber: 2, replaceJournalEntryId: posted.rows[1].journalEntryId, offsetAccountId: 'supplies', coding, postingDate: '2026-05-05',
+		}] })).rows[0]
+		assert.equal(corrected.status, 'corrected')
+
+		// The May statement shows check 1001. An export of the banking app shows it again, and the agent posts it twice.
+		const mayStatement = { ...statement, csv: 'Date,Details,Amount,Id\n2026-05-03,Check 1001,-60.00,op-5' }
+		const clearing = (await clerk.call('import_bank_csv', { ...mayStatement, mode: 'preview' })).rows[0]
+		assert.deepEqual([clearing.status, clearing.candidates[0].journalEntryId], ['possible_match', check.id])
+		const cleared = await clerk.call('import_bank_csv', { ...mayStatement, mode: 'post', rows: [{ rowNumber: 2, matchJournalLineId: clearing.candidates[0].journalLineId }] })
+		assert.equal(cleared.rows[0].status, 'matched')
+		const appExport = {
+			accountId: 'operating', csv: 'Date,Details,Amount\n2026-05-03,Check 1001,-60.00',
+			mapping: { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } },
+		}
+		assert.equal((await clerk.call('import_bank_csv', { ...appExport, mode: 'preview' })).rows[0].status, 'possible_duplicate')
+		const checkTwice = (await clerk.call('import_bank_csv', { ...appExport, mode: 'post', rows: [{
+			rowNumber: 2, offsetAccountId: 'supplies', coding, acceptPossibleDuplicate: true,
+		}] })).rows[0]
+		assert.equal(checkTwice.status, 'posted')
+
+		await clerk.call('record_statement_balance', {
+			accountId: 'operating', statementDate: '2026-05-31', closingBalance: '108900', periodStart: '2026-05-01', openingBalance: '115000',
+		})
+		const mayTwice = await run('Through May 31, with check 1001 imported twice', { through: '2026-05-31' })
+		assert.deepEqual([mayTwice.status, mayTwice.ledgerBalance, mayTwice.difference], ['not_reconciled', '122900', '-14000'])
+		assert.deepEqual(mayTwice.differenceExplained, {
+			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '-20000', statementRowsMissing: '6000', openingDifference: '0',
+		})
+		assert.deepEqual(codes(mayTwice.exceptions), ['statement_rows_missing'])
+		assert.deepEqual(codes(mayTwice.warnings), ['duplicate_statement_rows'])
+		// The fee imported again and the bank correction each net to zero: the old row leaves with the reversal of its entry.
+		assert.deepEqual(mayTwice.changesBeforeStart.map(({ change, bankDate, amount }) => [change, bankDate, amount]), [
+			['row_added', '2026-04-06', '-4600'], ['row_added', '2026-04-30', '-500'],
+			['row_replaced', '2026-04-06', '-4500'], ['row_replaced', '2026-04-30', '-500'],
+		])
+		assert.deepEqual(lines(mayTwice), [[firstDeposit.id, '20000']])
+
+		// The agent reverses the second entry and records its row as a duplicate of the row of the bank statement.
+		await clerk.call('reverse_journal_entry', { entryId: checkTwice.journalEntryId, postingDate: '2026-05-03', idempotencyKey: 'Reverse check 1001 posted twice' })
+		assert.equal((await clerk.call('import_bank_csv', { ...appExport, mode: 'preview' })).rows[0].status, 'reversed_transaction')
+		await refuse(clerk, 'Record the row of the bank statement as the duplicate', 'mark_duplicate_statement_row',
+			{ accountId: 'operating', journalEntryId: check.id, duplicateOfJournalEntryId: checkTwice.journalEntryId }, /whose entry is reversed/)
+		const withdrawn = await clerk.call('mark_duplicate_statement_row', {
+			accountId: 'operating', journalEntryId: checkTwice.journalEntryId, duplicateOfJournalEntryId: check.id,
+			note: 'The export of the banking app repeats the statement row.',
+		})
+		assert.deepEqual([withdrawn.row.bankDate, withdrawn.duplicateOf.journalEntryId], ['2026-05-03', check.id])
+		const again5 = (await clerk.call('import_bank_csv', { ...appExport, mode: 'preview' })).rows[0]
+		assert.deepEqual([again5.status, again5.journalEntryId], ['already_posted', check.id])
+
+		const mayDone = await run('Through May 31, after the duplicate is recorded', { through: '2026-05-31' })
+		assert.deepEqual([mayDone.status, mayDone.ledgerBalance, mayDone.difference], ['reconciled', '128900', '-20000'])
+		assert.deepEqual([codes(mayDone.exceptions), codes(mayDone.warnings)], [[], []])
+		assert.deepEqual(lines(mayDone), [[firstDeposit.id, '20000']])
+		const mayRecord = await reconcile(clerk, { through: '2026-05-31', complete: true })
+		assert.equal(mayRecord.reconciliation.through, '2026-05-31')
+
+		// The rows of April changed after the April reconciliation, so it is stale. The May reconciliation
+		// covers April 30, so the April close check passes.
+		const afterMay = await viewer.call('list_reconciliations')
+		assert.deepEqual(afterMay.reconciliations.slice(0, 2).map(({ through, stale }) => [through, stale]),
+			[['2026-05-31', false], ['2026-04-30', true]])
+		assert.equal((await bankCheck()).passed, true)
+		// A fee dated May 20 that posts after the May reconciliation changes May, not April.
+		await book('2026-05-20', 'Card terminal fee', [line('operating', '-1500'), line('supplies', '1500', coding)])
+		const bankCheckAt = async (periodEnd) => (await call('get_close_status', { periodEnd })).review.checks
+			.find(({ check: name }) => name === 'bank_accounts_reconciled').passed
+		assert.deepEqual([await bankCheckAt('2026-04-30'), await bankCheckAt('2026-05-31')], [true, false])
 
 		reconciliation.statementRows = [
 			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
@@ -1571,7 +1669,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
 		assert.equal(journal.nextCursor, null)
-		assert.equal(journal.entries.length, 48)
+		assert.equal(journal.entries.length, 54)
 		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
 		// Each balance comes from the reports of the Worker, with debits positive.
 		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']
@@ -1796,6 +1894,67 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 
 // A deployment from the Deploy to Cloudflare button has no LEDGER_TAX_KEY.
 // The Worker then encrypts with a key derived from the owner token.
+// The rebuild of bank_import_rows in migration 0004 keeps each row. This test
+// loads the migrations before it, adds rows in SQLite, and runs it.
+test('The migration that orders statement rows keeps each row and its guards', async () => {
+	const directory = new URL('../migrations/', import.meta.url)
+	const database = new DatabaseSync(':memory:')
+	const migrate = async (name) => {
+		database.exec('BEGIN')
+		database.exec(await readFile(new URL(name, directory), 'utf8'))
+		database.exec('COMMIT')
+	}
+	for (const name of ['0001_schema.sql', '0002_change_log.sql', '0003_bank_reconciliation.sql']) await migrate(name)
+	database.exec(`
+		INSERT INTO accounts (id, name, normal_balance, classification, reconcile) VALUES
+			('cash', 'Checking', 'debit', 'asset', 1), ('fees', 'Fees', 'debit', 'expense', 0);
+		INSERT INTO books (id, name, currency, currency_scale) VALUES (1, 'Migration Books', 'USD', 2);
+	`)
+	let sequence = 0
+	const post = (id, amount, reverses = null) => database.exec(`
+		INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, reverses_entry_id)
+			VALUES ('${id}', '2026-01-05', '${id}', 'direct', '2026-01-05T00:00:00.000Z', 'root', ${reverses ? `'${reverses}'` : 'NULL'});
+		INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES
+			('${id}-1', '${id}', 1, 'cash', ${amount}), ('${id}-2', '${id}', 2, 'fees', ${-amount});
+		UPDATE journal_entries SET posted = 1, sequence = ${++sequence} WHERE id = '${id}';
+	`)
+	const link = (key, entry, amount, more = {}) => database.prepare(`
+		INSERT INTO bank_import_rows (source_key, account_id, bank_date, description, amount, file_fingerprint, row_number,
+			bank_identity, row_fingerprint, occurrence, journal_entry_id, journal_line_id, supersedes_source_key, linked_by)
+		VALUES (?, 'cash', '2026-01-05', 'Fee', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'root')
+	`).run(key, String(amount), more.file ?? 'file-1', more.row ?? 2, more.identity ?? null,
+		more.identity ? null : more.fingerprint ?? 'row-' + key, more.identity ? null : 1, entry, entry + '-1', more.supersedes ?? null)
+	// A fee with a bank ID that the bank corrects, and a row with no bank ID.
+	post('fee', -1000)
+	link('first', 'fee', -1000, { identity: 'bank-1' })
+	post('fee-reversal', 1000, 'fee')
+	post('fee-corrected', -1200)
+	link('second', 'fee-corrected', -1200, { identity: 'bank-1', supersedes: 'first', file: 'file-2' })
+	post('charge', -300)
+	link('third', 'charge', -300, { row: 3, fingerprint: 'charge-row' })
+	const rows = () => database.prepare(`
+		SELECT source_key, account_id, bank_date, description, amount, file_fingerprint, row_number, bank_identity,
+			row_fingerprint, occurrence, journal_entry_id, journal_line_id, supersedes_source_key, linked_by
+		FROM bank_import_rows ORDER BY rowid
+	`).all()
+	const before = rows()
+	await migrate('0004_statement_row_order.sql')
+	assert.deepEqual(rows(), before)
+	assert.deepEqual(database.prepare('SELECT id, source_key FROM bank_import_rows ORDER BY id').all()
+		.map(({ id, source_key }) => [id, source_key]), [[1, 'first'], [2, 'second'], [3, 'third']])
+	assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), [])
+	assert.throws(() => database.exec("UPDATE bank_import_rows SET amount = '0'"), /bank_import_fixed/)
+	assert.throws(() => database.exec('DELETE FROM bank_import_rows'), /bank_import_fixed/)
+	assert.equal(database.prepare("SELECT COUNT(*) AS count FROM unmatched_statement_lines WHERE account_id = 'cash'").get().count, 0)
+	// A row with no bank ID links again after a reversal of its entry. Before the reversal it does not.
+	post('charge-again', -300)
+	assert.throws(() => link('fourth', 'charge-again', -300, { row: 3, fingerprint: 'charge-row', supersedes: 'third' }), /bank_import_correction_conflict/)
+	post('charge-reversal', 300, 'charge')
+	link('fourth', 'charge-again', -300, { row: 3, fingerprint: 'charge-row', supersedes: 'third' })
+	assert.equal(database.prepare("SELECT id FROM bank_import_rows WHERE source_key = 'fourth'").get().id, 4)
+	database.close()
+})
+
 test('Without LEDGER_TAX_KEY a tax registration number is encrypted with the owner token', { timeout: 120_000 }, async (t) => {
 	const { url, storage } = await startWorker(t, { withTaxKey: false })
 	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })

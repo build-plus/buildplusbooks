@@ -67,7 +67,7 @@ import {
 	reopenPeriod,
 	reopenPeriodSchema,
 } from './close'
-import { importBankCsv, importBankCsvSchema } from './csv'
+import { importBankCsv, importBankCsvSchema, markDuplicateStatementRow, markDuplicateStatementRowSchema } from './csv'
 import {
 	listReconciliations,
 	listReconciliationsSchema,
@@ -386,7 +386,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('accountant', 'upsert_accounting_scenario', 'Save the expected results for a private accounting scenario. Use expectedRevision 0 for a new ID and the current revision to update a scenario.', upsertAccountingScenarioSchema, (args) => upsertAccountingScenario(db, args))
 	tool('viewer', 'list_accounting_scenarios', 'List custom scenarios saved in these Books. Use nextAfter as after to fetch more.', listAccountingScenariosSchema, (args) => listAccountingScenarios(db, args))
 	tool('viewer', 'run_accounting_scenario', 'Check a saved private scenario against the current Books. Read each expected and actual result. This tool writes nothing.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args))
-	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
+	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
 		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
 		}
@@ -403,6 +403,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		}
 		return reconcileAccount(db, args)
 	}, false)
+	tool('bookkeeper', 'mark_duplicate_statement_row', 'Record that a statement row repeats another row of the same account, such as one transaction in two overlapping exports. Reverse the entry of the repeated row first. The record is permanent: the row leaves the statement and the reconciliation, and the importer shows it as posted with the other row.', markDuplicateStatementRowSchema, (args) => markDuplicateStatementRow(db, args))
 	tool('accountant', 'reopen_reconciliation', 'Reopen the latest completed reconciliation of an account with a reason. The record stays for review. A reconciliation in a closed period reopens after the period reopens.', reopenReconciliationSchema, (args) => reopenReconciliation(db, args))
 	tool('viewer', 'list_reconciliations', 'Read the accounts marked to reconcile with the date each is reconciled through and whether that reconciliation is stale, and the reconciliations and statement balances, latest first.', listReconciliationsSchema, (args) => listReconciliations(db, args))
 	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
