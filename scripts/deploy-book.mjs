@@ -50,7 +50,7 @@ function requireNewWorker(name, env) {
 }
 
 function initialConfig(account, name, dbName) {
-	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8'))
+	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
 	const binding = base.d1_databases.find((item) => item.binding === 'DB')
 	const fromBookConfig = (path) => relative(join(root, '.books'), resolve(root, path))
 	return {
@@ -63,15 +63,36 @@ function initialConfig(account, name, dbName) {
 	}
 }
 
-function saveDatabaseId(path, config, id) {
+/**
+ * Points a Books configuration at the browser app that this script builds.
+ * The script runs the build itself, so the configuration has no build step.
+ * A configuration saved before the browser app gets the same settings.
+ */
+function withBrowserApp(config) {
+	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+	const { build: _build, ...rest } = config
+	return { ...rest, assets: { ...base.assets, directory: relative(join(root, '.books'), resolve(root, base.assets.directory)) } }
+}
+
+function writeConfig(path, config) {
 	const temporary = `${path}.${randomUUID()}.tmp`
 	try {
-		config.d1_databases[0].database_id = id
 		writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' })
 		renameSync(temporary, path)
 	} finally {
 		rmSync(temporary, { force: true })
 	}
+}
+
+function buildBrowserApp() {
+	const result = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:web'], { cwd: root, stdio: 'inherit' })
+	if (result.error) throw result.error
+	requireSuccess(result, 'Building the browser app')
+}
+
+function saveDatabaseId(path, config, id) {
+	config.d1_databases[0].database_id = id
+	writeConfig(path, config)
 }
 
 function showWorkerUrls(output, workerName) {
@@ -113,7 +134,7 @@ function main() {
 	const dbName = `${name}-db`
 	const path = join(root, '.books', `${values.book}.json`)
 	const existing = existsSync(path)
-	const config = existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName)
+	const config = withBrowserApp(existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName))
 	const binding = config.d1_databases?.[0]
 	if (config.account_id !== account || config.name !== name || config.d1_databases?.length !== 1 || binding?.binding !== 'DB' || binding.database_name !== dbName) {
 		throw new Error(`The saved Books configuration at ${relative(root, path)} points to different resources.`)
@@ -132,7 +153,7 @@ function main() {
 	if (!existing) {
 		mkdirSync(join(root, '.books'), { recursive: true })
 		writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { flag: 'wx' })
-	}
+	} else writeConfig(path, config)
 	const configArgs = ['--config', path]
 	if (!remoteId) {
 		requireSuccess(runWrangler(['d1', 'create', dbName, '--no-update-config', ...configArgs], env), 'Creating the D1 database')
@@ -141,6 +162,7 @@ function main() {
 	}
 	if (!binding.database_id) saveDatabaseId(path, config, remoteId)
 
+	buildBrowserApp()
 	requireSuccess(runWrangler(['d1', 'migrations', 'apply', dbName, '--remote', ...configArgs], env), 'Applying D1 migrations')
 	const directory = mkdtempSync(join(tmpdir(), 'ledger-worker-deploy-'))
 	try {

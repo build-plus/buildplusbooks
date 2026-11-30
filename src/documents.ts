@@ -8,6 +8,7 @@ import {
 	postJournalEntrySchema,
 	reverseJournalEntry,
 } from './core'
+import { changeStatement, diff } from './changes'
 
 export const id = z.string().trim().min(1).max(128)
 const shortText = z.string().trim().min(1).max(200)
@@ -170,7 +171,7 @@ const invoiceRow = z.object({
  * account that name the Invoice as their source. Use it in a query that has
  * the invoices table as `i`.
  */
-const balanceDueSelect = `
+export const balanceDueSelect = `
 	(SELECT CAST(COALESCE(SUM(line.amount), 0) AS TEXT)
 		FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
 		WHERE line.source_type = 'invoice' AND line.source_id = i.id
@@ -293,20 +294,27 @@ async function encryptTaxIdentifier(
 	return `${version}.${base64(iv)}.${base64(new Uint8Array(encrypted))}`
 }
 
+export function staleDocument(): never {
+	throw new LedgerError(
+		'The document, Contact, or Books settings changed. Read the latest record and try again',
+		409,
+	)
+}
+
 export function documentWriteError(error: unknown): never {
 	const detail =
 		error instanceof Error
 			? `${error.message} ${error.cause instanceof Error ? error.cause.message : ''}`
 			: ''
+	if (detail.includes('change_actor_invalid')) {
+		throw new LedgerError('Your access cannot make this change', 403)
+	}
 	if (
 		/contact_revision_conflict|invoice_revision_conflict|invoice_contact_changed|invoice_settings_changed|bill_revision_conflict|bill_settings_changed/.test(
 			detail,
 		)
 	) {
-		throw new LedgerError(
-			'The document, Contact, or Books settings changed. Read the latest record and try again',
-			409,
-		)
+		staleDocument()
 	}
 	if (/bill_is_approved|bill_is_void/.test(detail)) {
 		throw new LedgerError(
@@ -335,6 +343,14 @@ export function documentWriteError(error: unknown): never {
 	throw error
 }
 
+/**
+ * The fields of a Contact in its change records. The tax ID shows only
+ * whether one is stored: the log never holds the number or its ciphertext.
+ */
+function contactValues(name: string, details: z.infer<typeof contactDetails>, encryptedTaxId: string | null) {
+	return { name, ...details, taxId: encryptedTaxId ? 'encrypted' : null }
+}
+
 export async function saveContact(
 	db: D1Database,
 	input: SaveContactInput,
@@ -342,6 +358,8 @@ export async function saveContact(
 ) {
 	const contactId = input.id ?? crypto.randomUUID()
 	const previous = input.id ? await findPrivateContact(db, input.id) : null
+	// A save names the revision it read, so the change record compares with that revision.
+	if (previous && previous.revision !== input.revision) staleDocument()
 	const existingTax = previous
 		? contactDetails.parse(JSON.parse(previous.details)).tax
 		: undefined
@@ -373,31 +391,43 @@ export async function saveContact(
 		lastFour = null
 	}
 	const nextRevision = (input.revision ?? 0) + 1
+	const after = { ...contactValues(input.name, details, encryptedTaxId), revision: nextRevision }
+	let change
+	if (previous) {
+		const changed = diff(
+			{
+				...contactValues(previous.name, contactDetails.parse(JSON.parse(previous.details)), previous.encrypted_tax_id),
+				revision: previous.revision,
+			},
+			after,
+		)
+		// Each new number has a new ciphertext, so a saved number is a change even when both sides are set.
+		if (previous.encrypted_tax_id !== encryptedTaxId) {
+			changed.before.taxId = previous.encrypted_tax_id ? 'encrypted' : null
+			changed.after.taxId = after.taxId
+		}
+		change = { action: 'update' as const, ...changed }
+	} else {
+		change = { action: 'create' as const, before: null, after }
+	}
 	try {
 		const data = JSON.stringify(details)
-		if (previous) {
-			await db
-				.prepare(`
+		const write = previous
+			? db
+					.prepare(`
         UPDATE contacts SET name = ?, details = ?, encrypted_tax_id = ?, tax_last_four = ?,
             revision = ? WHERE id = ?
       `)
-				.bind(
-					input.name,
-					data,
-					encryptedTaxId,
-					lastFour,
-					nextRevision,
-					contactId,
-				)
-				.run()
-		} else {
-			await db
-				.prepare(`
+					.bind(input.name, data, encryptedTaxId, lastFour, nextRevision, contactId)
+			: db
+					.prepare(`
         INSERT INTO contacts (id, name, details, encrypted_tax_id, tax_last_four) VALUES (?, ?, ?, ?, ?)
       `)
-				.bind(contactId, input.name, data, encryptedTaxId, lastFour)
-				.run()
-		}
+					.bind(contactId, input.name, data, encryptedTaxId, lastFour)
+		await db.batch([
+			write,
+			changeStatement(db, { entityType: 'contact', entityId: contactId, ...change }),
+		])
 	} catch (error) {
 		documentWriteError(error)
 	}
@@ -408,6 +438,13 @@ export async function saveContact(
 		revision: nextRevision,
 		maskedTaxId: lastFour ? `••••${lastFour}` : null,
 	}
+}
+
+export const getContactSchema = z.strictObject({ contactId: id })
+
+/** A Contact with its tax ID masked. */
+export async function getContact(db: D1Database, contactId: string) {
+	return readContact(await findPrivateContact(db, contactId))
 }
 
 export async function listContacts(
@@ -438,19 +475,14 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 	if (!books)
 		throw new LedgerError('Set up the Books before saving an Invoice', 409)
 	await findPrivateContact(db, input.contactId)
-	const previous = input.id
-		? await db
-				.prepare('SELECT status FROM invoices WHERE id = ?')
-				.bind(input.id)
-				.first<{ status: z.infer<typeof invoiceStatus> }>()
-		: null
-	if (input.id && !previous)
-		throw new LedgerError('Invoice does not exist', 404)
+	const previous = input.id ? await getInvoice(db, input.id) : null
 	if (previous && previous.status !== 'draft')
 		throw new LedgerError(
 			'Issued and void Invoices are fixed. Use void_invoice to reverse an issued Invoice',
 			409,
 		)
+	// A save names the revision it read, so the change record compares with that revision.
+	if (previous && previous.revision !== input.revision) staleDocument()
 
 	const revenueAccounts = new Set(
 		accounts
@@ -459,6 +491,7 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 	)
 	const lineIds = new Set<string>()
 	let total = 0n
+	const savedLines: DraftInvoice['lines'] = []
 	const lines = input.lines.map((line, index) => {
 		const lineId = line.id ?? crypto.randomUUID()
 		if (lineIds.has(lineId))
@@ -469,6 +502,16 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 		}
 		const amount = extendAmount(line.unitPrice, line.quantity)
 		total += amount + BigInt(line.taxAmount)
+		savedLines.push({
+			id: lineId,
+			description: line.description,
+			quantity: line.quantity,
+			unitPrice: line.unitPrice,
+			netAmount: amount.toString(),
+			taxAmount: line.taxAmount,
+			revenueAccountId: line.revenueAccountId,
+			coding: line.coding ?? {},
+		})
 		return db
 			.prepare(`
       INSERT INTO invoice_lines (id, invoice_id, position, description, quantity,
@@ -519,12 +562,44 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
       `)
 					.bind(...header, invoiceId),
 			]
+	const after = draftInvoiceValues({
+		contactId: input.contactId,
+		number: input.number,
+		issueDate: input.issueDate,
+		dueDate: input.dueDate ?? null,
+		currency: books.currency,
+		currencyScale: books.currencyScale,
+		revision: (input.revision ?? 0) + 1,
+		lines: savedLines,
+	})
+	const change = previous
+		? { action: 'update' as const, ...diff(draftInvoiceValues(previous), after) }
+		: { action: 'create' as const, before: null, after }
 	try {
-		await db.batch([...statements, ...lines])
+		await db.batch([
+			...statements,
+			...lines,
+			changeStatement(db, { entityType: 'invoice', entityId: invoiceId, ...change }),
+		])
 	} catch (error) {
 		documentWriteError(error)
 	}
 	return getInvoice(db, invoiceId)
+}
+
+type DraftInvoice = Pick<
+	Awaited<ReturnType<typeof getInvoice>>,
+	'contactId' | 'number' | 'issueDate' | 'dueDate' | 'currency' | 'currencyScale' | 'revision' | 'lines'
+>
+
+/** The fields of a draft Invoice in its change records. */
+function draftInvoiceValues(invoice: DraftInvoice) {
+	const { contactId, number, issueDate, dueDate, currency, currencyScale, revision } = invoice
+	const lines = invoice.lines.map(
+		({ id, description, quantity, unitPrice, netAmount, taxAmount, revenueAccountId, coding }) =>
+			({ id, description, quantity, unitPrice, netAmount, taxAmount, revenueAccountId, coding }),
+	)
+	return { contactId, number, issueDate, dueDate, currency, currencyScale, revision, lines }
 }
 
 export async function getInvoice(db: D1Database, invoiceId: string) {
@@ -815,6 +890,13 @@ export async function issueInvoice(
 							JSON.stringify({ name: books.name, ...books.business }),
 							invoice.id,
 						),
+					changeStatement(db, {
+						entityType: 'invoice',
+						entityId: invoice.id,
+						action: 'update',
+						before: { status: 'draft', revision: invoice.revision },
+						after: { status: 'issued', revision: invoice.revision + 1, journalEntryId, receivableAccountId },
+					}),
 				],
 			},
 		)
@@ -863,6 +945,13 @@ export async function voidInvoice(
           UPDATE invoices SET status = 'void', revision = ?, void_journal_entry_id = ? WHERE id = ?
         `)
 						.bind(invoice.revision + 1, voidEntryId, invoice.id),
+					changeStatement(db, {
+						entityType: 'invoice',
+						entityId: invoice.id,
+						action: 'update',
+						before: { status: 'issued', revision: invoice.revision },
+						after: { status: 'void', revision: invoice.revision + 1, voidJournalEntryId: voidEntryId },
+					}),
 				],
 			},
 		)

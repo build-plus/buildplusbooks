@@ -6,5 +6,9 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "rules": [{"type": "Text", "globs": ["**/*.md"], "fallthrough": true}],
+  // The browser app. Vite builds it before each dev run and deploy. The Worker
+  // runs first on each request, so the app page opens only with a session.
+  "build": {"command": "npm run build:web", "watch_dir": ["web/src", "src/browser-types.ts", "src/version.ts"]},
+  "assets": {"directory": "./dist/web", "binding": "ASSETS", "run_worker_first": true},
   "d1_databases": [{"binding": "DB", "database_name": "build-plus-ledger", "migrations_dir": "migrations"}]
 }

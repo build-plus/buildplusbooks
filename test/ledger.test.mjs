@@ -213,6 +213,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			id: access.bookkeeper.grant.id, name: 'Bookkeeping agent of Ana Reyes', kind: 'agent', role: 'bookkeeper',
 		})
 		assert.equal((await viewer.call('get_books_config')).books.name, 'Reference Books')
+		// The agent reads the running version and where the latest release is published.
+		const { deployment } = await viewer.call('get_books_config')
+		assert.equal(deployment.version, JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version)
+		assert.match(deployment.latestRelease, /^https:\/\/api\.github\.com\/repos\/.+\/releases\/latest$/)
 		const refuse = async (who, action, name, args, expected) => {
 			access.refusals.push([action, await who.refused(name, args, expected)])
 		}
@@ -1113,10 +1117,13 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			'SELECT period_end, snapshot, reopen_reason FROM period_closes ORDER BY closed_at',
 			'SELECT name, role, revoke_reason FROM access_grants ORDER BY granted_at, name',
 			'SELECT account_id, bank_date, amount, journal_line_id, supersedes_source_key, linked_by FROM bank_import_rows ORDER BY source_key',
+			'SELECT id, changed_at, changed_by, entity_type, entity_id, action, before, after FROM change_log ORDER BY id',
 		].map((query) => database.prepare(query).all()))
 		assert.equal(content(restored), content(live))
 		assert.equal(restored.prepare('SELECT COUNT(*) AS entries FROM journal_entries').get().entries, 37)
 		assert.throws(() => restored.exec("UPDATE journal_lines SET amount = amount + 1"), /Posted Journal Lines are read-only/)
+		assert.ok(restored.prepare('SELECT COUNT(*) AS changes FROM change_log').get().changes > 0)
+		assert.throws(() => restored.exec('DELETE FROM change_log'), /change_log_fixed/)
 		assert.equal(restored.prepare('SELECT COUNT(*) AS lines FROM unmatched_statement_lines').get().lines,
 			live.prepare('SELECT COUNT(*) AS lines FROM unmatched_statement_lines').get().lines)
 		live.close()
@@ -1138,7 +1145,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 				(SELECT group_concat(id || ':' || posting_date || ':' || posted, ',' ORDER BY id) FROM journal_entries) AS headers,
 				(SELECT group_concat(id || ':' || snapshot || ':' || COALESCE(reopened_at, ''), ',' ORDER BY id) FROM period_closes) AS closes,
 				(SELECT group_concat(id || ':' || role || ':' || COALESCE(revoked_at, ''), ',' ORDER BY id) FROM access_grants) AS grants,
-				(SELECT group_concat(source_key || ':' || amount || ':' || journal_line_id, ',' ORDER BY source_key) FROM bank_import_rows) AS statementRows
+				(SELECT group_concat(source_key || ':' || amount || ':' || journal_line_id, ',' ORDER BY source_key) FROM bank_import_rows) AS statementRows,
+				(SELECT group_concat(id || ':' || changed_by || ':' || entity_id || ':' || COALESCE(before, '') || ':' || after, ',' ORDER BY id) FROM change_log) AS changes
 		`).get())
 		const before = fingerprint()
 		const cashSale = "(SELECT id FROM journal_entries WHERE memo = 'Cash sale')"
@@ -1147,6 +1155,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const balanced = (id, date, actor) => [directEntry(id, date, 0, actor), directLine(id + 'a', id, 1, 'cash', 100), directLine(id + 'b', id, 2, 'capital', -100)]
 		const directLine = (id, entry, number, accountId, amount) => `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES ('${id}', '${entry}', ${number}, '${accountId}', ${amount})`
 		const codedLine = (memo) => `(SELECT line.id FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id WHERE entry.memo = '${memo}' AND line.account_id = 'supplies')`
+		const directChange = (actor, entityType = 'contact') => `INSERT INTO change_log (changed_at, changed_by, entity_type, entity_id, action, before, after) SELECT '2026-03-10T00:00:00.000Z', ${actor}, '${entityType}', id, 'update', '{"name":null}', '{"name":"Direct"}' FROM contacts LIMIT 1`
+		const directBookkeeper = `INSERT INTO access_grants (id, name, kind, role, token_hash, granted_at, granted_by) VALUES ('direct-bookkeeper', 'Direct bookkeeper', 'agent', 'bookkeeper', 'direct-hash', '2026-03-10T00:00:00.000Z', 'root')`
 		const directRecode = (memo, previous, actor = "'root'") => `INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by) VALUES (${codedLine(memo)}, 'project', ${previous}, 'Studio', '2026-03-10T00:00:00.000Z', ${actor})`
 		const attempts = [
 			['Change the amount of a posted line', `UPDATE journal_lines SET amount = amount * 2 WHERE entry_id = ${cashSale}`, /Posted Journal Lines are read-only/],
@@ -1184,6 +1194,12 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			['Delete the access records', 'DELETE FROM access_grants', /access_grant_fixed/],
 			['Change the amount of a statement row', `UPDATE bank_import_rows SET amount = '1'`, /bank_import_fixed/],
 			['Delete the statement rows', 'DELETE FROM bank_import_rows', /bank_import_fixed/],
+			['Change who made a change to a Contact', `UPDATE change_log SET changed_by = 'root' WHERE entity_type = 'contact'`, /change_log_fixed/],
+			['Change the old values of a change to the Books settings', `UPDATE change_log SET before = '{}' WHERE entity_type = 'books'`, /change_log_fixed/],
+			['Delete the change records', 'DELETE FROM change_log', /change_log_fixed/],
+			['Record a change as a grant with no access', directChange('(SELECT id FROM access_grants WHERE revoked_at IS NOT NULL)'), /change_actor_invalid/],
+			['Record a change to a Contact as a viewer', directChange("(SELECT id FROM access_grants WHERE role = 'viewer')"), /change_actor_invalid/],
+			['Record a change to the Books settings as a bookkeeper', [directBookkeeper, directChange("'direct-bookkeeper'", 'books')].join('; '), /change_actor_invalid/],
 			['Link a statement row to a line with another amount', `INSERT INTO bank_import_rows (source_key, account_id, bank_date, description, amount, file_fingerprint, row_number, journal_entry_id, journal_line_id, linked_by) SELECT 'direct', line.account_id, '2026-03-01', 'Direct', '1', 'direct', 2, line.entry_id, line.id, 'root' FROM journal_lines AS line WHERE line.entry_id = ${cashSale} AND line.line_number = 1`, /bank_import_line_unavailable/],
 			['Replace an issued Invoice with a draft', `INSERT OR REPLACE INTO invoices (id, contact_id, number, issue_date, currency, currency_scale) SELECT id, contact_id, number, issue_date, currency, currency_scale FROM invoices WHERE status = 'issued' LIMIT 1`, /invoice_is_issued/],
 			['Replace an approved Bill with a draft', `INSERT OR REPLACE INTO bills (id, contact_id, number, bill_date, currency, currency_scale) SELECT id, contact_id, number, bill_date, currency, currency_scale FROM bills WHERE status = 'approved' LIMIT 1`, /bill_is_approved/],
@@ -1207,6 +1223,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		// The same statements pass on a balanced entry in the open period, so the guards are the cause of each refusal.
 		database.exec('BEGIN')
 		database.exec([...balanced('direct-3', '2026-03-01'), directPost('direct-3')].join('; '))
+		database.exec('ROLLBACK')
+		// A change record of a grant with access is accepted, so the grant is the cause of each refusal above.
+		database.exec('BEGIN')
+		database.exec([directBookkeeper, directChange("'direct-bookkeeper'")].join('; '))
 		database.exec('ROLLBACK')
 		// A change record of a grant that posts, in the open period, sets the coding of the posted line.
 		database.exec('BEGIN')
@@ -1237,31 +1257,73 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		})
 		assert.equal(login.status, 303)
 		const cookie = login.headers.get('set-cookie').split(';')[0]
-		const ledger = await fetch(url + '/ledger?accountId=cash&entryId=' + postedReceipt.journalEntryId, {
-			headers: { Cookie: cookie },
-		})
-		assert.equal(ledger.status, 200)
-		const html = await ledger.text()
-		assert.match(html, /Reference Books/)
-		assert.match(html, /Checking/)
-		assert.match(html, /Customer Balances/)
-		assert.match(html, /Receipt, invoice 1/)
-		assert.match(html, /128\.00/)
-		assert.match(html, /Closed through <time datetime="2026-01-31">/)
-		assert.match(html, /posted by Owner token of the deployment/)
-		assert.match(html, /Statement row 2, 2026-01-20/)
+		// The browser app opens only with a session, and its page loads scripts from this origin only.
+		const page = await fetch(url + '/ledger/contacts', { headers: { Cookie: cookie } })
+		assert.equal(page.status, 200)
+		assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
+		const html = await page.text()
+		assert.match(html, /<div id="root">/)
+		const script = html.match(/src="(\/ledger\/assets\/[^"]+\.js)"/)?.[1]
+		assert.ok(script, 'The app page names its script.')
+		// Its scripts hold no data of the Books, so they need no session.
+		assert.equal((await fetch(url + script)).status, 200)
+		assert.equal((await fetch(url + '/ledger/api/config')).status, 401)
+		const read = async (path) => {
+			const response = await fetch(url + '/ledger/api/' + path, { headers: { Cookie: cookie } })
+			assert.equal(response.status, 200, path)
+			return response.json()
+		}
+		const config = await read('config')
+		assert.equal(config.books.name, 'Reference Books')
+		assert.equal(config.closedThrough, '2026-01-31')
+		assert.equal(config.viewer, null)
+		assert.ok(config.accounts.some(({ name }) => name === 'Checking'))
+		// The rows of an account view carry the amounts on the account and its balance after each entry.
+		const cash = await read('entries?account=cash')
+		const receiptRow = cash.rows.find(({ id }) => id === postedReceipt.journalEntryId)
+		assert.equal(receiptRow.memo, 'Receipt, invoice 1')
+		assert.equal(receiptRow.debit, '12800')
+		const cashLedger = await viewer.call('get_account_ledger', { accountId: 'cash', limit: 500 })
+		assert.equal(cash.rows[0].balance, cashLedger.closingBalance)
+		const summary = await read('summary?account=cash')
+		assert.equal(summary.count, cash.rows.length)
+		assert.equal(summary.closingBalance, cashLedger.closingBalance)
+		// A page and its cursor give each entry once, newest first.
+		const first = await read('entries?limit=5')
+		const second = await read('entries?limit=5&cursor=' + encodeURIComponent(first.nextCursor))
+		assert.equal(new Set([...first.rows, ...second.rows].map(({ id }) => id)).size, 10)
+		assert.ok(first.rows[4].postingDate >= second.rows[0].postingDate)
+		assert.equal((await fetch(url + '/ledger/api/entries?account=cash&cursor=' + encodeURIComponent(first.nextCursor), { headers: { Cookie: cookie } })).status, 400)
+		assert.ok((await read('entries?q=' + encodeURIComponent('Receipt, invoice 1'))).rows.some(({ id }) => id === postedReceipt.journalEntryId))
+		const entry = await read('entries/' + postedReceipt.journalEntryId)
+		assert.equal(entry.postedBy.name, 'Owner token of the deployment')
+		assert.ok(entry.lines.some(({ accountName }) => accountName === 'Customer Balances'))
+		assert.deepEqual([entry.statementRows[0].rowNumber, entry.statementRows[0].bankDate], [2, '2026-01-20'])
+		const invoices = await read('invoices')
+		assert.ok(invoices.rows.length > 0)
+		assert.equal((await read('invoices/' + invoices.rows[0].id)).number, invoices.rows[0].number)
+		const contacts = await read('contacts')
+		assert.ok((await read('contacts/' + contacts.rows[0].id)).name)
+		// The detail of a document and of a Contact carries each change and its grant.
+		assert.deepEqual((await read('invoices/' + invoice.id)).changes.map(({ action, after, changedBy }) => [action, after.status ?? null, changedBy.name]),
+			[['create', null, 'Owner token of the deployment'], ['update', 'issued', 'Owner token of the deployment']])
+		assert.deepEqual((await read('contacts/' + contact.id)).changes.map(({ action }) => action), ['create', 'update'])
+		assert.ok((await read('changes?entityType=books&limit=2')).changes.every(({ entityType }) => entityType === 'books'))
+		assert.equal((await fetch(url + '/ledger/api/changes?entityType=journal', { headers: { Cookie: cookie } })).status, 400)
+		assert.ok(Array.isArray((await read('bills')).rows))
 		// The token of a grant also opens the read-only Ledger. A revoked token does not.
 		const tokenLogin = (token) => fetch(url + '/ledger/login', {
 			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token }),
 		})
 		const viewerLogin = await tokenLogin(access.viewer.token)
 		assert.equal(viewerLogin.status, 303)
-		const viewerPage = await fetch(url + '/ledger', { headers: { Cookie: viewerLogin.headers.get('set-cookie').split(';')[0] } })
-		assert.match(await viewerPage.text(), /Reference Books/)
+		const viewerConfig = await fetch(url + '/ledger/api/config', { headers: { Cookie: viewerLogin.headers.get('set-cookie').split(';')[0] } })
+		assert.equal((await viewerConfig.json()).viewer, 'Sam Okafor')
 		assert.equal((await tokenLogin(access.bookkeeper.token)).status, 401)
 		// The browser has no route that writes to the Ledger.
 		for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
 			assert.equal((await fetch(url + '/ledger', { method, headers: { Cookie: cookie } })).status, 405)
+			assert.equal((await fetch(url + '/ledger/api/entries', { method, headers: { Cookie: cookie } })).status, 405)
 		}
 		assert.equal((await fetch(url + '/mcp', { method: 'POST', headers: { Cookie: cookie } })).status, 401)
 	})
@@ -1388,6 +1450,106 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		])
 		assert.equal(failed.scenario.checks[0].expected, '1999')
 		assert.equal((await viewer.call('list_accounting_scenarios')).scenarios[0].revision, 2)
+	})
+
+	await t.test('Each change outside the Journal records its grant, its time, and what changed', async () => {
+		const clerk = await connect((await call('grant_access', { name: 'Front desk', kind: 'person', role: 'bookkeeper' })).token)
+		const clerkId = (await clerk.call('get_my_access')).id
+		const started = new Date().toISOString()
+		const summary = (changes) => changes.map(({ action, changedBy, before, after }) => [action, changedBy.id, before, after])
+
+		// A Contact: the tax ID shows only that it is stored, never the number or its last digits.
+		const supplier = await clerk.call('save_contact', { name: 'Courier Co', email: 'ops@courier.example' })
+		const changed = await clerk.call('save_contact', {
+			id: supplier.id, revision: supplier.revision, name: 'Courier Company', email: 'ops@courier.example',
+			tax: { registrationNumber: '555443333' },
+		})
+		await clerk.refused('save_contact', { id: supplier.id, revision: supplier.revision, name: 'Stale' }, /changed/)
+		const contactHistory = (await viewer.call('get_contact', { contactId: supplier.id })).changes
+		assert.equal(changed.maskedTaxId, '••••3333')
+		assert.deepEqual(summary(contactHistory), [
+			['create', clerkId, null, {
+				billingAddress: null, businessName: null, email: 'ops@courier.example', name: 'Courier Co', phone: null,
+				revision: 1, tax: null, taxId: null,
+			}],
+			['update', clerkId, { name: 'Courier Co', revision: 1, tax: null, taxId: null }, { name: 'Courier Company', revision: 2, tax: {}, taxId: 'encrypted' }],
+		])
+		assert.ok(contactHistory.every(({ changedAt }) => changedAt >= started))
+		assert.equal(JSON.stringify(contactHistory).includes('3333'), false)
+
+		// A draft Invoice and its edit.
+		const lines = [{ description: 'Delivery', revenueAccountId: 'sales', unitPrice: '5000' }]
+		const draft = await clerk.call('save_invoice', { contactId: supplier.id, number: 'INV-LOG', issueDate: '2026-04-02', lines })
+		await clerk.call('save_invoice', {
+			id: draft.id, revision: draft.revision, contactId: supplier.id, number: 'INV-LOG', issueDate: '2026-04-02',
+			dueDate: '2026-05-02', lines: [{ ...lines[0], id: draft.lines[0].id, unitPrice: '5500' }],
+		})
+		const invoiceHistory = (await viewer.call('get_invoice', { invoiceId: draft.id })).changes
+		assert.deepEqual(invoiceHistory.map(({ action, changedBy }) => [action, changedBy.name]), [['create', 'Front desk'], ['update', 'Front desk']])
+		assert.deepEqual(Object.keys(invoiceHistory[1].after).sort(), ['dueDate', 'lines', 'revision'])
+		assert.deepEqual([invoiceHistory[1].before.dueDate, invoiceHistory[1].after.dueDate], [null, '2026-05-02'])
+		assert.deepEqual([invoiceHistory[1].before.lines[0].unitPrice, invoiceHistory[1].after.lines[0].unitPrice], ['5000', '5500'])
+
+		// A draft Bill and its edit.
+		const bill = await clerk.call('save_bill', {
+			contactId: supplier.id, number: 'C-1', billDate: '2026-04-02', lines: [{ description: 'Courier', accountId: 'supplies', unitPrice: '900', coding }],
+		})
+		await clerk.call('save_bill', {
+			id: bill.id, revision: bill.revision, contactId: supplier.id, number: 'C-1A', billDate: '2026-04-02',
+			lines: [{ id: bill.lines[0].id, description: 'Courier', accountId: 'supplies', unitPrice: '900', coding }],
+		})
+		assert.deepEqual(summary((await viewer.call('get_bill', { billId: bill.id })).changes).at(-1),
+			['update', clerkId, { number: 'C-1', revision: 1 }, { number: 'C-1A', revision: 2 }])
+
+		// The issue and the void of a document are changes too. The Journal Entry of each also names its grant.
+		const issueChange = (await call('get_invoice', { invoiceId: invoice.id })).changes.at(-1)
+		assert.deepEqual([issueChange.before.status, issueChange.after.status, issueChange.after.journalEntryId], ['draft', 'issued', invoice.journalEntryId])
+		const voids = (await viewer.call('list_changes', { entityType: 'invoice', limit: 100 })).changes.filter(({ after }) => after.status === 'void')
+		assert.ok(voids.length > 0)
+
+		// The settings and the chart: the record holds what changed, not the whole configuration.
+		await clerk.refused('configure_books', { name: 'Clerk Books' }, /needs the role accountant/)
+		const configured = await accountant.call('configure_books', {
+			fiscalYearStartMonth: 4,
+			accounts: [account('courier', 'Courier Expense', 'expense', 'debit')],
+			dimensions: [{ id: 'project', name: 'Project', values: ['Courier'] }],
+			requiredCoding: [...(await viewer.call('get_books_config')).requiredCoding, { accountId: 'courier', dimensionId: 'project' }],
+		})
+		assert.equal(configured.books.fiscalYearStartMonth, 4)
+		const settings = (await viewer.call('list_changes', { entityType: 'books', grantId: access.accountant.grant.id })).changes
+		assert.equal(settings.length, 1)
+		assert.deepEqual([settings[0].action, settings[0].entityId], ['configure', 'books'])
+		assert.deepEqual(settings[0].before, {
+			accounts: { courier: null },
+			dimensions: { project: { id: 'project', name: 'Project', values: ['Office', 'Studio'] } },
+			fiscalYearStartMonth: 1,
+			requiredCoding: [],
+		})
+		assert.deepEqual(settings[0].after, {
+			accounts: { courier: { classification: 'expense', description: null, id: 'courier', name: 'Courier Expense', normalBalance: 'debit' } },
+			dimensions: { project: { id: 'project', name: 'Project', values: ['Courier', 'Office', 'Studio'] } },
+			fiscalYearStartMonth: 4,
+			requiredCoding: [{ accountId: 'courier', dimensionId: 'project' }],
+		})
+		// A call that changes nothing records nothing.
+		await accountant.call('configure_books', { fiscalYearStartMonth: 4 })
+		assert.equal((await viewer.call('list_changes', { entityType: 'books', grantId: access.accountant.grant.id })).changes.length, 1)
+		await accountant.call('configure_books', { fiscalYearStartMonth: 1 })
+
+		// Each save of a scenario keeps its earlier checks.
+		const scenario = (await viewer.call('list_changes', { entityType: 'accounting_scenario', entityId: 'reference-receipt-and-month' })).changes
+		assert.deepEqual(scenario.map(({ action, changedBy }) => [action, changedBy.id]), [['update', access.accountant.grant.id], ['create', access.accountant.grant.id]])
+		assert.deepEqual([scenario[0].before.checks[0].expected, scenario[0].after.checks[0].expected], ['2000', '1999'])
+
+		// The records of one grant, a page at a time, latest first.
+		const first = await viewer.call('list_changes', { grantId: clerkId, limit: 3 })
+		const second = await viewer.call('list_changes', { grantId: clerkId, limit: 3, cursor: first.nextCursor })
+		assert.deepEqual([...first.changes, ...second.changes].map(({ entityType, action }) => [entityType, action]), [
+			['bill', 'update'], ['bill', 'create'], ['invoice', 'update'], ['invoice', 'create'], ['contact', 'update'], ['contact', 'create'],
+		])
+		assert.equal(second.nextCursor, null)
+		await viewer.refused('list_changes', { grantId: access.accountant.grant.id, cursor: first.nextCursor }, /cursor is invalid/)
+		assert.deepEqual((await viewer.call('list_changes', { grantId: clerkId, from: '2000-01-01', to: '2000-12-31' })).changes, [])
 	})
 
 })

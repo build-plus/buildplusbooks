@@ -1,0 +1,89 @@
+@import 'tailwindcss';
+
+/*
+ * Black on white, with gray for what is secondary. The active cell, the
+ * focus, and the selected row are black, so the eye finds them first.
+ */
+@theme {
+	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+	--font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
+
+	--color-background: #f7f7f6;
+	--color-foreground: #0a0a0a;
+	--color-card: #ffffff;
+	--color-muted: #f4f4f3;
+	--color-muted-foreground: #6b6b6b;
+	--color-border: #e6e6e4;
+	--color-strong-border: #cfcfcc;
+	--color-input: #d6d6d3;
+	--color-ring: #0a0a0a;
+	--color-accent: #efefed;
+	--color-selection: #ececea;
+	--color-range: #eaeae7;
+	--color-destructive: #b42318;
+
+	--animate-fade-in: fade-in 120ms ease-out;
+	@keyframes fade-in {
+		from {
+			opacity: 0;
+		}
+		to {
+			opacity: 1;
+		}
+	}
+}
+
+@layer base {
+	html,
+	body,
+	#root {
+		height: 100%;
+	}
+	body {
+		@apply bg-background text-foreground font-sans antialiased;
+		font-size: 14px;
+		line-height: 1.45;
+		font-feature-settings: 'cv11', 'ss01';
+	}
+	*,
+	::before,
+	::after {
+		border-color: var(--color-border);
+	}
+	:focus-visible {
+		outline: 2px solid var(--color-ring);
+		outline-offset: 1px;
+	}
+	button {
+		cursor: pointer;
+	}
+	button:disabled {
+		cursor: default;
+	}
+}
+
+@utility tabular {
+	font-variant-numeric: tabular-nums;
+}
+
+/* A thin scrollbar that stays out of the way of the rows. */
+@utility scroll-thin {
+	scrollbar-width: thin;
+	scrollbar-color: #cfcfcc transparent;
+}
+
+/* A list row shows its wide columns only when the list has room for them. */
+.list-row {
+	grid-template-columns: var(--narrow);
+}
+.list-wide {
+	display: none;
+}
+@container (min-width: 62rem) {
+	.list-row {
+		grid-template-columns: var(--wide);
+	}
+	.list-wide {
+		display: block;
+	}
+}

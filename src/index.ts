@@ -72,7 +72,10 @@ import {
 	reopenPeriodSchema,
 } from './close'
 import { importBankCsv, importBankCsvSchema } from './csv'
+import { changesOf, listChanges, listChangesSchema } from './changes'
 import {
+	getContact,
+	getContactSchema,
 	getInvoice,
 	getInvoiceSchema,
 	issueInvoice,
@@ -93,7 +96,24 @@ import {
 	runAccountingScenario, runAccountingScenarioSchema,
 	upsertAccountingScenario, upsertAccountingScenarioSchema,
 } from './scenarios'
-import { renderLedger, renderLogin } from './views'
+import {
+	changesQuerySchema,
+	ledgerQuerySchema,
+	listQuerySchema,
+	queryOf,
+	readBill,
+	readBills,
+	readConfig,
+	readContact,
+	readContacts,
+	readEntry,
+	readInvoice,
+	readInvoices,
+	readLedgerPage,
+	readLedgerSummary,
+} from './browser'
+import { RELEASES, VERSION } from './version'
+import { renderLogin } from './views'
 import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
 
 const agentInstructions = [
@@ -102,10 +122,13 @@ const agentInstructions = [
 	'Correct a posted entry with reverse_journal_entry. No tool deletes a posted entry or edits its accounts, amounts, dates, or sources. recode_journal_entry changes its coding and records each change.',
 	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
 	'The Worker serves the full agent skill at /skill.md.',
+	`This deployment runs version ${VERSION}. get_books_config returns it with the address of the latest published release; when a later release exists, tell the owner of the Books.`,
 ].join(' ')
 
 interface Env {
 	DB: D1Database
+	/** The built browser app: its page and its scripts and styles under /ledger/assets. */
+	ASSETS?: Fetcher
 	LEDGER_AGENT_TOKEN?: string
 	LEDGER_VIEW_TOKEN?: string
 	LEDGER_TAX_KEY?: string
@@ -163,17 +186,20 @@ async function signSession(session: string, expiration: string, secret: string) 
 
 /**
  * A browser session names the view token or a grant. The owner token signs
- * it. A session of a grant ends when the grant is revoked.
+ * it. A session of a grant ends when the grant is revoked. The result names
+ * who opened the session: null for the view token, else the grant.
  */
-async function canView(request: Request, env: Env) {
+async function browserSession(request: Request, env: Env): Promise<{ viewer: string | null } | null> {
 	const cookie = request.headers.get('cookie')?.split(';')
 		.map((part) => part.trim())
 		.find((part) => part.startsWith(browserCookie + '='))
 	const match = cookie?.slice(browserCookie.length + 1).match(/^([a-z0-9-]{1,64})\.(\d{10,12})\.([a-f0-9]{64})$/)
-	if (!env.LEDGER_AGENT_TOKEN || !match || Number(match[2]) <= Math.floor(Date.now() / 1000)) return false
+	if (!env.LEDGER_AGENT_TOKEN || !match || Number(match[2]) <= Math.floor(Date.now() / 1000)) return null
 	const secret = sessionSecret(match[1], env)
-	if (!secret || !equal(match[3], await signSession(match[1], match[2], secret))) return false
-	return match[1] === viewTokenSession || Boolean(await actorOfGrant(env.DB, match[1]))
+	if (!secret || !equal(match[3], await signSession(match[1], match[2], secret))) return null
+	if (match[1] === viewTokenSession) return { viewer: null }
+	const grant = await actorOfGrant(env.DB, match[1])
+	return grant ? { viewer: grant.name } : null
 }
 
 /** The secret that signs a session. A session of the view token ends when either token changes. */
@@ -217,15 +243,33 @@ async function boundedText(request: Request, maxSize: number) {
 	}
 }
 
+const securityHeaders = {
+	'Cache-Control': 'no-store',
+	'X-Content-Type-Options': 'nosniff',
+	'Referrer-Policy': 'same-origin',
+}
+
 function html(content: string, status = 200) {
 	return new Response(content, {
 		status,
 		headers: {
+			...securityHeaders,
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-			'Cache-Control': 'no-store',
-			'X-Content-Type-Options': 'nosniff',
-			'Referrer-Policy': 'same-origin',
+		},
+	})
+}
+
+/** The page of the browser app. Its scripts and styles come from this origin, and it reads only /ledger/api. */
+async function appPage(url: URL, env: Env) {
+	const page = env.ASSETS && await env.ASSETS.fetch(new Request(new URL('/', url)))
+	if (!page?.ok) return html(renderLogin({ error: 'This Worker has no browser app. Run npm run build:web and deploy again.' }), 503)
+	return new Response(page.body, {
+		headers: {
+			...securityHeaders,
+			'Content-Type': 'text/html; charset=utf-8',
+			// The app reads the Books from this origin, and the latest release from GitHub to tell of a newer version.
+			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		},
 	})
 }
@@ -250,7 +294,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	}
 	const actor: Actor = found
 
-	const server = new McpServer({ name: 'build-plus-books', version: '0.1.0' }, { instructions: agentInstructions })
+	const server = new McpServer({ name: 'build-plus-books', version: VERSION }, { instructions: agentInstructions })
 	/** Registers a tool for the roles from `minimum` up. Each call runs as the actor of the token. */
 	function tool<Args>(
 		minimum: Role,
@@ -282,7 +326,11 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	const db = env.DB
 	const none = z.object({})
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
-	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions.', none, () => getBooksConfig(db))
+	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions, and the version of this deployment.', none, async () => ({
+		...await getBooksConfig(db),
+		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
+		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
+	}))
 	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, and postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change). Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
 	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => {
 		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
@@ -304,8 +352,13 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
 	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))
 	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
+	tool('viewer', 'get_contact', 'Read a Contact with each change to it and who made the change. The tax ID stays masked.', getContactSchema, async (args) => ({
+		...await getContact(db, args.contactId), changes: await changesOf(db, 'contact', args.contactId),
+	}))
 	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings.', saveInvoiceSchema, (args) => saveInvoice(db, args))
-	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, and each payment, credit, and write-off.', getInvoiceSchema, (args) => getInvoice(db, args.invoiceId))
+	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, each payment, credit, and write-off, and each change to it and who made the change.', getInvoiceSchema, async (args) => ({
+		...await getInvoice(db, args.invoiceId), changes: await changesOf(db, 'invoice', args.invoiceId),
+	}))
 	tool('viewer', 'list_invoices', 'Find Invoices by status, Contact, or part of the number. Each row shows the total and the balance due.', listInvoicesSchema, (args) => listInvoices(db, args))
 	tool('bookkeeper', 'issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
 	tool('bookkeeper', 'void_invoice', 'Void an issued Invoice with no payments. Posts the reversal of its issue entry on postingDate and sets the status to void.', voidInvoiceSchema, (args) => voidInvoice(db, args))
@@ -314,7 +367,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'apply_customer_credit', 'Use the credit of a customer from an overpayment to lower the balance due of an Invoice.', applyCustomerCreditSchema, (args) => applyCustomerCredit(db, args))
 	tool('accountant', 'write_off_invoice', 'Write off part or all of the balance due of an Invoice to an Expense account, such as bad debt, with a reason.', writeOffInvoiceSchema, (args) => writeOffInvoice(db, args))
 	tool('bookkeeper', 'save_bill', 'Save a draft supplier Bill. Each line names an Expense or Asset account.', saveBillSchema, (args) => saveBill(db, args))
-	tool('viewer', 'get_bill', 'Read a supplier Bill, its posting links, its balance due, and each payment.', getBillSchema, (args) => getBill(db, args.billId))
+	tool('viewer', 'get_bill', 'Read a supplier Bill, its posting links, its balance due, each payment, and each change to it and who made the change.', getBillSchema, async (args) => ({
+		...await getBill(db, args.billId), changes: await changesOf(db, 'bill', args.billId),
+	}))
 	tool('viewer', 'list_bills', 'Find Bills by status, Contact, or part of the number. Each row shows the total and the balance due.', listBillsSchema, (args) => listBills(db, args))
 	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
 	tool('bookkeeper', 'void_bill', 'Void an approved Bill with no payments. Posts the reversal of its approval entry on postingDate.', voidBillSchema, (args) => voidBill(db, args))
@@ -328,6 +383,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		}
 		return importBankCsv(db, args)
 	}, false)
+	tool('viewer', 'list_changes', 'List the change records of Contacts, Invoices, Bills, the Books settings and chart, and accounting scenarios, latest first. Each record names the grant, the time, the action, and the old and new values of the fields that changed. Filter by entityType, entityId, grantId, and an inclusive UTC date range. Use the returned cursor for the next page. Postings are in the Journal.', listChangesSchema, (args) => listChanges(db, args))
 	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing.', closeStatusSchema, (args) => getCloseStatus(db, args))
 	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true.', closePeriodSchema, (args) => closePeriod(db, args))
 	tool('accountant', 'reopen_period', 'Reopen the latest closed period with a reason. The close record stays for review.', reopenPeriodSchema, (args) => reopenPeriod(db, args))
@@ -355,6 +411,34 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	return new Response(response.body, { status: response.status, headers })
 }
 
+/** The JSON reads of the browser app. Each one needs a browser session, and none writes. */
+async function serveApi(url: URL, env: Env, viewer: string | null) {
+	const db = env.DB
+	const path = url.pathname.slice('/ledger/api/'.length).split('/').map(decodeURIComponent)
+	const query = queryOf(url)
+	const parse = <Schema extends z.ZodType>(schema: Schema) => {
+		const parsed = schema.safeParse(query)
+		if (!parsed.success) throw new LedgerError('Choose valid filters: ' + parsed.error.issues.map((issue) => issue.message).join(' '), 400)
+		return parsed.data as z.infer<Schema>
+	}
+	const [resource, id, ...rest] = path
+	if (rest.length) return jsonError('Not found.', 404)
+	let body: unknown
+	if (resource === 'config' && !id) body = await readConfig(db, viewer)
+	else if (resource === 'entries' && !id) body = await readLedgerPage(db, parse(ledgerQuerySchema))
+	else if (resource === 'summary' && !id) body = await readLedgerSummary(db, parse(ledgerQuerySchema))
+	else if (resource === 'entries' && id) body = await readEntry(db, id)
+	else if (resource === 'invoices') body = id ? await readInvoice(db, id) : await readInvoices(db, parse(listQuerySchema))
+	else if (resource === 'bills') body = id ? await readBill(db, id) : await readBills(db, parse(listQuerySchema))
+	else if (resource === 'contacts') body = id ? await readContact(db, id) : await readContacts(db, parse(listQuerySchema))
+	else if (resource === 'changes' && !id) body = await listChanges(db, parse(changesQuerySchema))
+	else return jsonError('Not found.', 404)
+	return Response.json(body, { headers: securityHeaders })
+}
+
+/** The pages of the browser app. Each one opens the same app, which reads the path. */
+const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?)?\/?$/
+
 async function serveBrowser(request: Request, url: URL, env: Env) {
 	if (request.method === 'POST' && url.pathname === '/ledger/login') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
@@ -374,29 +458,13 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 		return redirect('/ledger', sessionCookie('', 0, url))
 	}
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
-	if (!await canView(request, env)) return html(renderLogin({}))
-	const selection = listJournalEntriesSchema.safeParse({
-		accountId: url.searchParams.get('accountId') || undefined,
-		from: url.searchParams.get('from') || undefined,
-		to: url.searchParams.get('to') || undefined,
-		cursor: url.searchParams.get('cursor') || undefined,
-		limit: 25,
-	})
-	const config = await getBooksConfig(env.DB)
-	if (!selection.success) {
-		return html(renderLedger({ config, page: { entries: [], nextCursor: null }, error: 'Choose a valid date range or return to the Journal tab.' }), 400)
+	const session = await browserSession(request, env)
+	if (url.pathname.startsWith('/ledger/api/')) {
+		if (!session) return jsonError('Sign in to read the Ledger.', 401)
+		return serveApi(url, env, session.viewer)
 	}
-	const entryId = getJournalEntrySchema.safeParse({ entryId: url.searchParams.get('entryId') })
-	try {
-		const [page, selectedEntry] = await Promise.all([
-			listJournalEntries(env.DB, selection.data),
-			entryId.success ? getJournalEntry(env.DB, entryId.data.entryId) : undefined,
-		])
-		return html(renderLedger({ config, page, selectedEntry, ...selection.data }))
-	} catch (error) {
-		if (!(error instanceof LedgerError)) throw error
-		return html(renderLedger({ config, page: { entries: [], nextCursor: null }, error: error.message, ...selection.data }), error.status)
-	}
+	if (!session) return html(renderLogin({}))
+	return appPage(url, env)
 }
 
 export default {
@@ -404,7 +472,13 @@ export default {
 		const url = new URL(request.url)
 		try {
 			if (url.pathname === '/mcp') return await serveMcp(request, url, env)
-			if (['/ledger', '/ledger/login', '/ledger/logout'].includes(url.pathname)) {
+			// The scripts and styles of the browser app hold no data of the Books, so they need no session.
+			if (url.pathname.startsWith('/ledger/assets/') && env.ASSETS) {
+				if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)
+				return await env.ASSETS.fetch(request)
+			}
+			if (appPaths.test(url.pathname) || ['/ledger/login', '/ledger/logout'].includes(url.pathname)
+				|| url.pathname.startsWith('/ledger/api/')) {
 				return await serveBrowser(request, url, env)
 			}
 			if (request.method === 'GET' && url.pathname === '/favicon.ico') return new Response(null, { status: 204 })

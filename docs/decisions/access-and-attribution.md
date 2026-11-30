@@ -33,5 +33,42 @@ a lower role, and a grant or revoke by a grant that is not an owner.
 
 A person and the agent of that person have separate grants, so an entry
 shows which one posted it. The grant does not link an agent to its person.
-The name carries that link. Contact and draft changes record no grant. Their
-postings do.
+The name carries that link.
+
+## Changes outside the Journal
+
+A posting records its grant on the Journal Entry. The other writes record
+their grant in the change log: a Contact, a draft Invoice or Bill, the issue,
+approval, and void of a document, the Books settings and chart, and an
+accounting scenario. Each change record has the grant, the time, the record,
+the action (create, update, or configure), and the old and new values of each
+field that changed. A new record has only new values. A configure_books record
+holds the settings that changed, the accounts and dimensions that are new or
+changed, and the required coding rules that go and come. A call that changes
+nothing records nothing.
+[Change log](../../src/changes.ts)
+[Change log table](../../migrations/0002_change_log.sql)
+
+The Worker writes the change record in the same D1 batch as the change, so
+neither lands without the other. A save names the revision it read, and the
+revision triggers refuse a save over a later revision, so the old values in the
+record are the values the save replaced. configure_books has no revision. Its
+change record compares the settings with those the Worker read and stops the
+batch when they differ. Triggers on accounting_scenarios write their records
+in the database.
+
+A change record is permanent. The database refuses its update and its delete,
+and refuses a record whose grant has no access or a lower role: a bookkeeper
+for Contacts, Invoices, and Bills, and an accountant for the settings and the
+scenarios.
+
+The log never holds an encrypted value. The tax ID of a Contact shows as
+`encrypted` or null, and a change record names it each time a save stores a
+new number.
+
+`list_changes` reads the log by record, grant, and day for each role. The
+`get_contact`, `get_invoice`, and `get_bill` tools and the browser Ledger show
+the changes of each record.
+
+The log records writes, not reads. It is not hash-chained or signed: an
+operator with direct access to the D1 database can drop the triggers.

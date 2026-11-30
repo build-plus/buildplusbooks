@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { currentActor } from "./actor";
+import { booksEntityId, changeStatement, diff, diffByKey, isEmpty } from "./changes";
 
 export class LedgerError extends Error {
   constructor(message: string, public readonly status = 400) {
@@ -205,36 +206,46 @@ export async function getClosedThrough(db: D1Database) {
   return row?.closedThrough ?? null;
 }
 
-export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
-  const snapshot = await db.prepare(`
-    SELECT
-      (${booksJson}) AS books,
-      (SELECT json_group_array(json_object(
-        'id', id, 'name', name, 'normalBalance', normal_balance,
-        'classification', classification, 'description', description
-      )) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id)) AS accounts,
-      (SELECT json_group_array(json_object(
-        'id', dimension.id, 'name', dimension.name, 'values', json(
-          (SELECT json_group_array(value) FROM (
-            SELECT value FROM dimension_values WHERE dimension_id = dimension.id ORDER BY value
-          ))
-        )
-      )) FROM (SELECT * FROM dimensions ORDER BY name COLLATE NOCASE, id) AS dimension) AS dimensions,
-      (SELECT json_group_array(json_object('accountId', account_id, 'dimensionId', dimension_id))
-       FROM account_required_dimensions) AS requiredCoding,
-      (${closedThroughSelect}) AS closedThrough
-  `).first<{
-    books: string | null; accounts: string; dimensions: string; requiredCoding: string; closedThrough: string | null;
-  }>();
+/**
+ * The settings and chart of the Books as one JSON text. configureBooks
+ * compares it inside its batch, so the same state gives the same text.
+ */
+const configJson = `
+  SELECT json_object(
+    'books', json((${booksJson})),
+    'accounts', json((SELECT json_group_array(json_object(
+      'id', id, 'name', name, 'normalBalance', normal_balance,
+      'classification', classification, 'description', description
+    )) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
+    'dimensions', json((SELECT json_group_array(json_object(
+      'id', dimension.id, 'name', dimension.name, 'values', json(
+        (SELECT json_group_array(value) FROM (
+          SELECT value FROM dimension_values WHERE dimension_id = dimension.id ORDER BY value
+        ))
+      )
+    )) FROM (SELECT * FROM dimensions ORDER BY name COLLATE NOCASE, id) AS dimension)),
+    'requiredCoding', json((SELECT json_group_array(json_object('accountId', account_id, 'dimensionId', dimension_id))
+      FROM (SELECT * FROM account_required_dimensions ORDER BY account_id, dimension_id)))
+  )
+`;
 
+async function readBooksConfig(db: D1Database) {
+  const snapshot = await db.prepare(`SELECT (${configJson}) AS config, (${closedThroughSelect}) AS closedThrough`)
+    .first<{ config: string; closedThrough: string | null }>();
   if (!snapshot) throw new Error("The Books configuration query returned no data.");
-  return {
-    books: snapshot.books === null ? null : booksSchema.parse(JSON.parse(snapshot.books)),
+  const config = JSON.parse(snapshot.config);
+  const parsed: BooksConfig = {
+    books: config.books === null ? null : booksSchema.parse(config.books),
     closedThrough: snapshot.closedThrough,
-    accounts: z.array(accountSchema).parse(JSON.parse(snapshot.accounts)),
-    dimensions: z.array(dimensionSchema.extend({ values: z.array(codingValue) })).parse(JSON.parse(snapshot.dimensions)),
-    requiredCoding: z.array(codingRuleSchema).parse(JSON.parse(snapshot.requiredCoding)),
+    accounts: z.array(accountSchema).parse(config.accounts),
+    dimensions: z.array(dimensionSchema.extend({ values: z.array(codingValue) })).parse(config.dimensions),
+    requiredCoding: z.array(codingRuleSchema).parse(config.requiredCoding),
   };
+  return { raw: snapshot.config, config: parsed };
+}
+
+export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
+  return (await readBooksConfig(db)).config;
 }
 
 const knownDatabaseErrors = [
@@ -247,6 +258,8 @@ const knownDatabaseErrors = [
   ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
   ["books_account_class", "Use an Asset account for receivables and Liability accounts for tax payable, payables, and customer credits.", 400],
   ["journal_actor_invalid", "Your access cannot post to the Journal.", 403],
+  ["change_actor_invalid", "Your access cannot make this change.", 403],
+  ["change_has_after", "The Books settings changed while this call saved them. Read them again and retry.", 409],
   ["The Books currency and scale stay fixed", "The Books currency and scale stay fixed after the first posting.", 409],
   ["This Ledger Account class is in use", "This Ledger Account class is in use.", 409],
   ["Configure the Books before posting", "Configure the Books before posting.", 409],
@@ -282,7 +295,8 @@ function defaultCurrencyScale(currency: string) {
 
 export async function configureBooks(db: D1Database, input: BooksInput): Promise<BooksConfig> {
   const config = configureBooksSchema.parse(input);
-  const existing = await currentBooks(db);
+  const { raw, config: current } = await readBooksConfig(db);
+  const existing = current.books ?? undefined;
   const name = config.name ?? existing?.name;
   const currency = config.currency ?? existing?.currency;
   if (!name || !currency) throw new LedgerError("Set the Books name and currency first.");
@@ -330,6 +344,17 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
 
   const setting = <Value>(next: Value | undefined, current: Value | undefined, initial: Value) =>
     next !== undefined ? next : current !== undefined ? current : initial;
+  const books: Books = {
+    name, currency, currencyScale: scale,
+    receivableAccountId: setting(config.receivableAccountId, existing?.receivableAccountId, null),
+    taxPayableAccountId: setting(config.taxPayableAccountId, existing?.taxPayableAccountId, null),
+    payableAccountId: setting(config.payableAccountId, existing?.payableAccountId, null),
+    customerCreditAccountId: setting(config.customerCreditAccountId, existing?.customerCreditAccountId, null),
+    timeZone: setting(config.timeZone, existing?.timeZone, "UTC"),
+    fiscalYearStartMonth: setting(config.fiscalYearStartMonth, existing?.fiscalYearStartMonth, 1),
+    business: setting(config.business, existing?.business, {}),
+    postedCoding: setting(config.postedCoding, existing?.postedCoding, "open_periods"),
+  };
   statements.push(db.prepare(`
     INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
       payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding)
@@ -343,23 +368,66 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
       time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
       business = excluded.business, posted_coding = excluded.posted_coding
   `).bind(
-    name, currency, scale,
-    setting(config.receivableAccountId, existing?.receivableAccountId, null),
-    setting(config.taxPayableAccountId, existing?.taxPayableAccountId, null),
-    setting(config.payableAccountId, existing?.payableAccountId, null),
-    setting(config.customerCreditAccountId, existing?.customerCreditAccountId, null),
-    setting(config.timeZone, existing?.timeZone, "UTC"),
-    setting(config.fiscalYearStartMonth, existing?.fiscalYearStartMonth, 1),
-    JSON.stringify(setting(config.business, existing?.business, {})),
-    setting(config.postedCoding, existing?.postedCoding, "open_periods"),
+    books.name, books.currency, books.currencyScale, books.receivableAccountId, books.taxPayableAccountId,
+    books.payableAccountId, books.customerCreditAccountId, books.timeZone, books.fiscalYearStartMonth,
+    JSON.stringify(books.business), books.postedCoding,
   ));
 
+  const change = configChange(current, books, config);
+  // A call that changes nothing writes nothing and logs nothing.
+  if (!change) return current;
+  // The change record goes first: it compares the settings with those read above, so its `before` is exact.
+  statements.unshift(changeStatement(db, change, { sql: configJson, value: raw }));
   try {
     await db.batch(statements);
   } catch (error) {
     await databaseError(db, error);
   }
   return getBooksConfig(db);
+}
+
+/**
+ * The change record of a configure_books call: the old and new value of each
+ * setting that changes, of each account and dimension that is new or changes,
+ * and the required coding rules that go and come. It follows the upserts of
+ * configureBooks: accounts and dimensions merge by ID, coding values only add,
+ * and a list of required coding replaces the rules. Null when nothing changes.
+ */
+function configChange(current: BooksConfig, books: Books, config: BooksInput) {
+  const settings = diff(current.books ?? {}, books);
+
+  const accounts = new Map(current.accounts.map((account) => [account.id, account]));
+  for (const account of config.accounts ?? []) {
+    accounts.set(account.id, { ...account, description: account.description ?? null });
+  }
+  const chart = diffByKey(current.accounts, [...accounts.values()], (account) => account.id);
+
+  const sortedValues = (dimension: z.infer<typeof dimensionSchema>) => ({ ...dimension, values: [...dimension.values].sort() });
+  const dimensions = new Map(current.dimensions.map((dimension) => [dimension.id, sortedValues(dimension)]));
+  for (const dimension of config.dimensions ?? []) {
+    const values = new Set([...dimensions.get(dimension.id)?.values ?? [], ...dimension.values]);
+    dimensions.set(dimension.id, sortedValues({ id: dimension.id, name: dimension.name, values: [...values] }));
+  }
+  const coding = diffByKey(current.dimensions.map(sortedValues), [...dimensions.values()], (dimension) => dimension.id);
+
+  const ruleKey = (rule: z.infer<typeof codingRuleSchema>) => rule.accountId + "/" + rule.dimensionId;
+  const rules = diffByKey(current.requiredCoding, config.requiredCoding ?? current.requiredCoding, ruleKey);
+  const removed = Object.values(rules.before).filter((rule) => rule !== null);
+  const added = Object.values(rules.after).filter((rule) => rule !== null);
+
+  if (isEmpty(settings.before) && isEmpty(chart.before) && isEmpty(coding.before) && !removed.length && !added.length) {
+    return null;
+  }
+  const side = (part: "before" | "after", rulesOfSide: unknown[]) => ({
+    ...settings[part],
+    ...(isEmpty(chart[part]) ? {} : { accounts: chart[part] }),
+    ...(isEmpty(coding[part]) ? {} : { dimensions: coding[part] }),
+    ...(removed.length || added.length ? { requiredCoding: rulesOfSide } : {}),
+  });
+  return {
+    entityType: "books" as const, entityId: booksEntityId, action: "configure" as const,
+    before: side("before", removed), after: side("after", added),
+  };
 }
 
 type Source = z.infer<typeof source>;

@@ -6,8 +6,9 @@ A double-entry ledger that runs in your Cloudflare account. Each set of Books
 has one Worker URL and one D1 database. Agents set up the Books, post entries,
 work with customer Invoices, supplier Bills, and Contacts, import bank CSVs,
 run reports, and close periods. Each person and agent has its own access with
-a role, and each entry records who posted it. The browser shows posted records in a read-only Ledger with
-account tabs.
+a role, and each entry records who posted it. The browser shows posted records in a
+read-only Ledger: the Journal and each Ledger Account as a sheet, and the
+Invoices, Payables, and Contacts. See [the browser Ledger](#the-browser-ledger).
 
 The Journal is append-only. A posted Journal Entry has a permanent entry
 number, and no tool deletes it or edits its accounts, amounts, dates, or
@@ -127,7 +128,7 @@ with its key. Their last four characters still show.
 - Settings: `get_books_config`, `configure_books`.
 - Journal: `post_journal_entry`, `reverse_journal_entry`, `recode_journal_entry`, `list_journal_entries`,
   `get_journal_entry`.
-- Contacts: `save_contact`, `list_contacts`. A Contact is a customer or a
+- Contacts: `save_contact`, `get_contact`, `list_contacts`. A Contact is a customer or a
   supplier. A save replaces the contact details. The Worker encrypts a tax
   registration number and shows its last four characters. No tool returns the
   full number.
@@ -142,6 +143,11 @@ with its key. Their last four characters still show.
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows.
 - Close: `get_close_status`, `close_period`, `reopen_period`.
+- Changes: `list_changes` reads who changed a Contact, an Invoice, a Bill, the
+  settings and chart, or a scenario, when, and the old and new values. Filter
+  by record, grant, and UTC dates. `get_contact`, `get_invoice`, and
+  `get_bill` return the changes of their record in `changes`. Postings are in
+  the Journal.
 
 Tool results use `structuredContent.result`. Monetary amounts are signed integer
 strings in minor units. Debits are positive and credits are negative. Use a
@@ -377,11 +383,56 @@ Document extraction, provider connectors, a scheduled automatic close,
 supplier credits, refunds, bank reconciliation, and more than one currency
 are later work.
 
+## The browser Ledger
+
+Open `<worker-url>/ledger` and sign in with the view token or the token of a
+grant. The sidebar has the Ledger, the Invoices, the Payables, and the
+Contacts, and it collapses with the button in the header or ⌘B. The details
+of a row open at the right; drag the line between them to resize.
+
+The Ledger states its view in a sentence, such as *Journal Entries of Acme,
+this month*. Choose the dates in the sentence. The tabs are the Journal and
+the pinned Ledger Accounts. The menu at the end of the tabs finds any account
+and pins it or unpins it. The Journal and up to four Asset accounts that are
+not control accounts start pinned. An account view shows the debit, the
+credit, and the balance after each entry, and the opening balance of the
+dates. Each coding dimension is a column. **Columns** shows or hides them.
+The search reads the memo, the contact, the coding, the document number, an
+amount such as `1,280.00`, and an entry number such as `#42`. The URL holds
+each choice, so a link shares the same view.
+
+The sheet works as a spreadsheet that does not edit:
+
+| Keys | Action |
+| --- | --- |
+| Click, Tab | Select a cell |
+| Arrow keys, Home, End, Page Up, Page Down | Move the active cell |
+| ⌘ or Ctrl with an arrow | Go to the edge of the sheet |
+| Shift with an arrow or a click, or a drag | Select a range |
+| Click a column header, ⌘A | Select a column, or each loaded cell |
+| ⌘C | Copy the range as tab-separated text and as a table |
+| Enter, Space, double click | Open the details of the row |
+| Escape | Select one cell, then close the details |
+| / | Go to the search |
+
+A copy gives dates as `YYYY-MM-DD` and amounts as plain numbers, so they
+paste into a spreadsheet as dates and numbers. The status bar shows the full
+text of the active cell, and the sum, the average, and the count of a range.
+The next rows read as you scroll.
+
+The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
+browser session and has no route that writes. The page CSP allows scripts
+from the Worker only, and connections to the Worker and to the GitHub API for
+the version notice.
+
 ## Change the Ledger
 
 Add a SQL migration for each schema change. Keep the triggers that protect
 posted records. Add a step to `test/ledger.test.mjs` for each new behavior,
 run `npm run docs:scenarios`, and review the changed document. Run
 `npm run typecheck`, `npm test`, and `npm run check:beancount` before a
-deploy. Run `npm run backup -- --book <slug>` before a deploy that changes the
+deploy. `npm run typecheck` also checks the browser app. For a release, raise
+the version in `package.json`, and publish a GitHub Release whose tag is that
+version, such as `v0.2.0`. The browser Ledger and the agents of older
+deployments then tell their owners. Run `npm run backup -- --book <slug>` before a deploy that changes the
 schema.

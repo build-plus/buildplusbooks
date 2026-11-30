@@ -19,6 +19,11 @@ npm run db:local
 npm run dev
 ```
 
+`npm run dev` builds the browser app in `web/` and builds it again when it
+changes. For hot reload while you work on the browser app, also run
+`npm run dev:web` and open the address it prints. It sends the reads and the
+sign-in to `npm run dev`.
+
 In `.dev.vars`, set `LEDGER_AGENT_TOKEN` and `LEDGER_VIEW_TOKEN` to two
 different values. Generate each with `openssl rand -hex 32`.
 `LEDGER_AGENT_TOKEN` is the owner token. `LEDGER_TAX_KEY` is optional. It
@@ -61,6 +66,8 @@ that changes the schema, run `npm run backup -- --book my-books`.
 3. Use `grant_access` to give each person and agent its own token and role.
    Use the owner token only for setup and for access changes.
 4. Open `<worker-url>/ledger` with the view token to see the read-only Ledger.
+   It has the Journal and each Ledger Account as a sheet, and the Invoices,
+   Payables, and Contacts. The token of a grant also opens it.
 
 Agents get their workflows from the
 [Build Plus Books skill](./.agents/skills/build-plus-books/SKILL.md). The
@@ -68,6 +75,20 @@ Worker also serves it at `/skill.md`. To use it in Claude Code, copy its
 directory to `.claude/skills/`. The [guide](./docs/guide.md) covers roles,
 tools, Invoices and Bills, bank CSV import, period close, backups, and
 verification.
+
+### Stay up to date
+
+Each version of BUILD+BOOKS is a
+[GitHub Release](https://github.com/build-plus/buildplusbooks/releases). To
+hear of each one, open the repository on GitHub and choose
+**Watch → Custom → Releases**. GitHub then notifies you of new releases only.
+
+The Books also tell you. The sidebar of the browser Ledger shows the running
+version and a quiet line when a newer release exists. The browser asks GitHub
+for the latest release, so the Worker never calls out. `get_books_config`
+returns the running version to your agent, and the agent skill tells the agent
+to tell you of a newer release. To update, run the deploy again from the new
+version.
 
 ## Features
 
@@ -86,7 +107,8 @@ verification.
 public pages.
 
 - **Auditable.** The ledger database is auditable. Every entry and every
-  change records who made it and when.
+  change records who made it and when. A change to a Contact, a draft, or the
+  settings also records what changed.
 - **Shareable.** Your staff and your accountant each get their own access,
   with a role that fits.
 - **Any AI.** You bring your own AI agent, from any vendor, with write access.
@@ -104,4 +126,3 @@ public pages.
   many times.
 - **Multiple entities.** Every set of Books in a single interface.
 - **Document templates.** Consistent layouts for the documents you send.
-- **Mutable coding.** Recode a posted line, with a setting for closed periods.

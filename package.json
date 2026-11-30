@@ -22,8 +22,10 @@
   },
   "scripts": {
     "dev": "wrangler dev",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
     "db:local": "wrangler d1 migrations apply DB --local",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "test": "node --test test/ledger.test.mjs",
     "check:beancount": "REQUIRE_BEANCOUNT=1 node --test test/ledger.test.mjs",
     "check:slowbooks": "sh scripts/check-slowbooks.sh",
@@ -38,8 +40,22 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@base-ui/react": "1.9.0",
     "@cloudflare/workers-types": "5.20261129.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@tanstack/react-query": "5.108.4",
+    "@tanstack/react-virtual": "3.14.31",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "lucide-react": "1.84.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-resizable-panels": "4.27.0",
+    "react-router": "7.18.7",
+    "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
+    "vite": "8.4.0",
     "wrangler": "4.169.1"
   }
 }

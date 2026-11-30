@@ -9,7 +9,10 @@ import {
 	postJournalEntrySchema,
 	reverseJournalEntry,
 } from './core'
-import { documentWriteError, extendAmount, findPrivateContact, id, minorAmount, quantity, settlementOf } from './documents'
+import { changeStatement, diff } from './changes'
+import {
+	documentWriteError, extendAmount, findPrivateContact, id, minorAmount, quantity, settlementOf, staleDocument,
+} from './documents'
 import { agingSchema, retriedEntry } from './receivables'
 
 /**
@@ -67,7 +70,7 @@ export const recordBillPaymentSchema = z.strictObject({
 })
 
 /** The open amount of a Bill, for a query that has the bills table as `b`. */
-const balanceDueSelect = `
+export const balanceDueSelect = `
 	(SELECT CAST(COALESCE(-SUM(line.amount), 0) AS TEXT)
 		FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
 		WHERE line.source_type = 'bill' AND line.source_id = b.id
@@ -105,18 +108,18 @@ export async function saveBill(db: D1Database, input: z.infer<typeof saveBillSch
 	const { books, accounts } = await getBooksConfig(db)
 	if (!books) throw new LedgerError('Set up the Books before saving a Bill', 409)
 	await findPrivateContact(db, input.contactId)
-	const previous = input.id
-		? await db.prepare('SELECT status FROM bills WHERE id = ?').bind(input.id).first<{ status: string }>()
-		: null
-	if (input.id && !previous) throw new LedgerError('Bill does not exist', 404)
+	const previous = input.id ? await getBill(db, input.id) : null
 	if (previous && previous.status !== 'draft') {
 		throw new LedgerError('Approved and void Bills are fixed. Use void_bill to reverse an approved Bill', 409)
 	}
+	// A save names the revision it read, so the change record compares with that revision.
+	if (previous && previous.revision !== input.revision) staleDocument()
 	const costAccounts = new Set(accounts
 		.filter((account) => account.classification === 'expense' || account.classification === 'asset')
 		.map((account) => account.id))
 	const lineIds = new Set<string>()
 	let total = 0n
+	const savedLines: DraftBill['lines'] = []
 	const lines = input.lines.map((line, index) => {
 		const lineId = line.id ?? crypto.randomUUID()
 		if (lineIds.has(lineId)) throw new LedgerError('A Bill Line ID cannot appear twice')
@@ -124,6 +127,10 @@ export async function saveBill(db: D1Database, input: z.infer<typeof saveBillSch
 		if (!costAccounts.has(line.accountId)) throw new LedgerError('Each Bill Line needs an Expense or Asset account')
 		const amount = extendAmount(line.unitPrice, line.quantity)
 		total += amount
+		savedLines.push({
+			id: lineId, description: line.description, quantity: line.quantity, unitPrice: line.unitPrice,
+			amount: amount.toString(), accountId: line.accountId, coding: line.coding ?? {},
+		})
 		return db.prepare(`
 			INSERT INTO bill_lines (id, bill_id, position, description, quantity, unit_price, amount, account_id, coding)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -144,12 +151,32 @@ export async function saveBill(db: D1Database, input: z.infer<typeof saveBillSch
 			INSERT INTO bills (contact_id, number, bill_date, due_date, currency, currency_scale, id)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`).bind(...header, billId)]
+	const after = draftBillValues({
+		contactId: input.contactId, number: input.number, billDate: input.billDate, dueDate: input.dueDate ?? null,
+		currency: books.currency, currencyScale: books.currencyScale, revision: (input.revision ?? 0) + 1, lines: savedLines,
+	})
+	const change = previous
+		? { action: 'update' as const, ...diff(draftBillValues(previous), after) }
+		: { action: 'create' as const, before: null, after }
 	try {
-		await db.batch([...statements, ...lines])
+		await db.batch([...statements, ...lines, changeStatement(db, { entityType: 'bill', entityId: billId, ...change })])
 	} catch (error) {
 		documentWriteError(error)
 	}
 	return getBill(db, billId)
+}
+
+type DraftBill = Pick<
+	Awaited<ReturnType<typeof getBill>>,
+	'contactId' | 'number' | 'billDate' | 'dueDate' | 'currency' | 'currencyScale' | 'revision' | 'lines'
+>
+
+/** The fields of a draft Bill in its change records. */
+function draftBillValues(bill: DraftBill) {
+	const { contactId, number, billDate, dueDate, currency, currencyScale, revision } = bill
+	const lines = bill.lines.map(({ id, description, quantity, unitPrice, amount, accountId, coding }) =>
+		({ id, description, quantity, unitPrice, amount, accountId, coding }))
+	return { contactId, number, billDate, dueDate, currency, currencyScale, revision, lines }
 }
 
 export async function getBill(db: D1Database, billId: string) {
@@ -251,9 +278,16 @@ export async function approveBill(db: D1Database, input: z.infer<typeof approveB
 				{ accountId: payableAccountId, amount: `-${bill.total}`, source, coding: input.payableCoding },
 			],
 		}), {
-			after: (journalEntryId) => [db.prepare(`
-				UPDATE bills SET status = 'approved', revision = ?, journal_entry_id = ?, payable_account_id = ? WHERE id = ?
-			`).bind(bill.revision + 1, journalEntryId, payableAccountId, bill.id)],
+			after: (journalEntryId) => [
+				db.prepare(`
+					UPDATE bills SET status = 'approved', revision = ?, journal_entry_id = ?, payable_account_id = ? WHERE id = ?
+				`).bind(bill.revision + 1, journalEntryId, payableAccountId, bill.id),
+				changeStatement(db, {
+					entityType: 'bill', entityId: bill.id, action: 'update',
+					before: { status: 'draft', revision: bill.revision },
+					after: { status: 'approved', revision: bill.revision + 1, journalEntryId, payableAccountId },
+				}),
+			],
 		})
 	} catch (error) {
 		documentWriteError(error)
@@ -277,9 +311,16 @@ export async function voidBill(db: D1Database, input: z.infer<typeof voidBillSch
 		}, {
 			document: true,
 			memo: `Void Bill ${bill.number}`,
-			after: (voidEntryId) => [db.prepare(`
-				UPDATE bills SET status = 'void', revision = ?, void_journal_entry_id = ? WHERE id = ?
-			`).bind(bill.revision + 1, voidEntryId, bill.id)],
+			after: (voidEntryId) => [
+				db.prepare(`
+					UPDATE bills SET status = 'void', revision = ?, void_journal_entry_id = ? WHERE id = ?
+				`).bind(bill.revision + 1, voidEntryId, bill.id),
+				changeStatement(db, {
+					entityType: 'bill', entityId: bill.id, action: 'update',
+					before: { status: 'approved', revision: bill.revision },
+					after: { status: 'void', revision: bill.revision + 1, voidJournalEntryId: voidEntryId },
+				}),
+			],
 		})
 	} catch (error) {
 		documentWriteError(error)
