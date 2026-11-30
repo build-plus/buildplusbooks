@@ -25,6 +25,14 @@ type EntryDetail = Pick<EntrySummary, 'id' | 'postingDate' | 'memo'> & {
 		journalLineId: string
 		linkedBy: string
 	}[]
+	codingChanges?: readonly {
+		lineId: string
+		dimensionId: string
+		previousValue: string | null
+		value: string | null
+		changedAt: string
+		changedBy: string
+	}[]
 	lines: readonly {
 		id: string
 		accountId: string
@@ -177,11 +185,15 @@ function entryDetail(entry: EntryDetail, query: LedgerQuery, money: ReturnType<t
 	const rows = entry.lines.map((line) => {
 		const amount = BigInt(line.amount)
 		const coding = Object.entries(line.coding ?? {}).map(([key, value]) => `${escapeHtml(key)} ${escapeHtml(value)}`).join(', ')
+		const recoded = (entry.codingChanges ?? []).filter((change) => change.lineId === line.id).map((change) =>
+			`<p class="line-note">${escapeHtml(change.dimensionId)} changed from ${escapeHtml(change.previousValue ?? 'none')}
+				to ${escapeHtml(change.value ?? 'none')} by ${escapeHtml(change.changedBy)} on ${escapeHtml(change.changedAt.slice(0, 10))}.</p>`).join('')
 		const statement = entry.statementRows?.find((row) => row.journalLineId === line.id)
 		const source = line.source ? `${escapeHtml(line.source.type)} ${escapeHtml(line.source.id)}` : ''
 		return `<tr>
 			<td>${escapeHtml(line.accountName)}
 				${coding ? `<p class="line-note">${coding}</p>` : ''}
+				${recoded}
 				${source ? `<p class="line-note">Source ${source}</p>` : ''}
 				${statement ? `<p class="line-note">Statement row ${statement.rowNumber}, ${escapeHtml(statement.bankDate)}.
 					${escapeHtml(statement.description)}. Recorded by ${escapeHtml(statement.linkedBy)}.

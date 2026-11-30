@@ -58,6 +58,8 @@ import {
 	postJournalEntry,
 	postJournalEntrySchema,
 	profitAndLossSchema,
+	recodeJournalEntry,
+	recodeJournalEntrySchema,
 	reverseJournalEntry,
 	reverseJournalEntrySchema,
 } from './core'
@@ -86,16 +88,20 @@ import {
 	voidInvoice,
 	voidInvoiceSchema,
 } from './documents'
+import {
+	listAccountingScenarios, listAccountingScenariosSchema,
+	runAccountingScenario, runAccountingScenarioSchema,
+	upsertAccountingScenario, upsertAccountingScenarioSchema,
+} from './scenarios'
 import { renderLedger, renderLogin } from './views'
-import agentSetup from '../llms.txt'
 import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
 
 const agentInstructions = [
 	'Build Plus Books is an append-only double-entry ledger for one set of Books.',
 	'Call get_my_access to read your role and get_books_config to read the Books. Amounts are signed integer strings in minor units. Debits are positive.',
-	'Correct a posted entry with reverse_journal_entry. No tool edits or deletes a posted entry.',
+	'Correct a posted entry with reverse_journal_entry. No tool deletes a posted entry or edits its accounts, amounts, dates, or sources. recode_journal_entry changes its coding and records each change.',
 	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
-	'The Worker serves the full agent skill at /skill.md and setup instructions at /llms.txt.',
+	'The Worker serves the full agent skill at /skill.md.',
 ].join(' ')
 
 interface Env {
@@ -277,7 +283,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	const none = z.object({})
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
 	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions.', none, () => getBooksConfig(db))
-	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart and coding. Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
+	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, and postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change). Account classes are fixed after posting.', configureBooksSchema, (args) => configureBooks(db, args))
 	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => {
 		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
 		const sources = [args.source, ...args.lines.map((line) => line.source)]
@@ -287,8 +293,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		return postJournalEntry(db, args)
 	})
 	tool('bookkeeper', 'reverse_journal_entry', 'Post an equal and opposite Journal Entry on the selected posting date. The date is on or after the original date and in the open period. For the entry of an Invoice or a Bill, use void_invoice or void_bill.', reverseJournalEntrySchema, (args) => reverseJournalEntry(db, args))
+	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
-	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
+	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
 	tool('viewer', 'get_profit_and_loss', 'Read accrual P&L for an inclusive date range.', profitAndLossSchema, (args) => getProfitAndLoss(db, args))
 	tool('viewer', 'get_balance_sheet', 'Read the accrual Balance Sheet through the given date. Equity shows retained earnings and the earnings of the fiscal year.', balanceSheetSchema, (args) => getBalanceSheet(db, args))
 	tool('viewer', 'get_trial_balance', 'Read each account balance through the given date in a debit or credit column.', trialBalanceSchema, (args) => getTrialBalance(db, args))
@@ -312,6 +319,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
 	tool('bookkeeper', 'void_bill', 'Void an approved Bill with no payments. Posts the reversal of its approval entry on postingDate.', voidBillSchema, (args) => voidBill(db, args))
 	tool('bookkeeper', 'record_bill_payment', 'Record a payment of a Bill from an Asset account. A lower amount is a partial payment.', recordBillPaymentSchema, (args) => recordBillPayment(db, args))
+	tool('accountant', 'upsert_accounting_scenario', 'Save the expected results for a private accounting scenario. Use expectedRevision 0 for a new ID and the current revision to update a scenario.', upsertAccountingScenarioSchema, (args) => upsertAccountingScenario(db, args))
+	tool('viewer', 'list_accounting_scenarios', 'List custom scenarios saved in these Books. Use nextAfter as after to fetch more.', listAccountingScenariosSchema, (args) => listAccountingScenarios(db, args))
+	tool('viewer', 'run_accounting_scenario', 'Check a saved private scenario against the current Books. Read each expected and actual result. This tool writes nothing.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args))
 	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
 		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
@@ -399,9 +409,6 @@ export default {
 			}
 			if (request.method === 'GET' && url.pathname === '/favicon.ico') return new Response(null, { status: 204 })
 			if (request.method === 'GET' && url.pathname === '/') return redirect('/ledger')
-			if (request.method === 'GET' && url.pathname === '/llms.txt') {
-				return new Response(agentSetup, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
-			}
 			if (request.method === 'GET' && url.pathname === '/skill.md') {
 				return new Response(agentSkill, { headers: { 'Content-Type': 'text/markdown; charset=utf-8' } })
 			}

@@ -995,6 +995,100 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		await refused('credit_invoice', credit('40', '0', 'tax as revenue'), /more than the subtotal/)
 	})
 
+	await t.test('Coding is the one part of a posted entry that can change', async () => {
+		await call('configure_books', {
+			dimensions: [{ id: 'project', name: 'Project', values: ['Studio'] }, { id: 'phase', name: 'Phase', values: ['Design'] }],
+		})
+		const journal = await call('list_journal_entries', { limit: 100 })
+		const fee = await call('get_journal_entry', { entryId: journal.entries.find(({ memo }) => memo === 'Fee entered by hand').id })
+		const expense = fee.lines.find(({ accountId }) => accountId === 'supplies')
+		const cash = fee.lines.find(({ accountId }) => accountId === 'cash')
+		assert.deepEqual([expense.coding, cash.coding, fee.codingChanges], [coding, {}, []])
+		const recode = (lines, entryId = fee.id) => ({ entryId, lines })
+		const change = recode([
+			{ lineId: expense.id, coding: { project: 'Studio', phase: 'Design' } },
+			{ lineId: cash.id, coding: { project: 'Office' } },
+		])
+		await viewer.refused('recode_journal_entry', change, /needs the role bookkeeper/)
+		const recoded = await accountant.call('recode_journal_entry', change)
+		assert.deepEqual(recoded.lines.map((line) => line.coding), [{ project: 'Office' }, { phase: 'Design', project: 'Studio' }])
+		// Only the coding changes. The entry, its lines, and its amounts stay.
+		assert.deepEqual({ ...recoded, lines: recoded.lines.map(({ coding: _, ...rest }) => rest), codingChanges: [] },
+			{ ...fee, lines: fee.lines.map(({ coding: _, ...rest }) => rest) })
+		assert.deepEqual(
+			recoded.codingChanges.map(({ lineId, dimensionId, previousValue, value, changedBy }) => [lineId, dimensionId, previousValue, value, changedBy]).sort(),
+			[
+				[cash.id, 'project', null, 'Office', 'Ana Reyes'],
+				[expense.id, 'phase', null, 'Design', 'Ana Reyes'],
+				[expense.id, 'project', 'Office', 'Studio', 'Ana Reyes'],
+			].sort(),
+		)
+		// A retry finds each value in place and records nothing.
+		assert.deepEqual(await call('recode_journal_entry', change), recoded)
+
+		await refused('recode_journal_entry', recode([{ lineId: expense.id, coding: { project: null } }]), /missing required coding/)
+		await refused('recode_journal_entry', recode([{ lineId: expense.id, coding: { project: 'Unknown' } }]), /coding value does not exist/)
+		await refused('recode_journal_entry', recode([{ lineId: expense.id, coding: { project: 'Office' } }], cost.id), /not part of this Journal Entry/)
+		// A close also fixes the coding of its entries.
+		assert.ok(cost.postingDate <= (await call('get_books_config')).closedThrough)
+		await refused('recode_journal_entry', recode([{ lineId: cost.lines[0].id, coding: { project: 'Studio' } }], cost.id), /closed period/)
+		assert.deepEqual(await call('get_journal_entry', { entryId: fee.id }), recoded)
+
+		// The reversal of the cost is in the open period. By default its change also goes to the closed original.
+		const reversed = await call('get_journal_entry', { entryId: reversal.id })
+		const studio = (entry, value = 'Studio', more = {}) => ({ ...recode([{ lineId: entry.lines[0].id, coding: { project: value } }], entry.id), ...more })
+		await refused('recode_journal_entry', studio(reversed), /closed period/)
+		const alone = await call('recode_journal_entry', studio(reversed, 'Studio', { includeReversal: false }))
+		assert.deepEqual(alone.lines[0].coding, { project: 'Studio' })
+		assert.deepEqual((await call('get_journal_entry', { entryId: cost.id })).lines[0].coding, coding)
+		await call('recode_journal_entry', studio(reversed, 'Office', { includeReversal: false }))
+
+		// The Books decide when posted coding can change.
+		assert.equal((await call('get_books_config')).books.postedCoding, 'open_periods')
+		assert.equal((await call('configure_books', { postedCoding: 'fixed' })).books.postedCoding, 'fixed')
+		await refused('recode_journal_entry', recode([{ lineId: cash.id, coding: { project: 'Studio' } }]), /keep the coding of posted entries fixed/)
+		await call('configure_books', { postedCoding: 'any_period' })
+		const closedCost = await call('recode_journal_entry', studio(cost))
+		assert.deepEqual(closedCost.lines[0].coding, { project: 'Studio' })
+		// The reversal takes the change of its original.
+		const reversalChanges = (await call('get_journal_entry', { entryId: reversal.id })).codingChanges
+		assert.deepEqual([reversalChanges.at(-1).previousValue, reversalChanges.at(-1).value], ['Office', 'Studio'])
+		await call('recode_journal_entry', studio(reversed, 'Office'))
+		assert.deepEqual((await call('get_journal_entry', { entryId: cost.id })).lines[0].coding, coding)
+		await call('configure_books', { postedCoding: 'open_periods' })
+		await refused('recode_journal_entry', studio(cost), /closed period/)
+
+		// The line of an Invoice follows its Journal Line, and so does the void of the Invoice.
+		const lineCoding = async (tool, key, id) => (await call(tool, { [key]: id })).lines.map((line) => line.coding)
+		const [issue, voidEntry] = voided.entries.map(({ entry }) => entry)
+		const voidedInvoice = issue.source.id
+		const revenue = issue.lines.findIndex(({ source }) => source.type === 'invoice_line')
+		const revenueCoding = (value) => recode([{ lineId: issue.lines[revenue].id, coding: { project: value } }], issue.id)
+		await call('recode_journal_entry', revenueCoding('Studio'))
+		assert.deepEqual(await lineCoding('get_invoice', 'invoiceId', voidedInvoice), [{ project: 'Studio' }])
+		assert.deepEqual((await call('get_journal_entry', { entryId: voidEntry.id })).lines[revenue].coding, { project: 'Studio' })
+		await call('recode_journal_entry', revenueCoding(null))
+		assert.deepEqual(await lineCoding('get_invoice', 'invoiceId', voidedInvoice), [{}])
+		assert.deepEqual((await call('get_journal_entry', { entryId: voidEntry.id })).lines[revenue].coding, {})
+
+		// The line of a Bill follows its Journal Line.
+		const bill = (await call('list_bills', { number: 'B-100' })).bills[0]
+		const approval = await call('get_journal_entry', { entryId: (await call('get_bill', { billId: bill.id })).journalEntryId })
+		await call('recode_journal_entry', studio(approval))
+		assert.deepEqual(await lineCoding('get_bill', 'billId', bill.id), [{ project: 'Studio' }])
+		await call('recode_journal_entry', studio(approval, 'Office'))
+		assert.deepEqual(await lineCoding('get_bill', 'billId', bill.id), [coding])
+
+		// The entry returns to its first coding and keeps the record of each change.
+		const restored = await call('recode_journal_entry', recode([
+			{ lineId: expense.id, coding: { project: 'Office', phase: null } },
+			{ lineId: cash.id, coding: { project: null } },
+		]))
+		assert.deepEqual(restored.lines, fee.lines)
+		assert.equal(restored.codingChanges.length, 6)
+		assert.deepEqual(restored.codingChanges.at(-1).changedBy, 'Owner token of the deployment')
+	})
+
 	await t.test('A database export holds the Books and their guards', async () => {
 		// The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row.
 		// A local export reads the state next to its Wrangler configuration, so the test gives it one.
@@ -1037,6 +1131,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const fingerprint = () => JSON.stringify(database.prepare(`
 			SELECT (SELECT COUNT(*) FROM journal_entries) AS entries, (SELECT COUNT(*) FROM journal_lines) AS lines,
 				(SELECT group_concat(id || ':' || account_id || ':' || amount, ',' ORDER BY id) FROM journal_lines) AS detail,
+				(SELECT group_concat(line_id || ':' || dimension_id || ':' || value, ',' ORDER BY line_id, dimension_id) FROM journal_line_coding) AS coding,
+				(SELECT group_concat(id || ':' || coding, ',' ORDER BY id) FROM invoice_lines) AS invoiceCoding,
+				(SELECT group_concat(id || ':' || coding, ',' ORDER BY id) FROM bill_lines) AS billCoding,
+				(SELECT group_concat(id || ':' || line_id || ':' || COALESCE(value, '') || ':' || changed_by, ',' ORDER BY id) FROM journal_coding_changes) AS codingChanges,
 				(SELECT group_concat(id || ':' || posting_date || ':' || posted, ',' ORDER BY id) FROM journal_entries) AS headers,
 				(SELECT group_concat(id || ':' || snapshot || ':' || COALESCE(reopened_at, ''), ',' ORDER BY id) FROM period_closes) AS closes,
 				(SELECT group_concat(id || ':' || role || ':' || COALESCE(revoked_at, ''), ',' ORDER BY id) FROM access_grants) AS grants,
@@ -1048,10 +1146,20 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const directPost = (id, number = '(SELECT MAX(sequence) + 1 FROM journal_entries)') => `UPDATE journal_entries SET posted = 1, sequence = ${number} WHERE id = '${id}'`
 		const balanced = (id, date, actor) => [directEntry(id, date, 0, actor), directLine(id + 'a', id, 1, 'cash', 100), directLine(id + 'b', id, 2, 'capital', -100)]
 		const directLine = (id, entry, number, accountId, amount) => `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES ('${id}', '${entry}', ${number}, '${accountId}', ${amount})`
+		const codedLine = (memo) => `(SELECT line.id FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id WHERE entry.memo = '${memo}' AND line.account_id = 'supplies')`
+		const directRecode = (memo, previous, actor = "'root'") => `INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by) VALUES (${codedLine(memo)}, 'project', ${previous}, 'Studio', '2026-03-10T00:00:00.000Z', ${actor})`
 		const attempts = [
 			['Change the amount of a posted line', `UPDATE journal_lines SET amount = amount * 2 WHERE entry_id = ${cashSale}`, /Posted Journal Lines are read-only/],
 			['Delete the lines of a posted entry', `DELETE FROM journal_lines WHERE entry_id = ${cashSale}`, /Posted Journal Lines are read-only/],
 			['Add a line to a posted entry', `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) SELECT 'extra', id, 3, 'cash', 100 FROM journal_entries WHERE memo = 'Cash sale'`, /Posted Journal Lines are read-only/],
+			['Change the coding of a posted line with no change record', `UPDATE journal_line_coding SET value = 'Studio'`, /Posted Journal Line coding needs a change record/],
+			['Delete the coding of a posted line with no change record', 'DELETE FROM journal_line_coding', /Posted Journal Line coding needs a change record/],
+			['Add coding to a posted line with no change record', `INSERT INTO journal_line_coding (line_id, dimension_id, value) SELECT id, 'project', 'Office' FROM journal_lines WHERE entry_id = ${cashSale}`, /Posted Journal Line coding needs a change record/],
+			['Record a coding change in the closed period', directRecode('Supplier cost', "'Office'"), /coding_closed/],
+			['Record a coding change as a viewer', directRecode('Fee entered by hand', "'Office'", "(SELECT id FROM access_grants WHERE role = 'viewer')"), /coding_actor_invalid/],
+			['Record a coding change with another old value', directRecode('Fee entered by hand', 'NULL'), /coding_change_stale/],
+			['Change a coding change record', `UPDATE journal_coding_changes SET changed_by = 'root'`, /coding_change_fixed/],
+			['Delete the coding change records', 'DELETE FROM journal_coding_changes', /coding_change_fixed/],
 			['Move a posted entry to another date', `UPDATE journal_entries SET posting_date = '2026-03-01' WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
 			['Mark a posted entry as not posted', `UPDATE journal_entries SET posted = 0 WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
 			['Delete a posted entry', `DELETE FROM journal_entries WHERE memo = 'Cash sale'`, /Posted Journal Entries are read-only/],
@@ -1063,6 +1171,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			['Change the totals of a close record', `UPDATE period_closes SET snapshot = '{}'`, /period_close_fixed/],
 			['Delete the close records', 'DELETE FROM period_closes', /period_close_fixed/],
 			['Insert a close for a period that has not ended', `INSERT INTO period_closes (id, period_end, closed_at, closed_by, checks, snapshot) VALUES ('direct', '2999-12-31', '2026-03-01T00:00:00.000Z', 'root', '[]', '{}')`, /period_not_ended/],
+			['Change the coding of an issued Invoice line', `UPDATE invoice_lines SET coding = '{"project":"Studio"}'`, /invoice_is_issued/],
+			['Change the coding of an approved Bill line', `UPDATE bill_lines SET coding = '{"project":"Studio"}' WHERE bill_id IN (SELECT id FROM bills WHERE status != 'draft')`, /bill_is_approved/],
 			['Change the number of an issued Invoice', `UPDATE invoices SET number = 'INV-99', revision = revision + 1 WHERE status = 'issued'`, /invoice_is_issued/],
 			['Return a void Invoice to issued', `UPDATE invoices SET status = 'issued', void_journal_entry_id = NULL, revision = revision + 1 WHERE status = 'void'`, /invoice_is_void/],
 			['Void an issued Invoice with no reversal', `UPDATE invoices SET status = 'void', void_journal_entry_id = journal_entry_id, revision = revision + 1 WHERE status = 'issued'`, /invoice_is_issued/],
@@ -1098,6 +1208,11 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		database.exec('BEGIN')
 		database.exec([...balanced('direct-3', '2026-03-01'), directPost('direct-3')].join('; '))
 		database.exec('ROLLBACK')
+		// A change record of a grant that posts, in the open period, sets the coding of the posted line.
+		database.exec('BEGIN')
+		database.exec(directRecode('Fee entered by hand', "'Office'"))
+		assert.equal(database.prepare(`SELECT value FROM journal_line_coding WHERE line_id = ${codedLine('Fee entered by hand')}`).get().value, 'Studio')
+		database.exec('ROLLBACK')
 		assert.equal(fingerprint(), before)
 	})
 
@@ -1105,15 +1220,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const home = await fetch(url, { redirect: 'manual' })
 		assert.equal(home.status, 303)
 		assert.equal(home.headers.get('location'), '/ledger')
-		for (const [path, file, type] of [
-			['/llms.txt', '../llms.txt', /^text\/plain/],
-			['/skill.md', '../.agents/skills/build-plus-books/SKILL.md', /^text\/markdown/],
-		]) {
-			const response = await fetch(url + path)
-			assert.equal(response.status, 200)
-			assert.match(response.headers.get('content-type'), type)
-			assert.equal(await response.text(), await readFile(new URL(file, import.meta.url), 'utf8'))
-		}
+		const skill = await fetch(url + '/skill.md')
+		assert.equal(skill.status, 200)
+		assert.match(skill.headers.get('content-type'), /^text\/markdown/)
+		assert.equal(await skill.text(), await readFile(new URL('../.agents/skills/build-plus-books/SKILL.md', import.meta.url), 'utf8'))
 		assert.match(await (await fetch(url + '/ledger')).text(), /Enter the view token/)
 		const wrong = await fetch(url + '/ledger/login', {
 			method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: agentToken }),
@@ -1240,6 +1350,44 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const results = await Promise.all([postFrom('cash', 'card', '-700.00'), postFrom('card', 'cash', '700.00')])
 		assert.deepEqual(results.map((row) => row.status).sort(), ['needs_review', 'posted'])
 		assert.match(results.find((row) => row.status === 'needs_review').error, /match|Journal Line/i)
+	})
+
+
+	await t.test('Custom scenarios check posted work without changing it', async () => {
+		const id = 'reference-receipt-and-month'
+		const title = 'Review the January receipt and earlier profit'
+		const checks = [
+			{ kind: 'profit_and_loss', from: '2025-12-31', to: '2025-12-31', metric: 'netProfit', expected: '2000' },
+			{ kind: 'balance_sheet', asOf: '2026-01-20', metric: 'assets', expected: '24800' },
+			{ kind: 'journal_entry', entryId: postedReceipt.journalEntryId, expected: {
+				postingDate: '2026-01-20', lines: [line('cash', '12800'), line('receivables', '-12800')],
+			} },
+		]
+		const input = { id, title, checks }
+		await viewer.refused('upsert_accounting_scenario', input, /role accountant/)
+		const saved = await accountant.call('upsert_accounting_scenario', input)
+		assert.equal(saved.revision, 1)
+		assert.equal(saved.updatedBy, access.accountant.grant.id)
+		assert.equal((await accountant.call('upsert_accounting_scenario', input)).revision, 1)
+		assert.deepEqual((await viewer.call('list_accounting_scenarios')).scenarios.map(({ id, revision }) => [id, revision]), [[id, 1]])
+		const checked = await viewer.call('run_accounting_scenario', { id })
+		assert.equal(checked.passed, true)
+		assert.deepEqual(checked.results.map(({ passed }) => passed), [true, true, true])
+
+		const changed = [
+			{ ...checks[0], expected: '1999' }, checks[1],
+			{ ...checks[2], entryId: 'missing-entry' },
+		]
+		await accountant.refused('upsert_accounting_scenario', { ...input, checks: changed }, /current revision/)
+		const updated = await accountant.call('upsert_accounting_scenario', { ...input, checks: changed, expectedRevision: 1 })
+		assert.equal(updated.revision, 2)
+		const failed = await viewer.call('run_accounting_scenario', { id })
+		assert.equal(failed.passed, false)
+		assert.deepEqual(failed.results.map(({ passed, actual }) => [passed, actual]), [
+			[false, '2000'], [true, '24800'], [false, null],
+		])
+		assert.equal(failed.scenario.checks[0].expected, '1999')
+		assert.equal((await viewer.call('list_accounting_scenarios')).scenarios[0].revision, 2)
 	})
 
 })

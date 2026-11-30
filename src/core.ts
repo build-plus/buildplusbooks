@@ -66,6 +66,9 @@ const codingRuleSchema = z.object({ accountId: identifier, dimensionId });
 const codingSchema = z.record(dimensionId, codingValue)
   .refine((coding) => Object.keys(coding).length <= 50, "Use at most 50 dimensions on a line.");
 
+/** When the coding of a posted entry can change: never, in the open period, or in closed periods too. */
+const postedCoding = z.enum(["fixed", "open_periods", "any_period"]);
+
 export const configureBooksSchema = z.object({
   name: label.optional(),
   currency: currencyCode.optional(),
@@ -77,6 +80,7 @@ export const configureBooksSchema = z.object({
   timeZone: timeZone.optional(),
   fiscalYearStartMonth: fiscalYearStartMonth.optional(),
   business: businessSchema.optional(),
+  postedCoding: postedCoding.optional(),
   accounts: z.array(accountSchema).max(250).optional(),
   dimensions: z.array(dimensionSchema).max(50).optional(),
   requiredCoding: z.array(codingRuleSchema).max(250).optional(),
@@ -124,6 +128,19 @@ export const listJournalEntriesSchema = z.object({
 });
 
 export const getJournalEntrySchema = z.object({ entryId: identifier });
+
+/** Each line names the dimensions to change. A value sets the dimension, and null removes it. */
+export const recodeJournalEntrySchema = z.object({
+  entryId: identifier,
+  lines: z.array(z.object({
+    lineId: identifier,
+    coding: z.record(dimensionId, codingValue.nullable())
+      .refine((coding) => Object.keys(coding).length >= 1 && Object.keys(coding).length <= 50, "Name 1 to 50 dimensions on a line."),
+  })).min(1).max(200)
+    .refine((lines) => new Set(lines.map(({ lineId }) => lineId)).size === lines.length, "List each Journal Line once."),
+  /** Also recode the same lines of the reversal of this entry, or of the entry that it reverses. */
+  includeReversal: z.boolean().default(true),
+});
 export const profitAndLossSchema = z.object({ from: z.iso.date(), to: z.iso.date() });
 export const balanceSheetSchema = z.object({ asOf: z.iso.date() });
 
@@ -138,6 +155,7 @@ const booksSchema = z.object({
   timeZone,
   fiscalYearStartMonth,
   business: businessSchema,
+  postedCoding,
 });
 export type Books = z.infer<typeof booksSchema>;
 type BooksConfig = {
@@ -156,7 +174,8 @@ const booksJson = `
     'name', name, 'currency', currency, 'currencyScale', currency_scale,
     'receivableAccountId', receivable_account_id, 'taxPayableAccountId', tax_payable_account_id,
     'payableAccountId', payable_account_id, 'customerCreditAccountId', customer_credit_account_id,
-    'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business)
+    'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business),
+    'postedCoding', posted_coding
   ) FROM books WHERE id = 1
 `;
 
@@ -232,6 +251,10 @@ const knownDatabaseErrors = [
   ["This Ledger Account class is in use", "This Ledger Account class is in use.", 409],
   ["Configure the Books before posting", "Configure the Books before posting.", 409],
   ["missing required coding", "A Journal Line is missing required coding.", 400],
+  ["coding_closed", "This Journal Entry or its reversal is in a closed period. Reopen the period to change its coding, or set postedCoding to any_period in the Books settings.", 409],
+  ["coding_fixed", "These Books keep the coding of posted entries fixed. The postedCoding setting of the Books allows changes.", 409],
+  ["coding_actor_invalid", "Your access cannot change coding.", 403],
+  ["coding_change_stale", "The coding of this Journal Entry changed. Read the entry again.", 409],
   ["A reversal must offset every line", "A reversal must offset every line in the original Journal Entry.", 409],
   ["journal_date_invalid", "Use a real calendar date in YYYY-MM-DD form.", 400],
   ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
@@ -309,8 +332,8 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     next !== undefined ? next : current !== undefined ? current : initial;
   statements.push(db.prepare(`
     INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
-      payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name, currency = excluded.currency, currency_scale = excluded.currency_scale,
       receivable_account_id = excluded.receivable_account_id,
@@ -318,7 +341,7 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
       payable_account_id = excluded.payable_account_id,
       customer_credit_account_id = excluded.customer_credit_account_id,
       time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
-      business = excluded.business
+      business = excluded.business, posted_coding = excluded.posted_coding
   `).bind(
     name, currency, scale,
     setting(config.receivableAccountId, existing?.receivableAccountId, null),
@@ -328,6 +351,7 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     setting(config.timeZone, existing?.timeZone, "UTC"),
     setting(config.fiscalYearStartMonth, existing?.fiscalYearStartMonth, 1),
     JSON.stringify(setting(config.business, existing?.business, {})),
+    setting(config.postedCoding, existing?.postedCoding, "open_periods"),
   ));
 
   try {
@@ -530,6 +554,49 @@ export async function replaceJournalEntry(
   return getJournalEntry(db, replacement.id);
 }
 
+/**
+ * Changes the coding of the lines of a posted entry. Coding is the one part
+ * of a posted entry that can change. Each change is a permanent record with
+ * the old value, the new value, and the actor. A dimension that already has
+ * the given value takes no record, so a retry changes nothing. By default
+ * the same lines of each entry linked by a reversal take the same change, so
+ * the entries still offset in each dimension. The database gives the line of
+ * an Invoice or a Bill the coding of its Journal Line.
+ */
+export async function recodeJournalEntry(db: D1Database, input: z.infer<typeof recodeJournalEntrySchema>) {
+  const entry = await getJournalEntry(db, input.entryId);
+  const lineIds = new Set(entry.lines.map(({ id }) => id));
+  if (input.lines.some(({ lineId }) => !lineIds.has(lineId))) {
+    throw new LedgerError("A Journal Line is not part of this Journal Entry.", 404);
+  }
+  const changes = input.lines.flatMap(({ lineId, coding }) =>
+    Object.entries(coding).map(([dimension, value]) => ({ lineId, dimension, value })));
+  try {
+    await db.prepare(`
+      WITH RECURSIVE linked(id) AS (
+        SELECT ?4
+        UNION
+        SELECT other.id FROM linked
+        JOIN journal_entries AS entry ON entry.id = linked.id
+        JOIN journal_entries AS other ON other.reverses_entry_id = entry.id OR other.id = entry.reverses_entry_id
+        WHERE ?5 AND other.posted = 1
+      )
+      INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by)
+      SELECT line.id, change.value ->> '$.dimension', code.value, change.value ->> '$.value', ?2, ?3
+      FROM json_each(?1) AS change
+      JOIN journal_lines AS named ON named.id = change.value ->> '$.lineId'
+      -- A reversal has the lines of its original in the same order.
+      JOIN journal_lines AS line ON line.line_number = named.line_number AND line.entry_id IN (SELECT id FROM linked)
+      LEFT JOIN journal_line_coding AS code
+        ON code.line_id = line.id AND code.dimension_id = change.value ->> '$.dimension'
+      WHERE change.value ->> '$.value' IS NOT code.value
+    `).bind(JSON.stringify(changes), new Date().toISOString(), currentActor().id, entry.id, input.includeReversal ? 1 : 0).run();
+  } catch (error) {
+    await databaseError(db, error);
+  }
+  return getJournalEntry(db, input.entryId);
+}
+
 type JournalEntryRow = {
   id: string;
   sequence: number;
@@ -593,9 +660,22 @@ export async function getJournalEntry(db: D1Database, id: string) {
     rowNumber: number; fileFingerprint: string; journalLineId: string; linkedBy: string;
   }>();
 
+  const { results: codingChanges } = await db.prepare(`
+    SELECT change.line_id AS lineId, change.dimension_id AS dimensionId, change.previous_value AS previousValue,
+      change.value, change.changed_at AS changedAt, grant.name AS changedBy
+    FROM journal_coding_changes AS change
+    JOIN journal_lines AS line ON line.id = change.line_id
+    JOIN access_grants AS grant ON grant.id = change.changed_by
+    WHERE line.entry_id = ? ORDER BY change.id
+  `).bind(id).all<{
+    lineId: string; dimensionId: string; previousValue: string | null; value: string | null;
+    changedAt: string; changedBy: string;
+  }>();
+
   return {
     ...header,
     statementRows,
+    codingChanges,
     postedBy: { id: postedById, name: postedByName },
     source: entrySource,
     lines: results.map(({ sourceType: type, sourceId: ref, coding, ...line }) => ({

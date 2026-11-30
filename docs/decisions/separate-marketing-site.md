@@ -9,8 +9,8 @@ deployment prompt, and link to the application repository. It can link to
 
 The application repository contains the Worker, D1 migrations, deploy
 command, and instructions to operate a set of Books. A clone starts the
-read-only Ledger at the Worker root and serves agent setup instructions at
-`/llms.txt`.
+read-only Ledger at the Worker root and serves the agent skill at
+`/skill.md`.
 
 A change to the public site requires a deployment of that site. It needs no
 release of the application and no change to an owner's D1 database.

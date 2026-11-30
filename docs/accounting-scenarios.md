@@ -517,6 +517,14 @@ The test opens the D1 database file with SQLite and sends each statement below. 
 | Change the amount of a posted line | `UPDATE journal_lines SET amount = amount * 2 WHERE entry_id = (SELECT id FROM journal_entries WHERE memo = 'Cash sale')` | Posted Journal Lines are read-only. |
 | Delete the lines of a posted entry | `DELETE FROM journal_lines WHERE entry_id = (SELECT id FROM journal_entries WHERE memo = 'Cash sale')` | Posted Journal Lines are read-only. |
 | Add a line to a posted entry | `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) SELECT 'extra', id, 3, 'cash', 100 FROM journal_entries WHERE memo = 'Cash sale'` | Posted Journal Lines are read-only. |
+| Change the coding of a posted line with no change record | `UPDATE journal_line_coding SET value = 'Studio'` | Posted Journal Line coding needs a change record. |
+| Delete the coding of a posted line with no change record | `DELETE FROM journal_line_coding` | Posted Journal Line coding needs a change record. |
+| Add coding to a posted line with no change record | `INSERT INTO journal_line_coding (line_id, dimension_id, value) SELECT id, 'project', 'Office' FROM journal_lines WHERE entry_id = (SELECT id FROM journal_entries WHERE memo = 'Cash sale')` | Posted Journal Line coding needs a change record. |
+| Record a coding change in the closed period | `INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by) VALUES ((SELECT line.id FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id WHERE entry.memo = 'Supplier cost' AND line.account_id = 'supplies'), 'project', 'Office', 'Studio', '2026-03-10T00:00:00.000Z', 'root')` | coding_closed |
+| Record a coding change as a viewer | `INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by) VALUES ((SELECT line.id FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id WHERE entry.memo = 'Fee entered by hand' AND line.account_id = 'supplies'), 'project', 'Office', 'Studio', '2026-03-10T00:00:00.000Z', (SELECT id FROM access_grants WHERE role = 'viewer'))` | coding_actor_invalid |
+| Record a coding change with another old value | `INSERT INTO journal_coding_changes (line_id, dimension_id, previous_value, value, changed_at, changed_by) VALUES ((SELECT line.id FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id WHERE entry.memo = 'Fee entered by hand' AND line.account_id = 'supplies'), 'project', NULL, 'Studio', '2026-03-10T00:00:00.000Z', 'root')` | coding_change_stale |
+| Change a coding change record | `UPDATE journal_coding_changes SET changed_by = 'root'` | coding_change_fixed |
+| Delete the coding change records | `DELETE FROM journal_coding_changes` | coding_change_fixed |
 | Move a posted entry to another date | `UPDATE journal_entries SET posting_date = '2026-03-01' WHERE memo = 'Cash sale'` | Posted Journal Entries are read-only. |
 | Mark a posted entry as not posted | `UPDATE journal_entries SET posted = 0 WHERE memo = 'Cash sale'` | Posted Journal Entries are read-only. |
 | Delete a posted entry | `DELETE FROM journal_entries WHERE memo = 'Cash sale'` | Posted Journal Entries are read-only. |
@@ -528,6 +536,8 @@ The test opens the D1 database file with SQLite and sends each statement below. 
 | Change the totals of a close record | `UPDATE period_closes SET snapshot = '{}'` | period_close_fixed |
 | Delete the close records | `DELETE FROM period_closes` | period_close_fixed |
 | Insert a close for a period that has not ended | `INSERT INTO period_closes (id, period_end, closed_at, closed_by, checks, snapshot) VALUES ('direct', '2999-12-31', '2026-03-01T00:00:00.000Z', 'root', '[]', '{}')` | period_not_ended |
+| Change the coding of an issued Invoice line | `UPDATE invoice_lines SET coding = '{"project":"Studio"}'` | invoice_is_issued |
+| Change the coding of an approved Bill line | `UPDATE bill_lines SET coding = '{"project":"Studio"}' WHERE bill_id IN (SELECT id FROM bills WHERE status != 'draft')` | bill_is_approved |
 | Change the number of an issued Invoice | `UPDATE invoices SET number = 'INV-99', revision = revision + 1 WHERE status = 'issued'` | invoice_is_issued |
 | Return a void Invoice to issued | `UPDATE invoices SET status = 'issued', void_journal_entry_id = NULL, revision = revision + 1 WHERE status = 'void'` | invoice_is_void |
 | Void an issued Invoice with no reversal | `UPDATE invoices SET status = 'void', void_journal_entry_id = journal_entry_id, revision = revision + 1 WHERE status = 'issued'` | invoice_is_issued |

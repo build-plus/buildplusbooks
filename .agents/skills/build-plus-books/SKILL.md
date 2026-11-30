@@ -1,6 +1,6 @@
 ---
 name: build-plus-books
-description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, accrual reports, aging, and period close.
+description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, accrual reports, period close, and custom accounting scenarios.
 ---
 
 # Build Plus Books
@@ -12,7 +12,7 @@ Build Plus Books is an append-only double-entry ledger. Each deployment has one 
 1. Connect the MCP client to the Worker at `/mcp` over Streamable HTTP. Use your token from secret storage in the `Authorization: Bearer` header. Use the token of your own access grant. Use the owner token of the deployment only to set up the Books and to grant access.
 2. Call `get_my_access` to read your role. Each tool description gives the role that it needs. A `viewer` reads. A `bookkeeper` also posts entries and works with documents and bank files. An `accountant` also changes settings, closes periods, and writes off Invoices. A manual entry with the source `invoice`, `bill`, or `customer_credit` changes a balance due and also needs `accountant`. An `owner` also grants and revokes access.
 3. Call `get_books_config`. Confirm the Books name, currency, time zone, and closed-through date before changing records. Use the returned account IDs and coding values.
-4. With the repository, read `llms.txt` for setup and `README.md` for CLI examples and deployment. Without it, the Worker serves this skill at `/skill.md` and the setup instructions at `/llms.txt`.
+4. With the repository, read `README.md` for setup and deployment and `docs/guide.md` for settings, CLI examples, and tool details. Without it, the Worker serves this skill at `/skill.md`.
 
 The browser at `/ledger` shows posted entries and lines. It has no route that writes. Use the MCP tools for all writes. Read successful results at `structuredContent.result`. Keep tokens and full taxpayer IDs out of the conversation and reports.
 
@@ -28,7 +28,9 @@ Only an owner does this, on the request of the owner of the Books. `grant_access
 
 - Send amounts as exact integer strings in the Books currency's minor units. Debits are positive. Credits are negative. Each entry needs at least two nonzero lines that sum to zero.
 - Use the posting date in `YYYY-MM-DD` form. Preserve the source reference when one exists. For a retry, use the same idempotency key and input. A different input with a used key is an error. If a result is uncertain, read the Journal before starting a different posting.
-- A posted entry is permanent. It has an entry number in `sequence` and the grant that posted it in `postedBy`. No tool edits or deletes it. Correct it with `reverse_journal_entry` on a date on or after the original date. Post a replacement if needed.
+- A posted entry is permanent. It has an entry number in `sequence` and the grant that posted it in `postedBy`. No tool deletes it or edits its accounts, amounts, dates, or sources. Correct it with `reverse_journal_entry` on a date on or after the original date. Post a replacement if needed.
+- Coding is the one part of a posted entry that can change. Use `recode_journal_entry` with the entry ID and, for each line, the dimensions to change: a value sets a dimension and `null` removes it. It keeps required coding and adds each change to `codingChanges` on the entry. The reversal of the entry, or the entry that it reverses, takes the same change, so the two still offset in each dimension. Send `includeReversal: false` to change one entry alone. The line of an Invoice or a Bill takes the coding of its Journal Line. Do not reverse an entry to fix its coding.
+- The `postedCoding` setting in `get_books_config` decides when coding can change: `open_periods` (the default) for entries after the closed-through date, `any_period` for closed periods too, and `fixed` for never. An accountant changes it with `configure_books`. Change it only on the request of the owner of the Books.
 - An entry has one reversal. To restore a reversed entry, reverse the reversal or post the entry again with a new idempotency key.
 
 ## Work with Invoices
@@ -74,7 +76,7 @@ source rows and protect against duplicates.
    command. Read each outcome before you retry. Viewer access can preview.
    Use a Bookkeeper grant for writes.
 
-See **Import a bank CSV** in the repository README for mapping examples.
+See **Import a bank CSV** in `docs/guide.md` for mapping examples.
 
 ## Run reports
 
@@ -93,3 +95,27 @@ See **Import a bank CSV** in the repository README for mapping examples.
 ## Change the Ledger
 
 The owner can change the deployed source. Add a SQL migration for each schema change and keep the triggers that protect posted records. Create each table after the tables that it refers to, so a database export restores in order. Add a step to `test/ledger.test.mjs` for each new behavior and run `npm run docs:scenarios`. The test writes `docs/accounting-scenarios.md` from the responses of the Worker. Review each changed line of that document. Run `npm run check:beancount` to compare the reported balances with Beancount. Run `npm run backup -- --book <slug>` before a deploy that changes the schema.
+
+## Save and run a custom scenario
+
+1. When the user wants to keep a check from their own accounting work, choose
+   a stable scenario ID. Use fixed report dates or posted Journal Entry IDs.
+   Ask the user to confirm the expected amounts or lines from reviewed work.
+2. Use `upsert_accounting_scenario` with an Accountant grant. Use revision
+   zero for a new ID. To edit a scenario, read its current revision with
+   `list_accounting_scenarios`. Send all checks that the user wants to keep.
+3. Use `run_accounting_scenario` to compare each expectation with the Books.
+   Report the actual value and the difference if a check fails. Keep the
+   expected value until the user approves a change. A Viewer can run checks.
+
+## Send product feedback
+
+If the user asks to send a bug report or feature request, show the exact text
+and get their approval. Use fictional values for any examples. Keep private
+accounting data, scenario definitions, credentials, and personal data in the
+user's environment.
+
+Use `submit_feedback` on the separate feedback MCP server at
+`https://buildplusbooks.com/mcp`. Give it a UUID as `idempotencyKey`. Use the
+same ID and text if a retry is needed. Give the user the returned ticket ID.
+The feedback connection uses its own endpoint and needs no Books token.

@@ -1,11 +1,13 @@
 # Build Plus Books docs
 
 Use the [project README](../README.md) to install, run, or deploy Build Plus
-Books. Agents can start with [llms.txt](../llms.txt) and load the
+Books. Agents load the
 [Build Plus Books skill](../.agents/skills/build-plus-books/SKILL.md).
 
 ## Current behavior
 
+- [Guide](./guide.md) gives the settings, roles, tools, Invoices and Bills,
+  bank CSV import, period close, backups, custom scenarios, and verification.
 - [Accounting scenarios](./accounting-scenarios.md) shows the Journal Entries,
   reports, period closes, access grants, Bills, Invoice settlements, and
   database refusals from a test that runs the Worker against local D1.
