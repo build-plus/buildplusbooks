@@ -1,20 +1,33 @@
 # Build Plus Books
 
-> A self-hosted double-entry ledger. Each set of Books has one Cloudflare Worker and one D1 database. Agents work through MCP. The browser Ledger is read-only.
+> A self-hosted double-entry ledger. Each set of Books has one Cloudflare Worker and one D1 database. Agents work through MCP. The Journal is append-only and supports a period close. The browser Ledger is read-only.
 
 ## Set up a local copy
 
 Run these commands from the repository root.
 
-1. Run `npm ci` with Node.js 22 or newer.
-2. Copy `.dev.vars.example` to `.dev.vars`. Set different random values for `LEDGER_AGENT_TOKEN` and `LEDGER_VIEW_TOKEN`. Keep the values in local or Cloudflare secret storage.
+1. Run `npm ci` with Node.js 22.13 or newer.
+2. Copy `.dev.vars.example` to `.dev.vars`. Set different random values for `LEDGER_AGENT_TOKEN` and `LEDGER_VIEW_TOKEN`. `LEDGER_AGENT_TOKEN` is the owner token of the deployment. Keep the values in local or Cloudflare secret storage.
 3. Run `npm run db:local` and then `npm run dev`.
-4. Use the Worker URL from Wrangler. Connect an MCP client over Streamable HTTP at `/mcp`. Send the agent token in the `Authorization: Bearer <agent-token>` header. Use the view token to open `/ledger` in a browser.
-5. Call `get_books_config`, then use `configure_books` to set the name, base currency, chart of accounts, and coding. Use the chart in `README.md` as an example.
+4. Use the Worker URL from Wrangler. Connect an MCP client over Streamable HTTP at `/mcp`. Send the owner token or the token of an access grant in the `Authorization: Bearer <token>` header. Use the view token to open `/ledger` in a browser.
+5. Call `get_books_config`, then use `configure_books` to set the name, base currency, time zone, fiscal year start, business details, control accounts, chart of accounts, and coding. Use the settings in `README.md` as an example.
+6. Use `grant_access` to give each other person and agent its own token with a role. Keep the owner token for setup and access changes.
 
 ## Deploy in Cloudflare
 
 When the owner requests a deploy, confirm the target account and the name of the Books. Use Wrangler sign-in and the per-Books secrets file described in `README.md`. Run `npm run deploy:book -- --book <slug> --account <account-id> --secrets-file <path>`. Keep the generated `.books/<slug>.json` for updates. The same command reuses its D1 database.
+
+## Use a deployed Ledger
+
+An agent with only the Worker URL and a token can work without the repository. Read `/skill.md` on the Worker for the workflows. Connect to `/mcp` and call `get_books_config` first.
+
+For a statement CSV, use a local clone and run `npm run import:bank -- file.csv options.json`.
+Use the CLI to preview the file and review duplicates, matches, or corrections
+before applying rows. See the bank CSV section of the skill.
+
+## Change the Ledger
+
+Add a SQL migration for each schema change. Keep the triggers that protect posted records. Add a step to `test/ledger.test.mjs` for each new behavior, run `npm run docs:scenarios`, and review the changed document. Run `npm run typecheck`, `npm test`, and `npm run check:beancount` before a deploy. Run `npm run backup -- --book <slug>` before a deploy that changes the schema.
 
 ## Project files
 
@@ -22,5 +35,6 @@ These paths refer to files in the cloned repository.
 
 - `README.md` has deploy commands, the example chart, and CSV settings.
 - `docs/README.md` lists plans, decisions, and accounting scenarios.
-- `docs/accounting-scenarios.md` shows the results of the accounting test.
+- `docs/accounting-scenarios.md` shows the results of the accounting test. `docs/accounting-scenarios.beancount` holds the same Journal for Beancount.
+- `docs/decisions/period-close.md` gives the rules of the period close. `docs/decisions/access-and-attribution.md` gives the roles and the access records.
 - `.agents/skills/build-plus-books/SKILL.md` tells agents how to use the Ledger tools.

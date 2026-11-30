@@ -1,30 +1,95 @@
 ---
 name: build-plus-books
-description: Set up and use a Build Plus Books ledger through MCP. Use for its chart of accounts, Journal Entries, Contacts, Invoices, bank CSV imports, and accrual reports.
+description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, accrual reports, aging, and period close.
 ---
 
 # Build Plus Books
 
+Build Plus Books is an append-only double-entry ledger. Each deployment has one Cloudflare Worker and one D1 database for one set of Books.
+
 ## Connect and identify the Books
 
-1. Read `llms.txt` at the repository root for setup. Read `README.md` for CLI examples and deployment.
-2. Connect the MCP client to the Worker at `/mcp` over Streamable HTTP. Use the owner-provided agent token from secret storage.
-3. Call `get_books_config`. Confirm the Books name and currency before changing records. Use the returned account IDs and coding values. Use `configure_books` for the owner's chart and coding changes.
+1. Connect the MCP client to the Worker at `/mcp` over Streamable HTTP. Use your token from secret storage in the `Authorization: Bearer` header. Use the token of your own access grant. Use the owner token of the deployment only to set up the Books and to grant access.
+2. Call `get_my_access` to read your role. Each tool description gives the role that it needs. A `viewer` reads. A `bookkeeper` also posts entries and works with documents and bank files. An `accountant` also changes settings, closes periods, and writes off Invoices. A manual entry with the source `invoice`, `bill`, or `customer_credit` changes a balance due and also needs `accountant`. An `owner` also grants and revokes access.
+3. Call `get_books_config`. Confirm the Books name, currency, time zone, and closed-through date before changing records. Use the returned account IDs and coding values.
+4. With the repository, read `llms.txt` for setup and `README.md` for CLI examples and deployment. Without it, the Worker serves this skill at `/skill.md` and the setup instructions at `/llms.txt`.
 
-The browser at `/ledger` shows posted entries and lines. Use the MCP tools for all writes. Read successful results at `structuredContent.result`. Keep credentials and full taxpayer IDs out of the conversation and reports.
+The browser at `/ledger` shows posted entries and lines. It has no route that writes. Use the MCP tools for all writes. Read successful results at `structuredContent.result`. Keep tokens and full taxpayer IDs out of the conversation and reports.
+
+## Set up the Books
+
+Use `configure_books` for the name, currency, time zone, fiscal year start month, business details, chart of accounts, and coding. Set the control accounts that the owner uses: `receivableAccountId` for Invoices, `taxPayableAccountId` for Invoice tax, `payableAccountId` for Bills, and `customerCreditAccountId` for overpayments. The receivable account is an Asset. The other three are Liabilities. `business` replaces the business details as a whole, so send each detail to keep.
+
+## Grant and revoke access
+
+Only an owner does this, on the request of the owner of the Books. `grant_access` takes a name, a kind (`person` or `agent`), and a role. Give the lowest role that does the work. The result shows the token once. Give it to that person through a private channel and do not repeat it. `revoke_access` takes the grant ID and a reason. `list_access` shows each grant and revoke.
 
 ## Post and correct entries
 
 - Send amounts as exact integer strings in the Books currency's minor units. Debits are positive. Credits are negative. Each entry needs at least two nonzero lines that sum to zero.
-- Use the posting date in `YYYY-MM-DD` form. Preserve the source reference when one exists. For a retry, use the same idempotency key and input. If a result is uncertain, read the Journal before starting a different posting.
-- Correct a posted entry with `reverse_journal_entry` on the applicable posting date. Post a replacement if needed. Read back the entry with `get_journal_entry`.
+- Use the posting date in `YYYY-MM-DD` form. Preserve the source reference when one exists. For a retry, use the same idempotency key and input. A different input with a used key is an error. If a result is uncertain, read the Journal before starting a different posting.
+- A posted entry is permanent. It has an entry number in `sequence` and the grant that posted it in `postedBy`. No tool edits or deletes it. Correct it with `reverse_journal_entry` on a date on or after the original date. Post a replacement if needed.
+- An entry has one reversal. To restore a reversed entry, reverse the reversal or post the entry again with a new idempotency key.
 
-## Use documents and bank CSVs
+## Work with Invoices
 
-- Use `list_contacts` to find an existing Contact. Use `save_contact` to add or update contact and tax details. Load the record's current revision before you edit it.
-- Use `save_invoice` to prepare a draft customer Invoice. Use `issue_invoice` to post the receivable, revenue, and any supplied tax once. Use `get_invoice` with the internal Invoice ID. To find an ID from an Invoice number, inspect the source of likely Journal Entries by date and account. Check the linked receivable lines before you match a receipt.
-- Call `import_bank_csv` in `preview` mode. Map the bank's headers. Check the amount direction, select offsets, and review duplicates. Post selected rows in groups of up to five or use the repository's import command. Use an `invoiceId` for a matching customer receipt so the entry credits the Invoice's receivable account. Read the result for each row before retrying.
+- Use `list_contacts` to find a Contact. Use `save_contact` to add or update one. Load the current revision before an edit. A save replaces the contact details, so send each detail to keep. The tax details stay when the save has no `tax` value. No tool returns a full tax registration number.
+- Use `save_invoice` for a draft and `issue_invoice` to post it once. Use `list_invoices` and `get_invoice` to read. An issued Invoice is fixed. It shows its `balanceDue`, its `settlement` (`open`, `partial`, or `settled`), and each entry in `applications`.
+- Record a payment with `record_invoice_payment` or with a bank CSV row that has the `invoiceId`. A lower amount is a partial payment. The part above the balance due becomes a credit of the customer. Use `apply_customer_credit` to use that credit on another Invoice of the same Contact. `get_receivables_aging` shows the credit of each customer.
+- Use `credit_invoice` with a reason for a discount, a return, or a price correction. It debits Revenue and the tax that you give. Use `write_off_invoice` for an amount that the customer will not pay. It needs the accountant role and an Expense account.
+- To cancel an issued Invoice with no payments, use `void_invoice`. For an Invoice with payments, reverse each payment entry first. `reverse_journal_entry` refuses the issue entry of an Invoice.
+- For a manual entry that settles an Invoice, give the receivable line the source `{ "type": "invoice", "id": "<invoice ID>" }`.
+
+## Work with Bills
+
+- Use `save_bill` for a draft supplier Bill. Each line names an Expense or Asset account and has one amount with no separate tax. The number of a Bill is the number of the supplier and is unique for that Contact.
+- Use `approve_bill` to post the cost and the payable once on the Bill date. An approved Bill is fixed.
+- Record a payment with `record_bill_payment` or with a money-out bank CSV row that has the `billId`. A payment above the balance due does not post.
+- Use `void_bill` for an approved Bill with no payments. Use `get_payables_aging` for the open Bills by days past due.
+
+## Import a bank CSV
+
+Use `npm run import:bank -- file.csv options.json` from a local checkout.
+The CLI sends the file to the Books. Keep the CSV and token out of chat.
+Use the importer for posting, matching, and corrections so Books can track
+source rows and protect against duplicates.
+
+1. Map the export to Date, Description, and a signed Amount or two amount
+   columns. Map Transaction ID when the institution supplies a stable ID.
+   Keep the original columns if you transform a file. The importer uses the
+   whole row for deduplication. Use `YYYY-MM-DD` for a normalized file.
+2. Preview with no `rows` in the options file. Start with `"reviewOnly": true`
+   for counts and exceptions. Use `previewRows` to inspect selected rows.
+   Check the signs. A card purchase increases the liability with a credit.
+   A card payment reduces the liability with a debit.
+3. Review the candidates before posting. Use `matchJournalLineId` to link a
+   statement row to an existing Journal Line. Use `replaceJournalEntryId`
+   only after the owner confirms the current entry and the replacement.
+   Override a possible duplicate only when you have evidence of a separate
+   transaction. Two sides of a transfer share one Journal Entry.
+   To move an imported amount to another account, post a Journal Entry
+   between the two accounts. Do not reverse the imported entry. The
+   importer does not post a row again after a reversal of its entry.
+4. After review, put the approved selections in `rows` and run the same CLI
+   command. Read each outcome before you retry. Viewer access can preview.
+   Use a Bookkeeper grant for writes.
+
+See **Import a bank CSV** in the repository README for mapping examples.
 
 ## Run reports
 
-Use `get_profit_and_loss` for a range with inclusive `from` and `to` dates. Use `get_balance_sheet` for an inclusive `asOf` date. Both use accrual accounting. Report the date range or cutoff and currency. Trace a difference to the signed Journal Lines. Use `docs/accounting-scenarios.md` to see how the posted lines and reports agree.
+- `get_profit_and_loss` takes inclusive `from` and `to` dates. `get_balance_sheet` and `get_trial_balance` take an inclusive `asOf` date. All use accrual accounting. The Balance Sheet shows profit in Equity as `retainedEarnings` for earlier fiscal years and `currentYearEarnings` for the fiscal year of the cutoff.
+- `get_account_ledger` lists the lines of one account in Journal order with the balance after each line. Use its cursor for the next page.
+- `get_receivables_aging` and `get_payables_aging` list the open documents at a date. `unlinkedBalance` is the part of the control account that no document explains. Trace it with the account ledger.
+- Report the date range or cutoff and the currency. Trace a difference to the signed Journal Lines.
+
+## Close a period
+
+- Call `get_close_status` to read the closed-through date and the close records. Give it a `periodEnd` to run the close checks without a close.
+- Close only when the owner asks. `close_period` needs the accountant role and the last day of a period that has ended in the time zone of the Books. Resolve a failed check first. Issue, approve, or move a draft Invoice or Bill dated in the period. Give each receivable and payable line its document as the source, or reverse a line that has none. Use `acceptFailedChecks` only when the owner accepts the failed check, and say so in the `note`.
+- After a close, no entry, reversal, document, or bank row posts on or before the closed-through date. Post a late event in the open period with the original date as `eventDate`. For a bank CSV row, set `postingDate` on the selected row.
+- Reopen only when the owner asks. `reopen_period` takes the closed-through date and a reason. Post the correction, then close the period again. Each close and reopen stays in the close records with its grant.
+
+## Change the Ledger
+
+The owner can change the deployed source. Add a SQL migration for each schema change and keep the triggers that protect posted records. Create each table after the tables that it refers to, so a database export restores in order. Add a step to `test/ledger.test.mjs` for each new behavior and run `npm run docs:scenarios`. The test writes `docs/accounting-scenarios.md` from the responses of the Worker. Review each changed line of that document. Run `npm run check:beancount` to compare the reported balances with Beancount. Run `npm run backup -- --book <slug>` before a deploy that changes the schema.

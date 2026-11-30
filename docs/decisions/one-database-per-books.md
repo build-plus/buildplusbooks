@@ -12,6 +12,8 @@ update, the command applies pending migrations to that same database. This
 gives each set of Books an independent database and deployment.
 
 Agents use an authenticated MCP endpoint to read and write accounting records.
-The browser uses a separate credential for the read-only Ledger.
+Each person and agent has an access grant with a role in that database. The
+browser opens the read-only Ledger with the view token or the token of a grant.
+[Access and attribution](./access-and-attribution.md)
 [Deployment command](../../scripts/deploy-book.mjs)
 [Worker routes](../../src/index.ts)
