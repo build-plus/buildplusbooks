@@ -22,6 +22,7 @@ Books. Agents load the
 - [Bank reconciliation](./decisions/bank-reconciliation.md)
 - [Access and attribution](./decisions/access-and-attribution.md)
 - [Document balances from the Journal](./decisions/document-balances.md)
+- [Cash-basis reports from the accrual Journal](./decisions/cash-basis-reports.md)
 
 Each decision records one accepted choice and its reasons. If the choice
 changes, write a new decision and mark the old one as superseded.

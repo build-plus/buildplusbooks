@@ -22,6 +22,10 @@ The part of a customer payment above the balance due goes to the customer
 credit account of the Books, on a line that names the Contact. The credit of
 a customer is the sum of those lines.
 
+Cash-basis reports read the same lines: each payment counts a share of the
+lines of its document.
+[Cash-basis reports](./cash-basis-reports.md)
+
 The aging reports and two close checks compare the control accounts with the
 documents. A line of a receivable or payable account with no document shows
 as an unlinked balance.

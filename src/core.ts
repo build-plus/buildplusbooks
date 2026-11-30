@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { currentActor } from "./actor";
+import { type Basis, cashAdjustments, type DocumentEntryLine, unappliedAccounts } from "./cash";
 import { booksEntityId, changeStatement, diff, diffByKey, isEmpty } from "./changes";
 
 export class LedgerError extends Error {
@@ -72,6 +73,12 @@ const codingSchema = z.record(dimensionId, codingValue)
 /** When the coding of a posted entry can change: never, in the open period, or in closed periods too. */
 const postedCoding = z.enum(["fixed", "open_periods", "any_period"]);
 
+/** The basis of a report. The Journal is accrual. The cash basis is a view of it. */
+export const basisSchema = z.enum(["accrual", "cash"])
+  .describe("accrual (the default) or cash. On the cash basis, Invoice revenue and Bill costs count when paid, in proportion to each payment. The reportBasis of the Books in get_books_config is the basis the owner files taxes on.");
+/** The basis the owner files taxes on. Context only: a report takes its basis from the request. */
+const reportBasis = z.enum(["accrual", "cash"]).nullable();
+
 export const configureBooksSchema = z.object({
   name: label.optional(),
   currency: currencyCode.optional(),
@@ -84,6 +91,8 @@ export const configureBooksSchema = z.object({
   fiscalYearStartMonth: fiscalYearStartMonth.optional(),
   business: businessSchema.optional(),
   postedCoding: postedCoding.optional(),
+  reportBasis: reportBasis.optional()
+    .describe("The basis the owner files taxes on: accrual or cash, or null when unknown. Agents pass it as the basis of reports. Reports use accrual when a request names no basis."),
   accounts: z.array(accountSchema).max(250).optional(),
   dimensions: z.array(dimensionSchema).max(50).optional(),
   requiredCoding: z.array(codingRuleSchema).max(250).optional(),
@@ -159,6 +168,7 @@ const booksSchema = z.object({
   fiscalYearStartMonth,
   business: businessSchema,
   postedCoding,
+  reportBasis,
 });
 export type Books = z.infer<typeof booksSchema>;
 type BooksConfig = {
@@ -178,7 +188,7 @@ const booksJson = `
     'receivableAccountId', receivable_account_id, 'taxPayableAccountId', tax_payable_account_id,
     'payableAccountId', payable_account_id, 'customerCreditAccountId', customer_credit_account_id,
     'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business),
-    'postedCoding', posted_coding
+    'postedCoding', posted_coding, 'reportBasis', report_basis
   ) FROM books WHERE id = 1
 `;
 
@@ -369,11 +379,13 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     fiscalYearStartMonth: setting(config.fiscalYearStartMonth, existing?.fiscalYearStartMonth, 1),
     business: setting(config.business, existing?.business, {}),
     postedCoding: setting(config.postedCoding, existing?.postedCoding, "open_periods"),
+    reportBasis: setting(config.reportBasis, existing?.reportBasis, null),
   };
   statements.push(db.prepare(`
     INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
-      payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding,
+      report_basis)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name, currency = excluded.currency, currency_scale = excluded.currency_scale,
       receivable_account_id = excluded.receivable_account_id,
@@ -381,11 +393,11 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
       payable_account_id = excluded.payable_account_id,
       customer_credit_account_id = excluded.customer_credit_account_id,
       time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
-      business = excluded.business, posted_coding = excluded.posted_coding
+      business = excluded.business, posted_coding = excluded.posted_coding, report_basis = excluded.report_basis
   `).bind(
     books.name, books.currency, books.currencyScale, books.receivableAccountId, books.taxPayableAccountId,
     books.payableAccountId, books.customerCreditAccountId, books.timeZone, books.fiscalYearStartMonth,
-    JSON.stringify(books.business), books.postedCoding,
+    JSON.stringify(books.business), books.postedCoding, books.reportBasis,
   ));
 
   const change = configChange(current, books, config);
@@ -967,6 +979,50 @@ export async function checkDimensions(db: D1Database, ids: string[]) {
   return names;
 }
 
+/**
+ * Each line of each posted entry that has the receivable line of an issued
+ * Invoice, the payable line of an approved Bill, or a customer credit line,
+ * with the value of each of `dimensions` at `codingAt`, in posting order.
+ * The cash basis of the reports reads them. The issue entry of a void
+ * document stays its issue entry. A customer credit line is a line of a
+ * Liability account with the source customer_credit. The class of an account
+ * is fixed after posting, so a change of the customer credit account of the
+ * Books leaves earlier reports as they were.
+ */
+function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: string | null) {
+  const params = new SqlParams();
+  const coding = `json_array(${dimensions.map((dimension) => codingAtSql(params, dimension, codingAt)).join(", ")})`;
+  return [db.prepare(`
+    WITH document (type, id, control, issue, contact) AS (
+      SELECT 'invoice', id, receivable_account_id, journal_entry_id, contact_id FROM invoices WHERE journal_entry_id IS NOT NULL
+      UNION ALL
+      SELECT 'bill', id, payable_account_id, journal_entry_id, contact_id FROM bills WHERE journal_entry_id IS NOT NULL
+    ),
+    credit (account) AS (SELECT id FROM accounts WHERE classification = 'liability'),
+    touched AS (
+      SELECT line.entry_id AS id FROM journal_lines AS line
+      JOIN document ON line.source_type = document.type AND line.source_id = document.id AND line.account_id = document.control
+      UNION
+      SELECT line.entry_id FROM journal_lines AS line JOIN credit ON line.account_id = credit.account
+      WHERE line.source_type = 'customer_credit'
+    )
+    SELECT entry.id AS entryId, entry.posting_date AS postingDate,
+      entry.source_type AS entrySourceType, entry.source_id AS entrySourceId,
+      entry.reverses_entry_id AS reversesEntryId, entry.contact_id AS contactId,
+      line.id AS lineId, line.account_id AS accountId, CAST(line.amount AS TEXT) AS amount,
+      document.type AS documentType, document.id AS documentId, document.contact AS documentContactId,
+      document.issue = entry.id AS isIssue,
+      line.source_type = 'customer_credit' AND line.account_id IN (SELECT account FROM credit) AS isCustomerCredit,
+      ${coding} AS coding
+    FROM touched
+    JOIN journal_entries AS entry ON entry.id = touched.id
+    JOIN journal_lines AS line ON line.entry_id = entry.id
+    LEFT JOIN document ON line.source_type = document.type AND line.source_id = document.id AND line.account_id = document.control
+    WHERE entry.posted = 1
+    ORDER BY entry.sequence, line.line_number
+  `).bind(...params.values)];
+}
+
 /** What a report adds up each account by: nothing, the value of a dimension, or the Contact of the entry. */
 export type Grouping = { kind: "none" } | { kind: "dimension"; dimensionId: string } | { kind: "contact" };
 
@@ -978,7 +1034,7 @@ export type Grouping = { kind: "none" } | { kind: "dimension"; dimensionId: stri
  */
 export async function accountSums(
   db: D1Database,
-  input: { from: string | null; to: string; profitOnly: boolean; scope?: LineScope; grouping?: Grouping },
+  input: { from: string | null; to: string; profitOnly: boolean; scope?: LineScope; grouping?: Grouping; basis?: Basis },
 ) {
   const scope = input.scope ?? {};
   const grouping = input.grouping ?? { kind: "none" };
@@ -990,7 +1046,13 @@ export async function accountSums(
     AND (${fromRef} IS NULL OR entry.posting_date >= ${fromRef})
     AND (${params.add(Number(input.profitOnly))} = 0 OR account.classification IN ('revenue', 'expense'))`;
   const where = conditions + lineScopeSql(params, scope);
-  const [chart, sums] = await db.batch<TotalRow | { accountId: string; groupKey: string | null; high: string; low: string }>([
+  // The cash basis reads the dimensions of the filter and of the grouping on each document line.
+  const dimensions = [...new Set([
+    ...Object.keys(scope.coding ?? {}),
+    ...(grouping.kind === "dimension" ? [grouping.dimensionId] : []),
+  ])];
+  const cash = input.basis === "cash" ? documentLinesStatement(db, dimensions, scope.codingAt ?? null) : [];
+  const [chart, sums, documentLines] = await db.batch<TotalRow | { accountId: string; groupKey: string | null; high: string; low: string } | DocumentEntryLine>([
     db.prepare(`
       SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
         account.classification, books.currency
@@ -1006,15 +1068,45 @@ export async function accountSums(
       WHERE ${where}
       GROUP BY line.account_id, groupKey
     `).bind(...params.values),
+    ...cash,
   ]);
   const rows = chart.results as (TotalRow | (Omit<TotalRow, "accountId"> & { accountId: null }))[];
   const first = rows[0];
   if (!first) throw new LedgerError("Configure the Books before running reports.", 409);
+  if (documentLines) {
+    // The cash basis reports unapplied payments on two accounts of its own, in name order with the chart.
+    for (const account of Object.values(unappliedAccounts)) {
+      const name = account.accountName.toLowerCase();
+      const at = rows.findIndex((row) => row.accountId !== null && row.accountName.toLowerCase() > name);
+      rows.splice(at === -1 ? rows.length : at, 0, { ...account, currency: first.currency });
+    }
+  }
   const groups = new Map<string, Map<string | null, bigint>>();
+  const addTo = (accountId: string, key: string | null, amount: bigint) => {
+    if (!groups.has(accountId)) groups.set(accountId, new Map());
+    const group = groups.get(accountId)!;
+    group.set(key, (group.get(key) ?? 0n) + amount);
+  };
   for (const row of sums.results as { accountId: string; groupKey: string | null; high: string; low: string }[]) {
-    const signed = BigInt(row.high) * BigInt(totalBase) + BigInt(row.low);
-    if (!groups.has(row.accountId)) groups.set(row.accountId, new Map());
-    groups.get(row.accountId)!.set(row.groupKey, signed);
+    addTo(row.accountId, row.groupKey, BigInt(row.high) * BigInt(totalBase) + BigInt(row.low));
+  }
+  if (documentLines) {
+    // The posted lines are the accrual basis. The cash adjustments in the same dates and scope turn them into the cash basis.
+    const reported = new Set(rows.map(({ accountId }) => accountId));
+    const filters = Object.entries(scope.coding ?? {}).map(([dimension, values]) => ({
+      index: dimensions.indexOf(dimension),
+      values: new Set(values.map((value) => value ?? "")),
+    }));
+    const groupIndex = grouping.kind === "dimension" ? dimensions.indexOf(grouping.dimensionId) : -1;
+    for (const line of cashAdjustments(documentLines.results as DocumentEntryLine[])) {
+      if (line.postingDate > input.to || (input.from !== null && line.postingDate < input.from)) continue;
+      if (!reported.has(line.accountId)) continue;
+      if (!filters.every(({ index, values }) => values.has(line.coding[index] ?? ""))) continue;
+      if (scope.contactId !== undefined && line.contactId !== scope.contactId) continue;
+      const key = grouping.kind === "dimension" ? line.coding[groupIndex] ?? null
+        : grouping.kind === "contact" ? line.contactId : null;
+      addTo(line.accountId, key, line.amount);
+    }
   }
   const accounts = rows.flatMap(({ currency: _currency, ...account }) => account.accountId === null ? [] : [{
     ...account,
@@ -1024,9 +1116,9 @@ export async function accountSums(
 }
 
 export async function reportTotals(
-  db: D1Database, from: string | null, to: string, profitOnly: boolean, scope: LineScope = {},
+  db: D1Database, from: string | null, to: string, profitOnly: boolean, scope: LineScope = {}, basis: Basis = "accrual",
 ) {
-  const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly, scope });
+  const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly, scope, basis });
   const accounts = sums.map(({ groups, ...account }) => {
     const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n);
     return {
@@ -1041,29 +1133,33 @@ export async function reportTotals(
   return { currency, accounts, totals };
 }
 
-export async function getProfitAndLoss(db: D1Database, { from, to }: z.infer<typeof profitAndLossSchema>) {
+export async function getProfitAndLoss(
+  db: D1Database, { from, to, basis = "accrual" }: z.infer<typeof profitAndLossSchema> & { basis?: Basis },
+) {
   checkDateRange(from, to);
-  const { currency, accounts, totals } = await reportTotals(db, from, to, true);
+  const { currency, accounts, totals } = await reportTotals(db, from, to, true, {}, basis);
   return {
-    currency, from, to, accounts,
+    currency, basis, from, to, accounts,
     revenue: (-totals.revenue).toString(),
     expenses: totals.expense.toString(),
     netProfit: (-totals.revenue - totals.expense).toString(),
   };
 }
 
-export async function getBalanceSheet(db: D1Database, { asOf }: z.infer<typeof balanceSheetSchema>) {
+export async function getBalanceSheet(
+  db: D1Database, { asOf, basis = "accrual" }: z.infer<typeof balanceSheetSchema> & { basis?: Basis },
+) {
   const [{ currency, accounts, totals }, books] = await Promise.all([
-    reportTotals(db, null, asOf, false),
+    reportTotals(db, null, asOf, false, {}, basis),
     currentBooks(db),
   ]);
   // Profit before the fiscal year of the cutoff is retained earnings.
   const yearStart = fiscalYearStart(asOf, books?.fiscalYearStartMonth ?? 1);
-  const year = await reportTotals(db, yearStart, asOf, true);
+  const year = await reportTotals(db, yearStart, asOf, true, {}, basis);
   const earnings = -totals.revenue - totals.expense;
   const currentYearEarnings = -year.totals.revenue - year.totals.expense;
   return {
-    currency, asOf,
+    currency, basis, asOf,
     accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
     assets: totals.asset.toString(),
     liabilities: (-totals.liability).toString(),

@@ -171,7 +171,9 @@ the role that it needs.
 
 ## Reports
 
-All reports use accrual accounting and inclusive dates. `get_profit_and_loss`
+Reports use inclusive dates. The Journal is accrual, and so is each report by
+default. `get_profit_and_loss` and `get_balance_sheet` also take
+`basis: "cash"`, described below. `get_profit_and_loss`
 with only `from` and `to` is the ordinary P&L. Its optional parameters give
 other views of the same lines. Each view keeps the ordinary totals at the top
 of the result (`accounts`, `revenue`, `expenses`, `netProfit`) and adds up to
@@ -217,6 +219,48 @@ add up to the ordinary P&L of the same dates and filter, each period column is
 the P&L of its period, each date column agrees with the Balance Sheet and the
 trial balance of its date, and the lines that `ledgerFilter` selects add up to
 each amount.
+
+### Cash basis
+
+With `basis: "cash"`, the revenue, tax, and cost of an Invoice or a Bill count
+when it is paid: each payment counts each line, with its account and coding,
+in proportion to the amount paid over the document total. The ledger stays
+accrual: the report works the cash basis out from the Journal each time. Every
+view of the P&L takes `basis`, and so does `get_balance_sheet` with or without
+`compareWith`. The rules follow SlowBooks Pro and QuickBooks where they agree.
+
+`reportBasis` in the Books settings records the basis on which the owner files
+taxes (`accrual`, `cash`, or null). It is context only: a report without
+`basis` uses accrual. Agents read it from `get_books_config` and pass it.
+
+| Event | Cash basis |
+| --- | --- |
+| Issue of an Invoice or approval of a Bill | Nothing. |
+| Payment in part or in full, bank CSV row, `apply_customer_credit` | The share of each line on the payment date. A fully paid document counts its lines to the cent. |
+| `credit_invoice` | Nothing. Payments are still measured against the total, so the credited part never counts. |
+| Overpayment, or a payment beyond the total | Unapplied Cash Payment Income on the receipt date (Unapplied Cash Bill Payment Expense for a Bill). Applying the credit to an Invoice moves it to the lines of the Invoice on that date. A refund of the credit takes it out. |
+| `write_off_invoice` | Nothing: no revenue, no tax, and no bad debt for the written-off part. |
+| Void | Nothing. |
+| Reversal of a payment | Takes back what the payment counted, on the reversal date. |
+| Manual entry with a line that names an Invoice or a Bill on its receivable or payable account | A payment of that document. Its other lines count as posted. |
+| Any other manual entry | The same as accrual, also on a receivable or payable account. |
+
+The cash-basis Balance Sheet balances and has no receivable or payable balance
+from a document and no customer credit balance. Tax Payable shows the tax of
+the payments. The two Unapplied accounts appear only on the cash-basis P&L. A receivable or
+payable line with no document stays, and the aging reports show it as
+`unlinkedBalance`. Cash-basis net income equals accrual net income, less the
+change in Invoice balances due, plus the change in Bill balances due, plus the
+change in the other Balance Sheet accounts that differ: unpaid tax and asset
+lines of documents, the tax of a credited or written-off part, and customer
+credits. A cash-basis report has
+no `ledgerFilter`, because its amounts are shares of documents. The trial
+balance, the aging reports, and the close records use accrual.
+[Cash-basis rules and choices](./decisions/cash-basis-reports.md)
+
+```json
+{ "from": "2026-01-01", "to": "2026-12-31", "basis": "cash", "groupBy": "contact" }
+```
 
 ## Invoices and Bills
 

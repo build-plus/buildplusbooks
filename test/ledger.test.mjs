@@ -2323,3 +2323,358 @@ test('Reports break the P&L down by coding, Contact, and period, and each view t
 	await refused('get_profit_and_loss', { ...november, compareWith: [{ from: '2026-10-31', to: '2026-10-01' }] }, /start date/)
 	await refused('get_balance_sheet', { asOf: '2026-11-30', difference: true }, /difference needs compareWith/)
 })
+
+test('Cash-basis reports follow the payments of each Invoice and Bill, and tie to the accrual reports', { timeout: 180_000 }, async (t) => {
+	const { url } = await startWorker(t)
+	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
+	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+	}))
+	t.after(() => mcp.close())
+	async function call(name, args = {}) {
+		const result = await mcp.callTool({ name, arguments: args })
+		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+		return result.structuredContent.result
+	}
+	await call('configure_books', {
+		name: 'Cash Basis Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables',
+		customerCreditAccountId: 'customer-credits',
+		accounts: [
+			account('cash', 'Checking', 'asset', 'debit'),
+			account('receivables', 'Accounts Receivable', 'asset', 'debit'),
+			account('equipment', 'Equipment', 'asset', 'debit'),
+			account('payables', 'Accounts Payable', 'liability', 'credit'),
+			account('sales-tax', 'Sales Tax Payable', 'liability', 'credit'),
+			account('customer-credits', 'Customer Credits', 'liability', 'credit'),
+			account('capital', 'Owner Capital', 'equity', 'credit'),
+			account('sales', 'Sales', 'revenue', 'credit'),
+			account('consulting', 'Consulting', 'revenue', 'credit'),
+			account('supplies', 'Supplies', 'expense', 'debit'),
+			account('bad-debt', 'Bad Debt', 'expense', 'debit'),
+		],
+		dimensions: [{ id: 'project', name: 'Project', values: ['Alpha', 'Beta'] }],
+	})
+	const names = ['Acme', 'Birch', 'Cedar', 'Dover', 'Elm', 'Fir', 'Gale', 'Hale', 'Ivy', 'Supply Co']
+	const contacts = Object.fromEntries(await Promise.all(names.map(async (name) => [name, (await call('save_contact', { name })).id])))
+	const nameOf = new Map(Object.entries(contacts).map(([name, id]) => [id, name]))
+	let keys = 0
+	const key = () => 'cash-basis-' + ++keys
+	/** The nonzero accounts of each Contact in a P&L grouped by Contact. */
+	const byContact = (report) => Object.fromEntries(report.contacts
+		.map(({ contactId, accounts }) => [contactId === null ? 'Unassigned' : nameOf.get(contactId), accounts.map(({ accountId, amount }) => [accountId, amount])])
+		.filter(([, accounts]) => accounts.length))
+	const unappliedIncome = 'cash-basis:unapplied-payment-income'
+	const unappliedExpense = 'cash-basis:unapplied-bill-payment-expense'
+	async function invoice(contact, number, issueDate, lines) {
+		const draft = await call('save_invoice', { contactId: contacts[contact], number, issueDate, lines })
+		return call('issue_invoice', { invoiceId: draft.id })
+	}
+	const pay = (invoiceId, postingDate, amount) =>
+		call('record_invoice_payment', { invoiceId, postingDate, amount, accountId: 'cash', idempotencyKey: key() })
+	const service = (revenueAccountId, unitPrice, extra = {}) => ({ description: 'Work', revenueAccountId, unitPrice, ...extra })
+
+	await call('post_journal_entry', { postingDate: '2025-12-31', idempotencyKey: key(), lines: [line('cash', '1000000'), line('capital', '-1000000')] })
+
+	// Partial payments: each payment counts its share of every line, with the tax and coding of the line.
+	const acme = await invoice('Acme', 'INV-1', '2026-01-05', [
+		service('sales', '60000', { taxAmount: '3000', coding: { project: 'Alpha' } }),
+		service('consulting', '40000', { taxAmount: '2000', coding: { project: 'Beta' } }),
+	])
+	await pay(acme.id, '2026-01-20', '42000')
+	await pay(acme.id, '2026-02-10', '31500')
+	await pay(acme.id, '2026-03-05', '31500')
+
+	// Rounding: a share is in whole cents, and the payment that settles the Invoice counts the rest of each line.
+	const birch = await invoice('Birch', 'INV-2', '2026-01-08', [service('sales', '10000'), service('sales', '10000'), service('consulting', '10000')])
+	await pay(birch.id, '2026-01-25', '10000')
+	await pay(birch.id, '2026-02-25', '20000')
+
+	// A credit counts for nothing, and payments still count their share of the Invoice total, so the credited part never counts.
+	const cedar = await invoice('Cedar', 'INV-3', '2026-02-03', [
+		service('sales', '50000', { taxAmount: '5000' }), service('consulting', '50000', { taxAmount: '5000' }),
+	])
+	await pay(cedar.id, '2026-02-15', '55000')
+	await call('credit_invoice', {
+		invoiceId: cedar.id, postingDate: '2026-02-20', idempotencyKey: key(), amount: '10000', taxAmount: '1000',
+		revenueAccountId: 'sales', reason: 'Discount on the sales line',
+	})
+	await pay(cedar.id, '2026-03-10', '44000')
+
+	// An overpayment counts as Unapplied Cash Payment Income. Applied to another Invoice, it moves to that Invoice on that day.
+	const dover = await invoice('Dover', 'INV-4', '2026-03-02', [service('sales', '20000')])
+	await pay(dover.id, '2026-03-12', '25000')
+	const dover2 = await invoice('Dover', 'INV-5', '2026-04-01', [service('consulting', '12000')])
+	await call('apply_customer_credit', { invoiceId: dover2.id, postingDate: '2026-04-10', idempotencyKey: key(), amount: '5000' })
+	await pay(dover2.id, '2026-05-05', '7000')
+
+	// A write-off counts for nothing: neither the revenue nor the tax that was never paid, nor the bad debt.
+	const elm = await invoice('Elm', 'INV-6', '2026-04-03', [service('sales', '10000', { taxAmount: '1000' })])
+	await pay(elm.id, '2026-04-20', '5500')
+	await call('write_off_invoice', {
+		invoiceId: elm.id, postingDate: '2026-05-15', idempotencyKey: key(), expenseAccountId: 'bad-debt', reason: 'Customer closed',
+	})
+
+	// A void counts for nothing. A reversed payment takes back what it counted, on the date of the reversal.
+	const fir = await invoice('Fir', 'INV-7', '2026-05-04', [service('sales', '8000')])
+	await call('void_invoice', { invoiceId: fir.id, postingDate: '2026-05-06' })
+	const fir2 = await invoice('Fir', 'INV-8', '2026-06-01', [service('sales', '30000')])
+	const firPayment = await pay(fir2.id, '2026-06-10', '12000')
+	await call('reverse_journal_entry', { entryId: firPayment.journalEntryId, postingDate: '2026-07-02', idempotencyKey: key() })
+	await call('void_invoice', { invoiceId: fir2.id, postingDate: '2026-07-03' })
+
+	// A Bill: an expense line and an asset line, each counted as paid, once by payment and once by a bank CSV row.
+	const billDraft = await call('save_bill', {
+		contactId: contacts['Supply Co'], number: 'B-1', billDate: '2026-06-05',
+		lines: [{ description: 'Paper', unitPrice: '8000', accountId: 'supplies' }, { description: 'Printer', unitPrice: '32000', accountId: 'equipment' }],
+	})
+	const bill = await call('approve_bill', { billId: billDraft.id })
+	await call('record_bill_payment', { billId: bill.id, postingDate: '2026-06-15', amount: '10000', accountId: 'cash', idempotencyKey: key() })
+	const bankRow = await call('import_bank_csv', {
+		mode: 'post', csv: 'Date,Details,Amount,Id\n2026-07-15,Supply Co,-300.00,bank-b1\n', accountId: 'cash',
+		mapping: { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } },
+		rows: [{ rowNumber: 2, billId: bill.id }],
+	})
+	assert.equal(bankRow.rows[0].status, 'posted')
+	const voidDraft = await call('save_bill', {
+		contactId: contacts['Supply Co'], number: 'B-2', billDate: '2026-07-01', lines: [{ description: 'Ink', unitPrice: '5000', accountId: 'supplies' }],
+	})
+	await call('approve_bill', { billId: voidDraft.id })
+	await call('void_bill', { billId: voidDraft.id, postingDate: '2026-07-07' })
+
+	// Manual entries. With no document line they count the same on both bases, even on the receivable account.
+	await call('post_journal_entry', { postingDate: '2026-08-01', idempotencyKey: key(), lines: [line('supplies', '1500'), line('cash', '-1500')] })
+	await call('post_journal_entry', { postingDate: '2026-08-02', idempotencyKey: key(), lines: [line('receivables', '2500'), line('sales', '-2500')] })
+	// A manual entry with the receivable line of an Invoice settles it like a payment.
+	const gale = await invoice('Gale', 'INV-9', '2026-08-03', [service('sales', '10000'), service('consulting', '10000')])
+	await call('post_journal_entry', {
+		postingDate: '2026-08-20', idempotencyKey: key(), contactId: contacts.Gale,
+		lines: [line('cash', '5000'), { accountId: 'receivables', amount: '-5000', source: { type: 'invoice', id: gale.id } }],
+	})
+	// A refund of a customer credit takes back Unapplied Cash Payment Income.
+	const hale = await invoice('Hale', 'INV-10', '2026-08-10', [service('sales', '10000')])
+	await pay(hale.id, '2026-08-12', '12000')
+	await call('post_journal_entry', {
+		postingDate: '2026-09-03', idempotencyKey: key(), contactId: contacts.Hale,
+		lines: [{ accountId: 'customer-credits', amount: '2000', source: { type: 'customer_credit', id: contacts.Hale } }, line('cash', '-2000')],
+	})
+	// A manual payment beyond the total of a Bill counts the excess as Unapplied Cash Bill Payment Expense.
+	const overpaidDraft = await call('save_bill', {
+		contactId: contacts['Supply Co'], number: 'B-3', billDate: '2026-09-01', lines: [{ description: 'Toner', unitPrice: '1000', accountId: 'supplies' }],
+	})
+	const overpaid = await call('approve_bill', { billId: overpaidDraft.id })
+	await call('post_journal_entry', {
+		postingDate: '2026-09-05', idempotencyKey: key(), contactId: contacts['Supply Co'],
+		lines: [{ accountId: 'payables', amount: '1500', source: { type: 'bill', id: overpaid.id } }, line('cash', '-1500')],
+	})
+
+	// Payments beyond the total, then a reversal, then a payment. A manual entry with no Contact counts for the Contact of the Invoice.
+	const ivy = await invoice('Ivy', 'INV-11', '2026-10-01', [service('sales', '10000')])
+	const ivyPayment = await pay(ivy.id, '2026-10-02', '10000')
+	await call('post_journal_entry', {
+		postingDate: '2026-10-03', idempotencyKey: key(),
+		lines: [line('cash', '2000'), { accountId: 'receivables', amount: '-2000', source: { type: 'invoice', id: ivy.id } }],
+	})
+	const ivyOver = await call('get_profit_and_loss', { from: '2026-10-03', to: '2026-10-03', groupBy: 'contact', basis: 'cash' })
+	assert.deepEqual(byContact(ivyOver), { Ivy: [[unappliedIncome, '2000']] })
+	await call('reverse_journal_entry', { entryId: ivyPayment.journalEntryId, postingDate: '2026-10-04', idempotencyKey: key() })
+	await pay(ivy.id, '2026-10-05', '8000')
+
+	const months = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10'].map((month) => {
+		const end = new Date(Date.UTC(2026, Number(month), 0)).toISOString().slice(0, 10)
+		return { from: `2026-${month}-01`, to: end }
+	})
+	const cashMonths = await Promise.all(months.map((month) => call('get_profit_and_loss', { ...month, groupBy: 'contact', basis: 'cash' })))
+	assert.deepEqual(cashMonths.map(byContact), [
+		{ Acme: [['consulting', '16000'], ['sales', '24000']], Birch: [['consulting', '3333'], ['sales', '6667']] },
+		{ Acme: [['consulting', '12000'], ['sales', '18000']], Birch: [['consulting', '6667'], ['sales', '13333']], Cedar: [['consulting', '25000'], ['sales', '25000']] },
+		{ Acme: [['consulting', '12000'], ['sales', '18000']], Cedar: [['consulting', '20000'], ['sales', '20000']], Dover: [['sales', '20000'], [unappliedIncome, '5000']] },
+		{ Dover: [['consulting', '5000'], [unappliedIncome, '-5000']], Elm: [['sales', '5000']] },
+		{ Dover: [['consulting', '7000']] },
+		{ Fir: [['sales', '12000']], 'Supply Co': [['supplies', '2000']] },
+		{ Fir: [['sales', '-12000']], 'Supply Co': [['supplies', '6000']] },
+		{ Gale: [['consulting', '2500'], ['sales', '2500']], Hale: [['sales', '10000'], [unappliedIncome, '2000']], Unassigned: [['sales', '2500'], ['supplies', '1500']] },
+		{ Hale: [[unappliedIncome, '-2000']], 'Supply Co': [['supplies', '1000'], [unappliedExpense, '500']] },
+		{ Ivy: [['sales', '10000']] },
+	])
+	for (const report of cashMonths) {
+		assert.equal(report.basis, 'cash')
+		assert.equal(report.contacts.some((row) => 'ledgerFilter' in row), false)
+	}
+
+	// A fully paid document with no credit counts the same on both bases. A credit, a write-off, an overpayment, and an open Invoice do not.
+	const year = { from: '2026-01-01', to: '2026-12-31' }
+	const [cashYear, accrualYear] = await Promise.all(['cash', 'accrual'].map((basis) => call('get_profit_and_loss', { ...year, groupBy: 'contact', basis })))
+	const cashTotals = byContact(cashYear)
+	const accrualTotals = byContact(accrualYear)
+	for (const name of ['Acme', 'Birch', 'Dover', 'Hale', 'Ivy', 'Unassigned']) assert.deepEqual(cashTotals[name], accrualTotals[name], name)
+	// The credit of 10,000 on the sales line lowers both lines on the cash basis, by the share of the total that was never paid.
+	assert.deepEqual([cashTotals.Cedar, accrualTotals.Cedar], [[['consulting', '45000'], ['sales', '45000']], [['consulting', '50000'], ['sales', '40000']]])
+	assert.deepEqual([cashTotals['Supply Co'], accrualTotals['Supply Co']], [[['supplies', '9000'], [unappliedExpense, '500']], [['supplies', '9000']]])
+	assert.deepEqual(cashTotals.Elm, [['sales', '5000']])
+	assert.deepEqual(accrualTotals.Elm, [['bad-debt', '5500'], ['sales', '10000']])
+	assert.equal(cashTotals.Fir, undefined)
+	assert.deepEqual([cashTotals.Gale, accrualTotals.Gale], [[['consulting', '2500'], ['sales', '2500']], [['consulting', '10000'], ['sales', '10000']]])
+
+	// The basis applies to the coding columns and the period columns too, and each view ties to the plain cash P&L.
+	const january = months[0]
+	const plainJanuary = await call('get_profit_and_loss', { ...january, basis: 'cash' })
+	assert.deepEqual([plainJanuary.revenue, plainJanuary.expenses], ['50000', '0'])
+	const byProject = await call('get_profit_and_loss', { ...january, groupBy: 'dimension', dimensionId: 'project', basis: 'cash' })
+	assert.deepEqual(byProject.columns.map(({ label, revenue }) => [label, revenue]), [['Alpha', '24000'], ['Beta', '16000'], ['Uncoded', '10000']])
+	assert.equal(byProject.revenue, plainJanuary.revenue)
+	const alpha = await call('get_profit_and_loss', { ...january, coding: { project: ['Alpha'] }, basis: 'cash' })
+	assert.equal(alpha.revenue, '24000')
+	// A recode of an Invoice line moves its cash amounts. codingAsOf reads the coding before the change.
+	const beforeRecode = new Date(Date.now() - 1).toISOString()
+	await delay(20)
+	const acmeIssue = await call('get_journal_entry', { entryId: acme.journalEntryId })
+	const alphaLine = acmeIssue.lines.find(({ coding: lineCoding }) => lineCoding.project === 'Alpha')
+	await call('recode_journal_entry', { entryId: acme.journalEntryId, lines: [{ lineId: alphaLine.id, coding: { project: 'Beta' } }] })
+	await delay(20)
+	const projectColumns = async (extra) => (await call('get_profit_and_loss', { ...january, groupBy: 'dimension', dimensionId: 'project', basis: 'cash', ...extra }))
+		.columns.map(({ label, revenue }) => [label, revenue])
+	assert.deepEqual(await projectColumns({}), [['Alpha', '0'], ['Beta', '40000'], ['Uncoded', '10000']])
+	assert.deepEqual(await projectColumns({ codingAsOf: beforeRecode }), [['Alpha', '24000'], ['Beta', '16000'], ['Uncoded', '10000']])
+	const compared = await call('get_profit_and_loss', { ...january, compareWith: [months[1]], basis: 'cash' })
+	assert.deepEqual(compared.columns.map(({ netProfit }) => netProfit), [cashMonths[0].netProfit, cashMonths[1].netProfit])
+	assert.equal(compared.columns.some((column) => 'ledgerFilter' in column), false)
+	assert.equal((await call('get_profit_and_loss', january)).basis, 'accrual')
+
+	// Each cash Balance Sheet balances and has no receivable or payable balance from a document.
+	// Its receivable account keeps the manual line with no Invoice, which the aging report shows as unlinked.
+	const cutoffs = ['2025-12-31', ...months.map(({ to }) => to)]
+	const signedOf = (sheet) => Object.fromEntries(sheet.accounts.map(({ accountId, normalBalance, amount }) =>
+		[accountId, normalBalance === 'debit' ? BigInt(amount) : -BigInt(amount)]))
+	const sheets = await Promise.all(cutoffs.map(async (asOf) => {
+		const [cash, accrual, receivables, payables] = await Promise.all([
+			call('get_balance_sheet', { asOf, basis: 'cash' }),
+			call('get_balance_sheet', { asOf }),
+			call('get_receivables_aging', { asOf }),
+			call('get_payables_aging', { asOf }),
+		])
+		assert.equal(cash.basis, 'cash')
+		assert.equal(BigInt(cash.assets), BigInt(cash.liabilities) + BigInt(cash.equity), asOf)
+		assert.equal(signedOf(cash).receivables.toString(), receivables.unlinkedBalance, asOf)
+		assert.equal(signedOf(cash).payables, 0n, asOf)
+		// Cash and capital do not depend on the basis. A customer credit is income on the cash basis.
+		for (const accountId of ['cash', 'capital']) assert.equal(signedOf(cash)[accountId], signedOf(accrual)[accountId], accountId + ' ' + asOf)
+		assert.equal(signedOf(cash)['customer-credits'], 0n, asOf)
+		assert.equal(cash.accounts.some(({ accountId }) => accountId.startsWith('cash-basis:')), false)
+		return { asOf, cash, accrual, receivables: BigInt(receivables.totals.total), payables: BigInt(payables.totals.total) }
+	}))
+
+	// Cash net income is accrual net income, less the change in the receivables of Invoices, plus the change in the payables of Bills,
+	// plus the change in the other Balance Sheet accounts that differ: the unpaid tax and asset lines of documents, the tax of a
+	// written-off or credited part, and customer credits.
+	/** The cash balance less the accrual balance of each other Balance Sheet account, signed. */
+	const deferred = ({ cash, accrual }) => {
+		const cashBalances = signedOf(cash)
+		const accrualBalances = signedOf(accrual)
+		return Object.fromEntries(Object.keys(accrualBalances)
+			.filter((accountId) => !['receivables', 'payables'].includes(accountId))
+			.map((accountId) => [accountId, cashBalances[accountId] - accrualBalances[accountId]])
+			.filter(([, difference]) => difference !== 0n))
+	}
+	const deferredTotal = (sheet) => Object.values(deferred(sheet)).reduce((sum, amount) => sum + amount, 0n)
+	const accrualMonths = await Promise.all(months.map((month) => call('get_profit_and_loss', month)))
+	for (const [index, month] of months.entries()) {
+		const [start, end] = [sheets[index], sheets[index + 1]]
+		const expected = BigInt(accrualMonths[index].netProfit)
+			- (end.receivables - start.receivables)
+			+ (end.payables - start.payables)
+			+ (deferredTotal(end) - deferredTotal(start))
+		assert.equal(BigInt(cashMonths[index].netProfit), expected, month.from)
+	}
+	assert.deepEqual(sheets.map(deferred).map((accounts) => Object.fromEntries(Object.entries(accounts).map(([id, amount]) => [id, amount.toString()]))), [
+		{},
+		{ 'sales-tax': '3000' }, // INV-1: 3,000 of its 5,000 tax is unpaid.
+		{ 'sales-tax': '5500' }, // INV-1: 1,500 unpaid. INV-3: 10,000 less 1,000 credited, less 5,000 counted on February 15.
+		{ 'customer-credits': '5000' }, // The overpayment of INV-4.
+		{ 'sales-tax': '500' }, // INV-6: half its tax is unpaid.
+		{ 'sales-tax': '500' }, // The written-off half stays out of the cash basis.
+		{ 'sales-tax': '500', equipment: '-24000' }, // B-1: 24,000 of the printer is unpaid.
+		{ 'sales-tax': '500' },
+		{ 'customer-credits': '2000', 'sales-tax': '500' }, // The overpayment of INV-10.
+		{ 'sales-tax': '500' },
+		{ 'sales-tax': '500' },
+	])
+
+	// The Books keep the basis the owner files taxes on, as context. A report without basis stays accrual.
+	assert.equal((await call('get_books_config')).books.reportBasis, null)
+	assert.equal((await call('configure_books', { reportBasis: 'cash' })).books.reportBasis, 'cash')
+	const unnamed = await call('get_profit_and_loss', january)
+	assert.deepEqual([unnamed.basis, unnamed.revenue], ['accrual', '130000'])
+	assert.equal((await call('get_balance_sheet', { asOf: january.to })).basis, 'accrual')
+	assert.equal((await call('list_changes', { entityType: 'books' })).changes[0].after.reportBasis, 'cash')
+	// The trial balance stays accrual: the receivables of open Invoices are on it.
+	const trial = await call('get_trial_balance', { asOf: january.to })
+	assert.equal(trial.accounts.find(({ accountId }) => accountId === 'receivables').debit, '83000')
+
+	// A new customer credit account for the Books leaves the earlier cash reports as they were.
+	await call('configure_books', {
+		accounts: [account('deposits', 'Customer Deposits', 'liability', 'credit')], customerCreditAccountId: 'deposits',
+	})
+	assert.deepEqual(byContact(await call('get_profit_and_loss', { ...months[2], groupBy: 'contact', basis: 'cash' })), byContact(cashMonths[2]))
+	const march = await call('get_balance_sheet', { asOf: months[2].to, basis: 'cash' })
+	assert.deepEqual([march.assets, march.liabilities, march.equity], [sheets[3].cash.assets, sheets[3].cash.liabilities, sheets[3].cash.equity])
+
+	// A custom scenario can check a cash-basis figure.
+	await call('upsert_accounting_scenario', {
+		id: 'cash-january', title: 'January on the cash basis',
+		checks: [{ kind: 'profit_and_loss', from: january.from, to: january.to, metric: 'revenue', expected: '50000', basis: 'cash' }],
+	})
+	const run = await call('run_accounting_scenario', { id: 'cash-january' })
+	assert.equal(run.passed, true, JSON.stringify(run))
+})
+
+// The same events as the cash-basis case of docs/plans/fixtures/test_cloudflare_ledger_reference.py, which SlowBooks Pro passes.
+test('Cash-basis reports match the SlowBooks Pro reference fixture', { timeout: 120_000 }, async (t) => {
+	const { url } = await startWorker(t)
+	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
+	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+	}))
+	t.after(() => mcp.close())
+	async function call(name, args = {}) {
+		const result = await mcp.callTool({ name, arguments: args })
+		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+		return result.structuredContent.result
+	}
+	await call('configure_books', {
+		name: 'Reference Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables', accounts,
+	})
+	const customer = await call('save_contact', { name: 'Fixture Customer' })
+	const vendor = await call('save_contact', { name: 'Fixture Vendor' })
+	await call('post_journal_entry', { postingDate: '2025-12-31', idempotencyKey: 'capital', lines: [line('cash', '10000'), line('capital', '-10000')] })
+	await call('post_journal_entry', { postingDate: '2025-12-31', idempotencyKey: 'cash sale', lines: [line('cash', '2000'), line('sales', '-2000')] })
+	const draft = await call('save_invoice', {
+		contactId: customer.id, number: 'INV-01', issueDate: '2026-01-10', dueDate: '2026-02-10',
+		lines: [{ description: 'Service', revenueAccountId: 'sales', unitPrice: '12000', taxAmount: '800' }],
+	})
+	const invoice = await call('issue_invoice', { invoiceId: draft.id })
+	const billDraft = await call('save_bill', {
+		contactId: vendor.id, number: 'COST-01', billDate: '2026-01-15',
+		lines: [{ description: 'Service supplies', unitPrice: '4000', accountId: 'supplies' }],
+	})
+	const bill = await call('approve_bill', { billId: billDraft.id })
+	for (const [postingDate, amount] of [['2026-01-20', '6400'], ['2026-02-05', '6400']]) {
+		await call('record_invoice_payment', { invoiceId: invoice.id, postingDate, amount, accountId: 'cash', idempotencyKey: 'receipt ' + postingDate })
+	}
+	for (const [postingDate, amount] of [['2026-01-25', '1000'], ['2026-02-10', '3000']]) {
+		await call('record_bill_payment', { billId: bill.id, postingDate, amount, accountId: 'cash', idempotencyKey: 'payment ' + postingDate })
+	}
+
+	const profit = async (from, to, basis) => (await call('get_profit_and_loss', { from, to, basis })).netProfit
+	const periods = [['2025-12-31', '2025-12-31'], ['2026-01-01', '2026-01-31'], ['2026-02-01', '2026-02-28']]
+	assert.deepEqual(await Promise.all(periods.map(([from, to]) => profit(from, to, 'cash'))), ['2000', '5000', '3000'])
+	assert.deepEqual(await Promise.all(periods.map(([from, to]) => profit(from, to, 'accrual'))), ['2000', '8000', '0'])
+	const sheet = async (asOf, basis) => {
+		const { assets, liabilities, equity } = await call('get_balance_sheet', { asOf, basis })
+		return [assets, liabilities, equity]
+	}
+	assert.deepEqual(await sheet('2026-01-31', 'cash'), ['17400', '400', '17000'])
+	assert.deepEqual(await sheet('2026-02-28', 'cash'), ['20800', '800', '20000'])
+	assert.deepEqual(await sheet('2026-01-31', 'accrual'), ['23800', '3800', '20000'])
+})

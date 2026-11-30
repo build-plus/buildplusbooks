@@ -3,6 +3,7 @@ import { currentActor } from './actor'
 import {
 	LedgerError,
 	balanceSheetSchema,
+	basisSchema,
 	getBalanceSheet,
 	getJournalEntry,
 	getJournalEntrySchema,
@@ -19,11 +20,13 @@ const scenarioCheck = z.discriminatedUnion('kind', [
 		kind: z.literal('profit_and_loss'),
 		metric: z.enum(['revenue', 'expenses', 'netProfit']),
 		expected: amount,
+		basis: basisSchema.optional(),
 	}).strict().refine(({ from, to }) => from <= to, 'Use an end date on or after the start date.'),
 	balanceSheetSchema.extend({
 		kind: z.literal('balance_sheet'),
 		metric: z.enum(['assets', 'liabilities', 'equity', 'retainedEarnings', 'currentYearEarnings']),
 		expected: amount,
+		basis: basisSchema.optional(),
 	}).strict(),
 	getJournalEntrySchema.extend({
 		kind: z.literal('journal_entry'),

@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
 	accountSums,
 	balanceSheetSchema,
+	basisSchema,
 	checkDateRange,
 	checkDimensions,
 	codingAsOfSchema,
@@ -14,6 +15,7 @@ import {
 	profitAndLossSchema,
 	reportTotals,
 } from './core'
+import type { Basis } from './cash'
 
 /**
  * The P&L tool takes the plain report of a date range, and three optional
@@ -33,6 +35,7 @@ export const profitAndLossReportSchema = profitAndLossSchema.extend({
 		.describe('More periods, each a column after the from-to period. Not with groupBy.'),
 	difference: z.boolean().optional()
 		.describe('With compareWith, add a column for each compared period: the from-to period minus that period.'),
+	basis: basisSchema.default('accrual'),
 })
 
 export const balanceSheetReportSchema = balanceSheetSchema.extend({
@@ -40,6 +43,7 @@ export const balanceSheetReportSchema = balanceSheetSchema.extend({
 		.describe('More cutoff dates, each a column after asOf.'),
 	difference: z.boolean().optional()
 		.describe('With compareWith, add a column for each compared date: asOf minus that date.'),
+	basis: basisSchema.default('accrual'),
 })
 
 type ProfitInput = z.infer<typeof profitAndLossReportSchema>
@@ -53,9 +57,9 @@ const profitOf = (revenue: bigint, expense: bigint) => ({
 })
 
 /** The plain P&L of a range and scope, in the form of get_profit_and_loss. */
-async function plainProfit(db: D1Database, from: string, to: string, scope: LineScope) {
-	const { currency, accounts, totals }: Totals = await reportTotals(db, from, to, true, scope)
-	return { currency, from, to, accounts, ...profitOf(totals.revenue, totals.expense) }
+async function plainProfit(db: D1Database, from: string, to: string, scope: LineScope, basis: Basis) {
+	const { currency, accounts, totals }: Totals = await reportTotals(db, from, to, true, scope, basis)
+	return { currency, basis, from, to, accounts, ...profitOf(totals.revenue, totals.expense) }
 }
 
 /** An amount in the sign of the normal balance of its account. */
@@ -75,6 +79,7 @@ function groupProfit(sums: Sums, key: string | null) {
 
 export async function getProfitAndLossReport(db: D1Database, input: ProfitInput) {
 	const { from, to, groupBy, coding, codingAsOf, compareWith, difference } = input
+	const basis = input.basis ?? 'accrual'
 	checkDateRange(from, to)
 	for (const period of compareWith ?? []) checkDateRange(period.from, period.to)
 	if (groupBy === 'dimension' && !input.dimensionId) throw new LedgerError('Give dimensionId with groupBy dimension.')
@@ -90,10 +95,12 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 	const scope: LineScope = { coding, codingAt: await codingInstant(db, codingAsOf) }
 	// The filter of each column gives get_account_ledger the lines of that column.
 	const filters = { ...(coding ? { coding } : {}), ...(codingAsOf ? { codingAsOf } : {}) }
+	// The account ledger lists posted lines. A cash-basis amount is a share of a document, so it has no ledger filter.
+	const ledgerFilter = (filter: Record<string, unknown>) => basis === 'cash' ? {} : { ledgerFilter: filter }
 
 	if (groupBy === 'dimension' && input.dimensionId) {
 		const dimension = input.dimensionId
-		const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly: true, scope, grouping: { kind: 'dimension', dimensionId: dimension } })
+		const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly: true, scope, grouping: { kind: 'dimension', dimensionId: dimension }, basis })
 		// Read after the sums: a value is never removed, so each value of the sums is in the list.
 		const { results } = await db.prepare('SELECT value FROM dimension_values WHERE dimension_id = ? ORDER BY value')
 			.bind(dimension).all<{ value: string }>()
@@ -103,7 +110,7 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 			value,
 			label: value ?? 'Uncoded',
 			...groupProfit(sums, value),
-			ledgerFilter: { from, to, ...filters, coding: { ...coding, [dimension]: [value] } },
+			...ledgerFilter({ from, to, ...filters, coding: { ...coding, [dimension]: [value] } }),
 		}))
 		const accounts = sums.map(({ groups, ...account }) => {
 			const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n)
@@ -115,14 +122,14 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 			}
 		})
 		return {
-			currency, from, to, ...filters,
+			currency, basis, from, to, ...filters,
 			groupBy: { dimensionId: dimension, dimensionName: names.get(dimension) },
 			columns, accounts, ...totalProfit(sums),
 		}
 	}
 
 	if (groupBy === 'contact') {
-		const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly: true, scope, grouping: { kind: 'contact' } })
+		const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly: true, scope, grouping: { kind: 'contact' }, basis })
 		const ids = [...new Set(sums.flatMap(({ groups }) => [...groups].filter(([key, amount]) => key !== null && amount !== 0n).map(([key]) => key as string)))]
 		const { results } = await db.prepare('SELECT id, name FROM contacts WHERE id IN (SELECT value FROM json_each(?))')
 			.bind(JSON.stringify(ids)).all<{ id: string; name: string }>()
@@ -136,23 +143,23 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 				const signed = groups.get(contactId) ?? 0n
 				return signed === 0n ? [] : [{ accountId, accountName, classification, amount: shown(normalBalance, signed).toString() }]
 			}),
-			ledgerFilter: { from, to, ...filters, contactId },
+			...ledgerFilter({ from, to, ...filters, contactId }),
 		}))
 		const accounts = sums.map(({ groups, ...account }) => {
 			const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n)
 			return { ...account, signedAmount: signed.toString(), amount: shown(account.normalBalance, signed).toString() }
 		})
-		return { currency, from, to, ...filters, groupBy: 'contact' as const, contacts, accounts, ...totalProfit(sums) }
+		return { currency, basis, from, to, ...filters, groupBy: 'contact' as const, contacts, accounts, ...totalProfit(sums) }
 	}
 
 	if (compareWith) {
 		const periods = [{ from, to }, ...compareWith]
-		const reports = await Promise.all(periods.map((period) => plainProfit(db, period.from, period.to, scope)))
+		const reports = await Promise.all(periods.map((period) => plainProfit(db, period.from, period.to, scope, basis)))
 		const [base] = reports
 		const columns: Record<string, unknown>[] = reports.map((report) => ({
 			kind: 'period', label: `${report.from} to ${report.to}`, from: report.from, to: report.to,
 			revenue: report.revenue, expenses: report.expenses, netProfit: report.netProfit,
-			ledgerFilter: { from: report.from, to: report.to, ...filters },
+			...ledgerFilter({ from: report.from, to: report.to, ...filters }),
 		}))
 		const differences = difference ? reports.slice(1) : []
 		for (const report of differences) {
@@ -169,7 +176,7 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 		}
 	}
 
-	return { ...await plainProfit(db, from, to, scope), ...filters }
+	return { ...await plainProfit(db, from, to, scope, basis), ...filters }
 }
 
 /** The totals of every group: the plain P&L of the same lines. */
@@ -211,9 +218,10 @@ const sheetTotals = ['assets', 'liabilities', 'postedEquity', 'retainedEarnings'
 
 export async function getBalanceSheetReport(db: D1Database, input: z.infer<typeof balanceSheetReportSchema>) {
 	const { asOf, compareWith, difference } = input
+	const basis = input.basis ?? 'accrual'
 	if (difference && !compareWith) throw new LedgerError('difference needs compareWith.')
-	if (!compareWith) return getBalanceSheet(db, { asOf })
-	const sheets = await Promise.all([asOf, ...compareWith].map((date) => getBalanceSheet(db, { asOf: date })))
+	if (!compareWith) return getBalanceSheet(db, { asOf, basis })
+	const sheets = await Promise.all([asOf, ...compareWith].map((date) => getBalanceSheet(db, { asOf: date, basis })))
 	const [base] = sheets
 	const pick = (sheet: typeof base) => Object.fromEntries(sheetTotals.map((key) => [key, sheet[key]])) as Record<typeof sheetTotals[number], string>
 	const columns: Record<string, unknown>[] = sheets.map((sheet) => ({
