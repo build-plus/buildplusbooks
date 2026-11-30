@@ -86,3 +86,18 @@ export const detailQuery = <Kind extends ListKind>(kind: Kind, id: string) =>
 		queryFn: ({ signal }) => read<Details[Kind]>(`${kind}/${encodeURIComponent(id)}`, {}, signal),
 		staleTime: 5 * 60_000,
 	})
+
+export type Settings = { postedCoding: NonNullable<BrowserConfig['books']>['postedCoding'] }
+
+/** Saves a setting of the Books. Only a session of an accountant or an owner can. The result is the new settings. */
+export async function saveSettings(settings: Settings) {
+	const response = await fetch('/ledger/api/settings', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+		credentials: 'same-origin',
+		body: JSON.stringify(settings),
+	})
+	const body = (await response.json().catch(() => null)) as (BrowserConfig & { error?: string }) | null
+	if (!response.ok || !body) throw new Error(body?.error ?? 'The Ledger could not save the setting. Try again.')
+	return body
+}

@@ -7,8 +7,8 @@ has one Worker URL and one D1 database. Agents set up the Books, post entries,
 work with customer Invoices, supplier Bills, and Contacts, import bank CSVs,
 run reports, and close periods. Each person and agent has its own access with
 a role, and each entry records who posted it. The browser shows posted records in a
-read-only Ledger: the Journal and each Ledger Account as a sheet, and the
-Invoices, Payables, and Contacts. See [the browser Ledger](#the-browser-ledger).
+Ledger that does not edit records: the Journal and each Ledger Account as a
+sheet, and the Invoices, Payables, and Contacts. See [the browser Ledger](#the-browser-ledger).
 
 The Journal is append-only. A posted Journal Entry has a permanent entry
 number, and no tool deletes it or edits its accounts, amounts, dates, or
@@ -512,8 +512,8 @@ are later work.
 ## The browser Ledger
 
 Open `<worker-url>/ledger` and sign in with the view token or the token of a
-grant. The sidebar has the Ledger, the Invoices, the Payables, and the
-Contacts, and it collapses with the button in the header or ⌘B. The details
+grant. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
+and the Settings, and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
 
 The Ledger states its view in a sentence, such as *Journal Entries of Acme,
@@ -546,8 +546,17 @@ paste into a spreadsheet as dates and numbers. The status bar shows the full
 text of the active cell, and the sum, the average, and the count of a range.
 The next rows read as you scroll.
 
+**Settings** shows the settings of the Books. An accountant or an owner,
+signed in with the token of their access, changes the coding of posted
+entries there: **Fixed**, **Open periods** (the default), or **Any period**,
+the `postedCoding` of `configure_books`. The change log records the change
+with their grant. With the view token or another role, the page only shows
+the settings.
+
 The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
-browser session and has no route that writes. The page CSP allows scripts
+browser session. Its one write is `POST /ledger/api/settings`, which takes
+only `postedCoding`, a JSON body, an `Origin` of the Worker, and a session of
+a grant with the role accountant or owner. The page CSP allows scripts
 from the Worker only, and connections to the Worker and to the GitHub API for
 the version notice.
 

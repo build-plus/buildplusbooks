@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowRight } from 'lucide-react'
 import { isNewerVersion, RELEASES, VERSION } from '../../../src/version'
 
 type Release = { version: string; url: string }
@@ -30,22 +30,15 @@ async function latestRelease(signal: AbortSignal): Promise<Release | null> {
 	return release
 }
 
-/** The version of the Books in the sidebar, and a quiet line when a newer release exists. */
+/** A quiet line in the sidebar when a newer release exists, and nothing when none does. */
 export function VersionNotice() {
 	const latest = useQuery({ queryKey: ['latest-release'], queryFn: ({ signal }) => latestRelease(signal), staleTime: Infinity, retry: false })
 	const newer = latest.data && isNewerVersion(latest.data.version, VERSION) ? latest.data : null
+	if (!newer) return null
 	return (
-		<div className="text-muted-foreground mt-2 text-[11px] leading-4">
-			{newer ? (
-				<a href={newer.url} target="_blank" rel="noreferrer" className="hover:text-foreground flex items-center gap-1.5">
-					<span aria-hidden className="bg-foreground size-1.5 shrink-0 rounded-full" />
-					<span>
-						A newer version is available: {newer.version}
-						<ArrowUpRight className="ml-0.5 inline size-3" />
-					</span>
-				</a>
-			) : null}
-			<p className={newer ? 'mt-0.5 pl-3' : undefined}>Version {VERSION}</p>
-		</div>
+		<a href={newer.url} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground mb-1.5 flex items-center gap-1 text-xs">
+			Upgrade from v{VERSION} to v{newer.version}
+			<ArrowRight aria-hidden className="size-3.5" />
+		</a>
 	)
 }

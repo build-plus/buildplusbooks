@@ -165,11 +165,10 @@ export function LedgerPage() {
 				onSelect={selectView}
 				onPin={(item, pinned) => setPins((current) => ({ ...current, [item.id]: pinned }))}
 			/>
-			<div ref={searchBox} className="flex items-center gap-2 border-b px-4 py-2.5 sm:px-6">
-				<div className="min-w-0 flex-1">
-					<SearchInput value={search} onChange={setSearch} label="Search the entries" placeholder="Search memo, contact, coding, amount, or #number" />
-				</div>
-				<ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} />
+			<div ref={searchBox}>
+				<SearchInput value={search} onChange={setSearch} label="Search the entries" placeholder="Search memo, contact, coding, amount, or #number">
+					<ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} />
+				</SearchInput>
 			</div>
 			<Sheet
 				key={JSON.stringify(filters)}

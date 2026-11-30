@@ -1320,8 +1320,32 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(viewerLogin.status, 303)
 		const viewerConfig = await fetch(url + '/ledger/api/config', { headers: { Cookie: viewerLogin.headers.get('set-cookie').split(';')[0] } })
 		assert.equal((await viewerConfig.json()).viewer, 'Sam Okafor')
+		// The one write of the browser: an accountant changes the coding of posted entries. It runs as the grant.
+		const settings = (session, body, headers = {}) => fetch(url + '/ledger/api/settings', {
+			method: 'POST', body: JSON.stringify(body),
+			headers: { Origin: url, 'Content-Type': 'application/json', Cookie: session, ...headers },
+		})
+		const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0]
+		assert.equal((await settings(cookie, { postedCoding: 'fixed' })).status, 403)
+		assert.equal((await settings(viewerCookie, { postedCoding: 'fixed' })).status, 403)
+		assert.equal((await settings('', { postedCoding: 'fixed' })).status, 401)
+		const settingsGrant = await call('grant_access', { name: 'Browser accountant', kind: 'person', role: 'accountant' })
+		const accountantCookie = (await tokenLogin(settingsGrant.token)).headers.get('set-cookie').split(';')[0]
+		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { Origin: 'https://example.com' })).status, 403)
+		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { Origin: '' })).status, 403)
+		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { 'Content-Type': 'text/plain' })).status, 415)
+		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed', name: 'Renamed Books' })).status, 400)
+		const before = (await call('get_books_config')).books.postedCoding
+		const saved = await settings(accountantCookie, { postedCoding: 'any_period' })
+		assert.equal(saved.status, 200)
+		assert.deepEqual([(await saved.json()).books.postedCoding, (await call('get_books_config')).books.postedCoding], ['any_period', 'any_period'])
+		const [change] = (await viewer.call('list_changes', { entityType: 'books', grantId: settingsGrant.grant.id })).changes
+		assert.deepEqual([change.before, change.after], [{ postedCoding: before }, { postedCoding: 'any_period' }])
+		assert.equal((await settings(accountantCookie, { postedCoding: before })).status, 200)
+		await call('revoke_access', { grantId: settingsGrant.grant.id, reason: 'The browser settings test ended' })
+		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' })).status, 401)
 		assert.equal((await tokenLogin(access.bookkeeper.token)).status, 401)
-		// The browser has no route that writes to the Ledger.
+		// The browser writes nothing but the coding setting above.
 		for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
 			assert.equal((await fetch(url + '/ledger', { method, headers: { Cookie: cookie } })).status, 405)
 			assert.equal((await fetch(url + '/ledger/api/entries', { method, headers: { Cookie: cookie } })).status, 405)

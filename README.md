@@ -4,7 +4,8 @@ Books for your agent. A focused, sturdy ledger you own, your agent manages,
 and your accountant reviews.
 
 Each set of Books is one Cloudflare Worker and one D1 database. Agents work
-through MCP. The Journal is append-only, and the browser Ledger is read-only.
+through MCP. The Journal is append-only, and the browser Ledger shows the Books
+without editing a record.
 
 ## Set up
 
@@ -67,7 +68,9 @@ that changes the schema, run `npm run backup -- --book my-books`.
    Use the owner token only for setup and for access changes.
 4. Open `<worker-url>/ledger` with the view token to see the read-only Ledger.
    It has the Journal and each Ledger Account as a sheet, and the Invoices,
-   Payables, and Contacts. The token of a grant also opens it.
+   Payables, Contacts, and Settings. The token of a grant also opens it. An
+   accountant or owner signed in with their own token can change the coding
+   setting of posted entries on the Settings page.
 
 Agents get their workflows from the
 [Build Plus Books skill](./.agents/skills/build-plus-books/SKILL.md). The

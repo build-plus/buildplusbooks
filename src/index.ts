@@ -104,6 +104,7 @@ import {
 	upsertAccountingScenario, upsertAccountingScenarioSchema,
 } from './scenarios'
 import {
+	browserSettingsSchema,
 	changesQuerySchema,
 	ledgerQuerySchema,
 	listQuerySchema,
@@ -197,7 +198,7 @@ async function signSession(session: string, expiration: string, secret: string) 
  * it. A session of a grant ends when the grant is revoked. The result names
  * who opened the session: null for the view token, else the grant.
  */
-async function browserSession(request: Request, env: Env): Promise<{ viewer: string | null } | null> {
+async function browserSession(request: Request, env: Env): Promise<{ actor: Actor | null } | null> {
 	const cookie = request.headers.get('cookie')?.split(';')
 		.map((part) => part.trim())
 		.find((part) => part.startsWith(browserCookie + '='))
@@ -205,9 +206,9 @@ async function browserSession(request: Request, env: Env): Promise<{ viewer: str
 	if (!env.LEDGER_AGENT_TOKEN || !match || Number(match[2]) <= Math.floor(Date.now() / 1000)) return null
 	const secret = sessionSecret(match[1], env)
 	if (!secret || !equal(match[3], await signSession(match[1], match[2], secret))) return null
-	if (match[1] === viewTokenSession) return { viewer: null }
+	if (match[1] === viewTokenSession) return { actor: null }
 	const grant = await actorOfGrant(env.DB, match[1])
-	return grant ? { viewer: grant.name } : null
+	return grant ? { actor: grant } : null
 }
 
 /** The secret that signs a session. A session of the view token ends when either token changes. */
@@ -429,7 +430,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 }
 
 /** The JSON reads of the browser app. Each one needs a browser session, and none writes. */
-async function serveApi(url: URL, env: Env, viewer: string | null) {
+async function serveApi(url: URL, env: Env, actor: Actor | null) {
 	const db = env.DB
 	const path = url.pathname.slice('/ledger/api/'.length).split('/').map(decodeURIComponent)
 	const query = queryOf(url)
@@ -441,7 +442,7 @@ async function serveApi(url: URL, env: Env, viewer: string | null) {
 	const [resource, id, ...rest] = path
 	if (rest.length) return jsonError('Not found.', 404)
 	let body: unknown
-	if (resource === 'config' && !id) body = await readConfig(db, viewer)
+	if (resource === 'config' && !id) body = await readConfig(db, actor)
 	else if (resource === 'entries' && !id) body = await readLedgerPage(db, parse(ledgerQuerySchema))
 	else if (resource === 'summary' && !id) body = await readLedgerSummary(db, parse(ledgerQuerySchema))
 	else if (resource === 'entries' && id) body = await readEntry(db, id)
@@ -454,7 +455,35 @@ async function serveApi(url: URL, env: Env, viewer: string | null) {
 }
 
 /** The pages of the browser app. Each one opens the same app, which reads the path. */
-const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?)?\/?$/
+const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings)?\/?$/
+
+/**
+ * The one write of the browser: a setting of the Books. It needs a session of
+ * a grant with the role accountant or a higher role, a JSON body, and an
+ * Origin of this Worker, so a form or a page of another site cannot send it.
+ * The change runs as the grant, so the change log records who made it.
+ */
+async function saveBrowserSettings(request: Request, url: URL, env: Env) {
+	if (request.headers.get('origin') !== url.origin) return jsonError('Origin is not allowed.', 403)
+	if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return jsonError('Send the settings as JSON.', 415)
+	const session = await browserSession(request, env)
+	if (!session) return jsonError('Sign in to change the settings.', 401)
+	if (!session.actor || !hasRole(session.actor, 'accountant')) {
+		return jsonError('Only an accountant or an owner changes the settings. Sign in with the token of your access.', 403)
+	}
+	let input: unknown
+	try {
+		input = JSON.parse(await boundedText(request, 4096))
+	} catch (error) {
+		if (error instanceof LedgerError) throw error
+		return jsonError('Invalid JSON request.', 400)
+	}
+	const parsed = browserSettingsSchema.safeParse(input)
+	if (!parsed.success) return jsonError('Choose a valid setting.', 400)
+	const actor = session.actor
+	await runAs(actor, () => configureBooks(env.DB, parsed.data))
+	return Response.json(await readConfig(env.DB, actor), { headers: securityHeaders })
+}
 
 async function serveBrowser(request: Request, url: URL, env: Env) {
 	if (request.method === 'POST' && url.pathname === '/ledger/login') {
@@ -474,11 +503,12 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 		return redirect('/ledger', sessionCookie('', 0, url))
 	}
+	if (request.method === 'POST' && url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, url, env)
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
 	const session = await browserSession(request, env)
 	if (url.pathname.startsWith('/ledger/api/')) {
 		if (!session) return jsonError('Sign in to read the Ledger.', 401)
-		return serveApi(url, env, session.viewer)
+		return serveApi(url, env, session.actor)
 	}
 	if (!session) return html(renderLogin({}))
 	return appPage(url, env)

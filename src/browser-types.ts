@@ -17,6 +17,8 @@ export type BrowserConfig = {
 		payableAccountId: string | null
 		taxPayableAccountId: string | null
 		customerCreditAccountId: string | null
+		/** When the coding of a posted entry can change: never, after the closed-through date, or in any period. */
+		postedCoding: 'fixed' | 'open_periods' | 'any_period'
 	} | null
 	/** The current day of the Books in their time zone: YYYY-MM-DD. */
 	today: string
@@ -25,6 +27,8 @@ export type BrowserConfig = {
 	dimensions: { id: string; name: string }[]
 	/** The name of the grant whose token opened this session, or null for the view token. */
 	viewer: string | null
+	/** The role of that grant, or null for the view token. An accountant or an owner changes the settings. */
+	role: 'viewer' | 'bookkeeper' | 'accountant' | 'owner' | null
 }
 
 /** What a Journal Entry or a Journal Line came from, with a label to show. */

@@ -6,6 +6,7 @@ import { LedgerPage } from './ledger/LedgerPage'
 import { configQuery } from './lib/api'
 import { BooksProvider, isConfigured } from './lib/books'
 import { ContactsPage, InvoicesPage, PayablesPage } from './lists/pages'
+import { SettingsPage } from './settings/SettingsPage'
 import { AppShell } from './shell/AppShell'
 import './styles.css'
 
@@ -33,6 +34,7 @@ function App() {
 						<Route path="invoices/:id?" element={<InvoicesPage />} />
 						<Route path="payables/:id?" element={<PayablesPage />} />
 						<Route path="contacts/:id?" element={<ContactsPage />} />
+						<Route path="settings" element={<SettingsPage />} />
 						<Route path="*" element={<Navigate to="/" replace />} />
 					</Route>
 				</Routes>

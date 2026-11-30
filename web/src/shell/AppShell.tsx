@@ -1,4 +1,4 @@
-import { BookOpen, FileText, LogOut, PanelLeft, ReceiptText, Users, X } from 'lucide-react'
+import { BookOpen, FileText, LogOut, PanelLeft, ReceiptText, Settings, Users, X } from 'lucide-react'
 import { createContext, Fragment, type ReactNode, use, useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
@@ -11,6 +11,7 @@ const NAV = [
 	{ to: '/invoices', label: 'Invoices', icon: FileText, end: false },
 	{ to: '/payables', label: 'Payables', icon: ReceiptText, end: false },
 	{ to: '/contacts', label: 'Contacts', icon: Users, end: false },
+	{ to: '/settings', label: 'Settings', icon: Settings, end: false },
 ] as const
 
 type SidebarState = { collapsed: boolean; toggle: () => void }
@@ -76,7 +77,7 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 				</span>
 				<div className="min-w-0 flex-1 leading-tight">
 					<p className="truncate text-sm font-semibold">{books.books.name}</p>
-					<p className="text-muted-foreground truncate text-xs">Read-only · {books.books.currency}</p>
+					<p className="text-muted-foreground truncate text-xs">{books.role === 'accountant' ? 'Accountant' : books.role === 'owner' ? 'Owner' : 'Read-only'}</p>
 				</div>
 				{onClose ? (
 					<button type="button" onClick={onClose} aria-label="Close the menu" className="hover:bg-accent -mr-1 grid size-8 place-items-center rounded-md">
@@ -104,14 +105,13 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 				))}
 			</ul>
 			<div className="mt-auto border-t px-4 py-3">
-				<p className="text-muted-foreground truncate text-xs">{books.viewer ? `Signed in as ${books.viewer}` : 'Signed in with the view token'}</p>
-				<form method="post" action="/ledger/logout" className="mt-1.5">
+				<VersionNotice />
+				<form method="post" action="/ledger/logout">
 					<button type="submit" className="text-muted-foreground hover:text-foreground -mx-1 flex items-center gap-2 rounded px-1 py-0.5 text-xs">
 						<LogOut className="size-3.5" />
 						Sign out
 					</button>
 				</form>
-				<VersionNotice />
 			</div>
 		</nav>
 	)

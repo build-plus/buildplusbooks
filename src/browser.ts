@@ -15,6 +15,7 @@ import type {
 	ListPage,
 	Settlement,
 } from './browser-types'
+import type { Actor } from './actor'
 import { balanceDueSelect as billBalanceDue, getBill } from './bills'
 import { changesOf, listChangesSchema } from './changes'
 import { checkDateRange, dayIn, getBooksConfig, getJournalEntry, LedgerError } from './core'
@@ -59,7 +60,11 @@ export function queryOf(url: URL) {
 	return Object.fromEntries([...url.searchParams].filter(([, value]) => value !== ''))
 }
 
-export async function readConfig(db: D1Database, viewer: string | null): Promise<BrowserConfig> {
+/** The settings that the browser changes: today the coding of posted entries. */
+export const browserSettingsSchema = z.strictObject({ postedCoding: z.enum(['fixed', 'open_periods', 'any_period']) })
+
+/** The settings of the Books for the browser, with who opened the session: null for the view token. */
+export async function readConfig(db: D1Database, actor: Actor | null): Promise<BrowserConfig> {
 	const config = await getBooksConfig(db)
 	const books = config.books
 	return {
@@ -73,12 +78,14 @@ export async function readConfig(db: D1Database, viewer: string | null): Promise
 			payableAccountId: books.payableAccountId,
 			taxPayableAccountId: books.taxPayableAccountId,
 			customerCreditAccountId: books.customerCreditAccountId,
+			postedCoding: books.postedCoding,
 		},
 		today: dayIn(books?.timeZone ?? 'UTC'),
 		closedThrough: config.closedThrough,
 		accounts: config.accounts.map((account) => ({ ...account, description: account.description ?? null })),
 		dimensions: config.dimensions.map(({ id, name }) => ({ id, name })),
-		viewer,
+		viewer: actor?.name ?? null,
+		role: actor?.role ?? null,
 	}
 }
 

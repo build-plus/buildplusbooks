@@ -102,30 +102,54 @@ export function StatusPill({ status, settlement }: { status: string; settlement:
 	return <span className={cn('inline-flex h-5 items-center rounded-full border px-2 text-[11px] leading-none font-medium whitespace-nowrap', className)}>{label}</span>
 }
 
-export function SearchInput({ value, onChange, placeholder, label }: { value: string; onChange: (value: string) => void; placeholder: string; label: string }) {
+/**
+ * The search of a list, as the large search of Build Plus: a borderless row
+ * the width of the list, with a large icon. Controls of the list, such as the
+ * columns menu, sit at its end.
+ */
+export function SearchInput({
+	value,
+	onChange,
+	placeholder,
+	label,
+	children,
+}: {
+	value: string
+	onChange: (value: string) => void
+	placeholder: string
+	label: string
+	/** Controls at the end of the row. */
+	children?: ReactNode
+}) {
 	return (
-		<label className="focus-within:border-foreground flex h-9 items-center gap-2 rounded-md border bg-white px-2.5 transition-colors">
-			<Search className="text-muted-foreground size-4 shrink-0" />
-			<span className="sr-only">{label}</span>
-			<input
-				type="search"
-				value={value}
-				onChange={(event) => onChange(event.target.value)}
-				onKeyDown={(event) => {
-					if (event.key === 'Escape' && value) {
-						event.stopPropagation()
-						onChange('')
-					}
-				}}
-				placeholder={placeholder}
-				className="placeholder:text-muted-foreground min-w-0 flex-1 bg-transparent text-sm outline-none [&::-webkit-search-cancel-button]:hidden"
-			/>
-			{value ? (
-				<button type="button" aria-label="Clear the search" onClick={() => onChange('')} className="text-muted-foreground hover:text-foreground">
-					<X className="size-3.5" />
-				</button>
-			) : null}
-		</label>
+		<div className="bg-card flex shrink-0 items-center gap-2 border-b pr-4 pl-4 sm:pr-6 sm:pl-6">
+			<label className="relative flex min-w-0 flex-1 items-center">
+				<Search aria-hidden className="text-muted-foreground pointer-events-none absolute left-0 size-5" strokeWidth={1.75} />
+				<span className="sr-only">{label}</span>
+				<input
+					type="search"
+					value={value}
+					onChange={(event) => onChange(event.target.value)}
+					onKeyDown={(event) => {
+						if (event.key === 'Escape' && value) {
+							event.stopPropagation()
+							onChange('')
+						}
+					}}
+					placeholder={placeholder}
+					autoComplete="off"
+					data-1p-ignore
+					data-lpignore="true"
+					className="placeholder:text-muted-foreground w-full min-w-0 bg-transparent py-4 pr-8 pl-8 text-lg outline-none focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
+				/>
+				{value ? (
+					<button type="button" aria-label="Clear the search" onClick={() => onChange('')} className="text-muted-foreground hover:text-foreground absolute right-0 grid size-7 place-items-center rounded-md">
+						<X className="size-4" />
+					</button>
+				) : null}
+			</label>
+			{children}
+		</div>
 	)
 }
 

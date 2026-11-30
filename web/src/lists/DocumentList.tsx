@@ -103,9 +103,7 @@ export function DocumentList<Kind extends ListKind>({
 
 	const listView = (
 		<div className="flex min-h-0 flex-1 flex-col">
-			<div className="border-b px-4 py-3 sm:px-6">
-				<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder} />
-			</div>
+			<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder} />
 			<div className="scroll-thin min-h-0 flex-1 overflow-auto [container-type:inline-size]">
 				<div role="table" aria-label={title} className="min-w-full text-[13px]">
 					<div role="rowgroup" className="bg-card sticky top-0 z-10">
