@@ -1849,7 +1849,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.notEqual(unbalanced, ledgerFile)
 		assert.match(beanCheck(command, unbalanced), /does not balance/)
 		// The reference fixture has the same events, written by hand.
-		const fixture = await readFile(new URL('../docs/plans/fixtures/cloudflare-ledger-baseline.beancount', import.meta.url), 'utf8')
+		const fixture = await readFile(new URL('./fixtures/cloudflare-ledger-baseline.beancount', import.meta.url), 'utf8')
 		assert.equal(beanCheck(command, fixture), '')
 	})
 
@@ -2628,7 +2628,7 @@ test('Cash-basis reports follow the payments of each Invoice and Bill, and tie t
 	assert.equal(run.passed, true, JSON.stringify(run))
 })
 
-// The same events as the cash-basis case of docs/plans/fixtures/test_cloudflare_ledger_reference.py, which SlowBooks Pro passes.
+// The same events as the cash-basis case of test/fixtures/test_cloudflare_ledger_reference.py, which SlowBooks Pro passes.
 test('Cash-basis reports match the SlowBooks Pro reference fixture', { timeout: 120_000 }, async (t) => {
 	const { url } = await startWorker(t)
 	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })

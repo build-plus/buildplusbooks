@@ -592,7 +592,7 @@ each balance that the Worker reports as a balance assertion. With Beancount
 or `uv` installed, `npm test` runs `bean-check` on that file. `check:beancount`
 fails when neither is installed. `check:slowbooks` runs the same events in a
 temporary checkout of SlowBooks Pro. It needs `git`, `uv`, and network access.
-See [report validation](./plans/cloudflare-ledger-report-validation.md).
+See [report validation](./report-validation.md).
 
 Document extraction, provider connectors, a scheduled automatic close,
 supplier credits, refunds, and more than one currency

@@ -7,3 +7,7 @@ node_modules/
 .DS_Store
 backups/
 dist/
+
+# Plans and history stay local for now. See docs/README.md.
+docs/plans/
+docs/history/

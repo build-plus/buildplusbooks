@@ -13,6 +13,8 @@ Books. Agents load the
   database refusals from a test that runs the Worker against local D1.
 - [accounting-scenarios.beancount](./accounting-scenarios.beancount) holds the
   same Journal and the reported balances for a check with Beancount.
+- [Report validation](./report-validation.md) checks the reports against
+  Beancount and SlowBooks Pro.
 
 ## Decisions
 
@@ -29,9 +31,6 @@ changes, write a new decision and mark the old one as superseded.
 
 ## Plans
 
-- [Cloudflare release plan](./plans/cloudflare-ledger.md)
-- [Report validation](./plans/cloudflare-ledger-report-validation.md)
-- [Public example deployment](./plans/public-example-deployment.md)
-
-Start each plan with its status. When work is complete, record the current
-behavior in the docs and update the plan.
+Plans live in `docs/plans`, which stays out of the repository for now. Start
+each plan with its status. When work is complete, record the current behavior
+in these docs and update the plan.

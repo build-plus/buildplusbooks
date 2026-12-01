@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the SlowBooks Pro reference fixture in a temporary checkout of the
 # pinned release. It needs git and uv. See
-# docs/plans/cloudflare-ledger-report-validation.md.
+# docs/report-validation.md.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,6 +18,6 @@ echo 'cryptography>=44' > "$work/overrides.txt"
 uv pip install --quiet --python "$work/venv/bin/python" \
 	--override "$work/overrides.txt" --only-binary cryptography \
 	-r requirements.txt -r requirements-dev.txt
-cp "$root/docs/plans/fixtures/test_cloudflare_ledger_reference.py" tests/
+cp "$root/test/fixtures/test_cloudflare_ledger_reference.py" tests/
 DATABASE_URL='sqlite:///:memory:' "$work/venv/bin/python" -m pytest -q -p no:cacheprovider \
 	tests/test_cloudflare_ledger_reference.py

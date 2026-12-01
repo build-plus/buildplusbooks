@@ -1,0 +1,44 @@
+option "title" "Cloudflare Ledger report comparison"
+option "operating_currency" "USD"
+
+2025-12-30 open Assets:Cash USD
+2025-12-30 open Assets:Receivable USD
+2025-12-30 open Liabilities:Payable USD
+2025-12-30 open Liabilities:Sales-Tax USD
+2025-12-30 open Equity:Capital USD
+2025-12-30 open Income:Sales USD
+2025-12-30 open Expenses:Services USD
+
+2025-12-31 * "Opening capital" ^opening-01
+    Assets:Cash                  100.00 USD
+    Equity:Capital              -100.00 USD
+
+2025-12-31 * "Cash sale" ^sale-01
+    Assets:Cash                   20.00 USD
+    Income:Sales                 -20.00 USD
+
+2026-01-10 * "Issue customer invoice" ^invoice-01
+    Assets:Receivable            128.00 USD
+    Income:Sales                -120.00 USD
+    Liabilities:Sales-Tax         -8.00 USD
+
+2026-01-20 balance Assets:Receivable 128.00 USD
+
+2026-01-20 * "Collect customer invoice" ^invoice-01 ^receipt-01
+    Assets:Cash                  128.00 USD
+    Assets:Receivable           -128.00 USD
+
+2026-01-21 balance Assets:Receivable 0.00 USD
+
+2026-01-31 * "Record vendor cost" ^cost-01
+    Expenses:Services             40.00 USD
+    Liabilities:Payable          -40.00 USD
+
+2026-02-01 balance Assets:Cash 248.00 USD
+2026-02-01 balance Liabilities:Payable -40.00 USD
+
+2026-02-01 * "Reverse vendor cost" ^cost-01 ^reversal-01
+    Liabilities:Payable           40.00 USD
+    Expenses:Services            -40.00 USD
+
+2026-02-02 balance Liabilities:Payable 0.00 USD
