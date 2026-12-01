@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.5.0
 
 ### Changelog
 
@@ -21,7 +21,7 @@
 
 ### Upgrade from 0.4.0
 
-Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migrations `0018_mail_settings.sql` through `0023_browser_scenario_runs.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
+Check out `v0.5.0`, run `npm ci`, and redeploy your existing Books with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migrations `0018_mail_settings.sql` through `0023_browser_scenario_runs.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
 
 ## 0.4.0
 
