@@ -373,6 +373,8 @@ const knownDatabaseErrors = [
   ["journal_date_out_of_range", "The posting date or the event date is before 1900 or more than one year after today. Check the year.", 400],
   ["journal_recorded_at_invalid", "The time of the posting is not the current time. Try again.", 409],
   ["document_balance_exceeded", "The balance due of the document, or the credit of the customer, is less than this posting takes. Another posting may have changed it. Read the document and try again.", 409],
+  ["invoice_credit_subtotal_exceeded", "The credits are more than the subtotal of the Invoice. Put the tax part in taxAmount.", 409],
+  ["invoice_credit_tax_exceeded", "The tax of the credit is more than the tax of the Invoice.", 409],
   ["reversal_of_reversal", "This Journal Entry is a reversal, and a reversal has no reversal. To bring back the entry that it reversed, post that entry again with a new idempotency key.", 409],
   ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
   ["reclass_target_invalid", reclassTargetError, 400],

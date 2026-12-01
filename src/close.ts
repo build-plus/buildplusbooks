@@ -130,6 +130,7 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 			) AS unlinkedReceivables,
 			(${unreconciledAccounts('?1')}) AS unreconciledAccounts,
 			(SELECT dual_control FROM books WHERE id = 1) AS dualControl,
+			(SELECT COALESCE(SUM(revision), 0) || ':' || COUNT(*) FROM accounting_scenarios) AS scenarioState,
 			-- With dual control: the manual entries of the period with no review by a second grant.
 			(SELECT json_object('count', COUNT(*), 'entryIds', json_group_array(id) FILTER (WHERE position <= 100)) FROM (
 				SELECT entry.id, ROW_NUMBER() OVER (ORDER BY entry.sequence) AS position FROM journal_entries AS entry
@@ -138,7 +139,7 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 					AND NOT EXISTS (SELECT 1 FROM journal_entry_reviews WHERE entry_id = entry.id)
 			)) AS unreviewed
 	`).bind(periodEnd, periodStart).first<{
-		dualControl: number | null; unreviewed: string
+		dualControl: number | null; scenarioState: string; unreviewed: string
 		entryCount: number; periodEntryCount: number; draftInvoices: number; draftBills: number
 		unlinkedReceivables: string; unlinkedPayables: string; unreconciledAccounts: string
 	}>()
@@ -183,8 +184,10 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 			accountIds: unreconciled.map(({ accountId }) => accountId),
 		},
 	]
+	let unreviewedCount = 0
 	if (counts.dualControl) {
 		const unreviewed = z.object({ count: z.number().int(), entryIds: z.array(z.string()) }).parse(JSON.parse(counts.unreviewed))
+		unreviewedCount = unreviewed.count
 		checks.push({
 			check: 'manual_entries_reviewed', passed: unreviewed.count === 0, count: unreviewed.count, amount: '0',
 			entryIds: unreviewed.entryIds,
@@ -217,7 +220,17 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		expenses: period.totals.expense.toString(),
 		netProfit: (-period.totals.revenue - period.totals.expense).toString(),
 	}
-	return { checks, snapshot, scenarioRuns, unreconciledAccounts: counts.unreconciledAccounts, dualControl: Boolean(counts.dualControl) }
+	return {
+		checks, snapshot, scenarioRuns,
+		state: {
+			unreconciledAccounts: counts.unreconciledAccounts,
+			draftInvoices: counts.draftInvoices,
+			draftBills: counts.draftBills,
+			scenarioState: counts.scenarioState,
+			dualControl: Boolean(counts.dualControl),
+			unreviewedCount,
+		},
+	}
 }
 
 /** The current day in the time zone of the Books. */
@@ -250,8 +263,8 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
 	if (closedThrough && input.periodEnd <= closedThrough) {
 		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
 	}
-	// The state of the bank accounts is for the close insert, not for the reader.
-	const { unreconciledAccounts: _state, dualControl: _dual, scenarioRuns: _runs, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough, bucket)
+	// The state of the checks is for the close insert, not for the reader.
+	const { state: _state, scenarioRuns: _runs, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough, bucket)
 	return {
 		...status,
 		review: {
@@ -286,7 +299,7 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 	const { day, timeZone } = await today(db)
 	if (periodEnd >= day) throw notEnded(periodEnd, timeZone)
 
-	const { checks, snapshot, scenarioRuns, unreconciledAccounts: reconciliationState, dualControl } = await reviewPeriod(db, periodEnd, closedThrough, bucket)
+	const { checks, snapshot, scenarioRuns, state } = await reviewPeriod(db, periodEnd, closedThrough, bucket)
 	const failed = checks.filter(({ passed, review }) => !passed && !review).map(({ check }) => check)
 	if (failed.length && !input.acceptFailedChecks) {
 		throw new LedgerError(
@@ -302,7 +315,7 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 		if (!input.note) {
 			throw new LedgerError(`Give the reason in note to close with these failed checks: ${failed.join(', ')}.`)
 		}
-		if (dualControl && !hasRole(currentActor(), 'owner')) {
+		if (state.dualControl && !hasRole(currentActor(), 'owner')) {
 			throw new LedgerError(`These Books use dual control. A close with failed checks (${failed.join(', ')}) needs an owner.`, 403)
 		}
 	}
@@ -313,22 +326,37 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 			INSERT INTO period_closes (id, period_end, closed_at, note, checks, snapshot, closed_by)
 			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?8
 			WHERE (SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?2) = ?7
-				-- A reconciliation, a reopen, a statement balance, or a statement row can change the bank check after the review.
+				-- A reconciliation, draft document, scenario rule, review, or dual-control setting can change after the review.
 				AND (${unreconciledAccounts('?2')}) IS ?9
+				AND (SELECT COUNT(*) FROM invoices WHERE status = 'draft' AND issue_date <= ?2) = ?10
+				AND (SELECT COUNT(*) FROM bills WHERE status = 'draft' AND bill_date <= ?2) = ?11
+				AND (SELECT COALESCE(SUM(revision), 0) || ':' || COUNT(*) FROM accounting_scenarios) = ?12
+				AND (SELECT dual_control FROM books WHERE id = 1) = ?13
+				AND (?13 = 0 OR (
+					SELECT COUNT(*) FROM journal_entries AS entry
+					WHERE entry.posted = 1 AND entry.posting_date <= ?2 AND (?14 IS NULL OR entry.posting_date >= ?14)
+						AND ${manualEntrySql('entry')}
+						AND NOT EXISTS (SELECT 1 FROM journal_entry_reviews WHERE entry_id = entry.id)
+				) = ?15)
 		`).bind(
 			id, periodEnd, closedAt, input.note ?? null,
-			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id, reconciliationState,
+			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id,
+			state.unreconciledAccounts, state.draftInvoices, state.draftBills, state.scenarioState,
+			state.dualControl ? 1 : 0, snapshot.periodStart, state.unreviewedCount,
 		),
 		// The run of each scenario at the close, recorded only with the close.
 		...recordRuns(db, scenarioRuns, 'close', closedAt, id)])
 		if (!result!.meta.changes) {
-			throw new LedgerError('A Journal Entry, a statement row, or a reconciliation changed during the close. Run the close again.', 409)
+			throw new LedgerError('A Journal Entry, draft document, scenario, review, reconciliation, or dual-control setting changed during the close. Run the close again.', 409)
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
 		if (error instanceof Error && error.message.includes('period_not_ended')) throw notEnded(periodEnd, timeZone)
 		if (error instanceof Error && error.message.includes('close_actor_invalid')) {
 			throw new LedgerError('Your access cannot close a period.', 403)
+		}
+		if (error instanceof Error && error.message.includes('close_dual_control_owner_required')) {
+			throw new LedgerError('These Books use dual control. A close with failed checks needs an owner.', 403)
 		}
 		if (error instanceof Error && /period_already_closed|period_closes\.period_end/.test(error.message)) {
 			const concurrent = await active(null)

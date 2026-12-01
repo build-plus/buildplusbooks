@@ -814,3 +814,31 @@ test('The browser uploads, links, and downloads with the session of a person, as
 	assert.deepEqual(await (await reader.get('stored-exports')).json(), { exports: [] })
 	assert.equal((await owner.call('list_documents')).documents.length, 1)
 })
+
+test('A pre-issued upload URL refuses a file whose SHA-256 was purged before upload and leaves no R2 object', { timeout: 180_000 }, async (t) => {
+	const { owner, storage, database } = await books(t)
+	const receipt = fileOf('image/jpeg', 4096, 11)
+	const first = await owner.call('create_upload', ask(receipt, { fileName: 'purge-race.jpg' }))
+	const second = await owner.call('create_upload', ask(receipt, { fileName: 'purge-race-2.jpg' }))
+	const sent = await put(first.uploadUrl, receipt)
+	assert.equal(sent.status, 201)
+	const { document } = await sent.json()
+
+	// Make the document eligible for purge and purge it before the second pre-issued URL is used.
+	await database((db) => {
+		db.prepare('DROP TRIGGER document_keep_update').run()
+		db.prepare("UPDATE documents SET retain_until = '2020-01-01' WHERE id = ?").run(document.id)
+	})
+	// Recreate the database connection's purge via MCP tool (retention already passed).
+	await owner.call('purge_document', { documentId: document.id, reason: 'Retention ended' })
+	assert.equal((await bucketFiles(storage)).length, 0)
+
+	// Using the pre-issued second upload URL now refuses with 409 and stores no bytes in R2.
+	const raced = await put(second.uploadUrl, receipt)
+	assert.equal(raced.status, 409)
+	assert.match((await raced.json()).error, /purged/)
+	assert.equal((await bucketFiles(storage)).length, 0)
+	const state = await owner.call('get_upload', { uploadId: second.uploadId })
+	assert.equal(state.status, 'failed')
+	assert.equal(state.documentId, null)
+})

@@ -213,18 +213,23 @@ export async function receiveUpload(request: Request, url: URL, db: D1Database, 
 	if (!claimed.meta.changes) throw new LedgerError('This upload URL was used. It takes one upload. Ask for a new upload URL.', 409)
 
 	let received = 0
-	const fail = async (reason: string, status = 400): Promise<never> => {
+	const fail = async (reason: string, status = 400, retryHint = true): Promise<never> => {
 		await db.prepare(`
 			UPDATE uploads SET status = 'failed', failure = ?1, bytes_received = ?2, finished_at = ?3, updated_at = ?3
 			WHERE id = ?4 AND status = 'receiving'
 		`).bind(reason, received, stamp(), upload.id).run()
-		throw new LedgerError(reason + ' Ask for a new upload URL.', status)
+		throw new LedgerError(retryHint ? reason + ' Ask for a new upload URL.' : reason, status)
 	}
 	const actor = await actorOfGrant(db, upload.grantId)
 	if (!actor || !hasRole(actor, 'bookkeeper')) return fail('The access of the grant that asked for this upload has ended.', 403)
 	const length = request.headers.get('content-length')
 	if (length === null || Number(length) !== upload.size || !request.body) {
 		return fail(`Wrong size: the upload is for a file of ${upload.size} bytes, and the Content-Length is ${length ?? 'missing'}.`)
+	}
+	const purgedBefore = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
+		.bind(upload.sha256).first<{ id: string; purgedAt: string }>()
+	if (purgedBefore) {
+		return fail(`The Books purged the document of this file (${purgedBefore.id}) on ${purgedBefore.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409, false)
 	}
 
 	const reader = request.body.getReader()
@@ -300,19 +305,30 @@ export async function receiveUpload(request: Request, url: URL, db: D1Database, 
 
 	// The record of the document and its link, as the grant that asked for the upload.
 	const link = upload.linkType && upload.linkId ? [{ type: upload.linkType, id: upload.linkId }] : []
+	let recorded = false
 	try {
-		await runAs(actor, async () => db.batch([
+		const results = await runAs(actor, async () => db.batch([
 			...await documentStatements(db, {
 				sha256: upload.sha256, size: upload.size, kind: upload.kind, contentType: upload.contentType, fileName: upload.fileName,
-			}, link),
+			}, link, { sql: 'NOT EXISTS (SELECT 1 FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL)', params: [upload.sha256] }),
 			db.prepare(`
-				UPDATE uploads SET status = 'stored', document_id = (SELECT id FROM documents WHERE sha256 = ?1),
+				UPDATE uploads SET status = 'stored', document_id = (SELECT id FROM documents WHERE sha256 = ?1 AND purged_at IS NULL),
 					bytes_received = ?2, finished_at = ?3, updated_at = ?3
-				WHERE id = ?4
+				WHERE id = ?4 AND EXISTS (SELECT 1 FROM documents WHERE sha256 = ?1 AND purged_at IS NULL)
 			`).bind(upload.sha256, received, stamp(), upload.id),
 		]))
+		recorded = Boolean(results[results.length - 1]?.meta.changes)
 	} catch (error) {
 		console.error('The record of upload ' + upload.id + ' failed.', error)
+		return fail('The Books could not record the document.', 500)
+	}
+	if (!recorded) {
+		await store.delete(objectKey(upload.sha256)).catch(() => {})
+		const purgedDuring = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
+			.bind(upload.sha256).first<{ id: string; purgedAt: string }>()
+		if (purgedDuring) {
+			return fail(`The Books purged the document of this file (${purgedDuring.id}) on ${purgedDuring.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409, false)
+		}
 		return fail('The Books could not record the document.', 500)
 	}
 	const row = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(upload.sha256).first<{ id: string }>()

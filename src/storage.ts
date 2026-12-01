@@ -304,19 +304,30 @@ type NewDocument = { sha256: string; size: number; kind: DocumentKind; contentTy
  * The statements that record a document and its links as the current actor.
  * A document that the Books already hold keeps its row and gets the links.
  */
-export async function documentStatements(db: D1Database, document: NewDocument, links: LinkRef[]) {
+export async function documentStatements(
+	db: D1Database,
+	document: NewDocument,
+	links: LinkRef[],
+	when?: { sql: string; params: unknown[] },
+) {
 	const { retainUntil } = await retention(db)
 	const now = new Date().toISOString()
 	const actor = currentActor().id
+	const guardParams = when?.params ?? []
 	return [
-		db.prepare(`
-			INSERT INTO documents (id, sha256, size, kind, content_type, file_name, stored_at, stored_by, retain_until)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING
-		`).bind(newId('doc'), document.sha256, document.size, document.kind, document.contentType, cleanFileName(document.fileName), now, actor, retainUntil),
+		when
+			? db.prepare(`
+				INSERT INTO documents (id, sha256, size, kind, content_type, file_name, stored_at, stored_by, retain_until)
+				SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? FROM (SELECT 1) WHERE ${when.sql} ON CONFLICT(sha256) DO NOTHING
+			`).bind(newId('doc'), document.sha256, document.size, document.kind, document.contentType, cleanFileName(document.fileName), now, actor, retainUntil, ...guardParams)
+			: db.prepare(`
+				INSERT INTO documents (id, sha256, size, kind, content_type, file_name, stored_at, stored_by, retain_until)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING
+			`).bind(newId('doc'), document.sha256, document.size, document.kind, document.contentType, cleanFileName(document.fileName), now, actor, retainUntil),
 		...links.map((link) => db.prepare(`
 			INSERT INTO document_links (document_id, entity_type, entity_id, linked_at, linked_by)
-			SELECT id, ?2, ?3, ?4, ?5 FROM documents WHERE sha256 = ?1 ON CONFLICT DO NOTHING
-		`).bind(document.sha256, link.type, link.id, now, actor)),
+			SELECT id, ?, ?, ?, ? FROM documents WHERE sha256 = ?${when ? ` AND (${when.sql})` : ''} ON CONFLICT DO NOTHING
+		`).bind(link.type, link.id, now, actor, document.sha256, ...guardParams)),
 	]
 }
 
@@ -335,11 +346,21 @@ export async function putStatementCsv(db: D1Database, bucket: R2Bucket, csv: str
 	return { sha256, size: bytes.length }
 }
 
+/** The statements that record a statement CSV put by `putStatementCsv` and its link. */
+export function statementCsvStatements(
+	db: D1Database,
+	file: { sha256: string; size: number },
+	link: LinkRef,
+	when?: { sql: string; params: unknown[] },
+) {
+	return documentStatements(db, {
+		...file, kind: 'statement_csv', contentType: 'text/csv', fileName: `statement-${file.sha256.slice(0, 12)}.csv`,
+	}, [link], when)
+}
+
 /** Records the statement CSV that `putStatementCsv` put, with a link. The result is the ID of the document. */
 export async function recordStatementCsv(db: D1Database, file: { sha256: string; size: number }, link: LinkRef) {
-	await db.batch(await documentStatements(db, {
-		...file, kind: 'statement_csv', contentType: 'text/csv', fileName: `statement-${file.sha256.slice(0, 12)}.csv`,
-	}, [link]))
+	await db.batch(await statementCsvStatements(db, file, link))
 	const row = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(file.sha256).first<{ id: string }>()
 	if (!row) throw new Error('The document is missing after the insert.')
 	return row.id

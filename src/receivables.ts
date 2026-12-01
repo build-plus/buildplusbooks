@@ -243,23 +243,31 @@ export async function creditInvoice(db: D1Database, input: z.infer<typeof credit
 			if (!revenueAccountId || !revenueAccounts.includes(revenueAccountId)) {
 				throw new LedgerError('Choose the account of an Invoice Line for the credit: its Revenue account, or its Liability account for revenue that is not earned yet')
 			}
-			// The credits of an Invoice together stay within its subtotal and its tax.
-			const books = await currentBooks(db)
+			// The credits of an Invoice together stay within its subtotal and its tax, using the tax account credited at issue.
+			const taxAccount = await db.prepare(`
+				SELECT COALESCE(
+					(SELECT line.account_id FROM journal_lines AS line
+					 WHERE line.entry_id = ?1 AND line.source_type = 'invoice' AND line.source_id = ?2
+						AND line.account_id IS NOT ?3 AND line.amount < 0 LIMIT 1),
+					(SELECT tax_payable_account_id FROM books WHERE id = 1)
+				) AS id
+			`).bind(invoice.journalEntryId, invoice.id, invoice.receivableAccountId).first<{ id: string | null }>()
+			const taxAccountId = taxAccount?.id ?? null
 			const earlier = await db.prepare(`
 				SELECT CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN line.amount ELSE 0 END), 0) AS TEXT) AS tax,
 					CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN 0 ELSE line.amount END), 0) AS TEXT) AS net
 				FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
 				WHERE entry.posted = 1 AND line.source_type = 'invoice_credit' AND line.source_id = ?2
-			`).bind(books?.taxPayableAccountId ?? null, invoice.id).first<{ tax: string; net: string }>()
+			`).bind(taxAccountId, invoice.id).first<{ tax: string; net: string }>()
 			if (net + BigInt(earlier?.net ?? '0') > BigInt(invoice.subtotal)) {
 				throw new LedgerError('The credits are more than the subtotal of the Invoice. Put the tax part in taxAmount', 409)
 			}
 			const lines: Line[] = [{ accountId: revenueAccountId, amount: net.toString(), coding: input.coding }]
 			if (tax > 0n) {
-				if (!books?.taxPayableAccountId || tax + BigInt(earlier?.tax ?? '0') > BigInt(invoice.taxTotal)) {
+				if (!taxAccountId || tax + BigInt(earlier?.tax ?? '0') > BigInt(invoice.taxTotal)) {
 					throw new LedgerError('The tax of the credit is more than the tax of the Invoice', 409)
 				}
-				lines.push({ accountId: books.taxPayableAccountId, amount: tax.toString() })
+				lines.push({ accountId: taxAccountId, amount: tax.toString() })
 			}
 			return { applied: net + tax, lines, memo: `Credit for Invoice ${invoice.number}: ${input.reason}` }
 		},

@@ -1127,3 +1127,66 @@ test('Receivables and payables aging report pre-issue and pre-bill payments as p
 	assert.equal(ap.prepaymentsTotal, '25000')
 	assert.deepEqual(ap.prepayments.map(({ number, billDate, amount }) => [number, billDate, amount]), [['BILL-PRE', '2026-05-15', '25000']])
 })
+
+test('Database triggers enforce invoice credit caps, dual-control close overrides, and reconciliation segregation', async (t) => {
+	const { storage, owner, contact, invoice, post } = await books(t)
+	const { grant: accountant } = await owner.call('grant_access', { kind: 'agent', name: 'Review Accountant', role: 'accountant' })
+	await owner.call('configure_books', {
+		accounts: [
+			account('sales-tax-2', 'Sales Tax 2', 'liability', 'credit', { section: 'current' }),
+		],
+	})
+	const cust = await contact('Credit Cap Customer')
+	const inv = await invoice(cust, 'INV-CAP', '2026-01-10', [
+		{ description: 'Goods', revenueAccountId: 'sales', unitPrice: '10000', taxAmount: '1000' },
+	])
+
+	// Changing books.taxPayableAccountId after issue still credits the original sales-tax account.
+	await owner.call('configure_books', { taxPayableAccountId: 'sales-tax-2' })
+	const cred = await owner.call('credit_invoice', {
+		invoiceId: inv.id, amount: '6000', taxAmount: '600', postingDate: '2026-01-12', reason: 'Partial return', idempotencyKey: 'cap-cred-1',
+	})
+	const credEntry = await owner.call('get_journal_entry', { entryId: cred.journalEntryId })
+	assert.ok(credEntry.lines.some((l) => l.accountId === 'sales-tax' && l.amount === '600'))
+	assert.ok(!credEntry.lines.some((l) => l.accountId === 'sales-tax-2'))
+	// Further tax credit exceeding 1000 is refused even though total balance due (4400) could absorb it.
+	await owner.refused('credit_invoice', {
+		invoiceId: inv.id, amount: '1000', taxAmount: '500', postingDate: '2026-01-13', reason: 'Too much tax', idempotencyKey: 'cap-cred-tax-over',
+	}, /more than the tax/)
+
+	// Direct SQL bypass attempts are blocked by migration 0024 triggers.
+	await owner.call('configure_books', { dualControl: true })
+	await post('2026-01-15', [line('cash', '5000'), line('capital', '-5000')], { memo: 'Capital' })
+	const stmt = await owner.call('record_statement_balance', {
+		accountId: 'cash', statementDate: '2026-01-31', closingBalance: '5000',
+	})
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		const now = new Date().toISOString()
+		// 1a. Invoice credit subtotal cap trigger: trying to credit 4200 net (6000+4200=10200 > 10000) while balance due stays 200 >= 0.
+		db.prepare(`INSERT INTO journal_entries (id, posting_date, memo, idempotency_key, request_hash, recorded_at, source_type, source_id, posted_by) VALUES ('raw-sub', '2026-01-14', 'Raw sub', 'raw-sub', 'h1', ?, 'invoice_credit', ?, 'root')`).run(now, inv.id)
+		db.prepare(`INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES ('rl-1', 'raw-sub', 1, 'sales', 4200, 'invoice_credit', ?), ('rl-2', 'raw-sub', 2, 'receivables', -4200, 'invoice', ?)`).run(inv.id, inv.id)
+		assert.throws(() => db.prepare(`UPDATE journal_entries SET posted = 1, sequence = 999 WHERE id = 'raw-sub'`).run(), /invoice_credit_subtotal_exceeded/)
+
+		// 1b. Invoice credit tax cap trigger: trying to credit 500 tax (600+500=1100 > 1000) while balance due stays >= 0.
+		db.prepare(`INSERT INTO journal_entries (id, posting_date, memo, idempotency_key, request_hash, recorded_at, source_type, source_id, posted_by) VALUES ('raw-tax', '2026-01-14', 'Raw tax', 'raw-tax', 'h2', ?, 'invoice_credit', ?, 'root')`).run(now, inv.id)
+		db.prepare(`INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES ('rl-3', 'raw-tax', 1, 'sales-tax', 500, 'invoice_credit', ?), ('rl-4', 'raw-tax', 2, 'receivables', -500, 'invoice', ?)`).run(inv.id, inv.id)
+		assert.throws(() => db.prepare(`UPDATE journal_entries SET posted = 1, sequence = 999 WHERE id = 'raw-tax'`).run(), /invoice_credit_tax_exceeded/)
+
+		// 2. Dual-control period close override trigger: accountant cannot insert a close with non-review failed check.
+		assert.throws(() => db.prepare(`
+			INSERT INTO period_closes (id, period_end, closed_at, closed_by, note, checks, snapshot)
+			VALUES ('raw-close', '2026-01-31', ?, ?, 'Override attempt', '[{"check":"draft_invoices","passed":false,"count":1,"amount":"0"}]', '{}')
+		`).run(now, accountant.id), /close_dual_control_owner_required/)
+
+		// 3. Dual-control reconciliation segregation trigger: root posted to cash in Jan 2026 so root cannot complete reconciliation.
+		const cashLine = db.prepare(`SELECT l.id FROM journal_lines l JOIN journal_entries e ON e.id = l.entry_id WHERE e.posted = 1 AND l.account_id = 'cash'`).all()
+		const lastSeq = db.prepare(`SELECT MAX(sequence) AS s FROM journal_entries WHERE posted = 1`).get().s
+		assert.throws(() => db.prepare(`
+			INSERT INTO bank_reconciliations (id, account_id, through_date, statement_balance_id, statement_balance, ledger_balance, line_count, row_count, last_sequence, last_row_id, last_duplicate_id, outstanding, result, completed_at, completed_by)
+			VALUES ('raw-rec', 'cash', '2026-01-31', ?, 5000, 5000, ?, 0, ?, 0, 0, '[]', '{}', ?, 'root')
+		`).run(stmt.id, cashLine.length, lastSeq, now), /reconciliation_dual_control_poster/)
+	} finally {
+		db.close()
+	}
+})

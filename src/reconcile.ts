@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } from './core'
 import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv'
-import { putStatementCsv, recordStatementCsv } from './storage'
+import { putStatementCsv, statementCsvStatements } from './storage'
 
 /**
  * Bank reconciliation. A statement balance is the balance that a bank or card
@@ -1073,31 +1073,40 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 	}
 	const id = crypto.randomUUID()
 	const { journal, reconciliation, ...result } = report
-	// The statement file goes to the bucket before the reconciliation is stored, and its record follows it.
+	// The statement file goes to the bucket before the reconciliation is stored, and its record writes in the same batch.
 	const file = bucket && input.statementFile ? await putStatementCsv(db, bucket, input.statementFile.csv) : null
+	const docStatements = file
+		? await statementCsvStatements(db, file, { type: 'reconciliation', id }, {
+			sql: 'EXISTS (SELECT 1 FROM bank_reconciliations WHERE id = ?)',
+			params: [id],
+		})
+		: []
 	try {
 		// The insert writes only while the reconciliation it starts from is still the latest of the account.
-		const inserted = await db.prepare(`
-			INSERT INTO bank_reconciliations (
-				id, account_id, through_date, statement_balance_id, statement_balance, ledger_balance,
-				line_count, row_count, last_sequence, last_row_id, last_duplicate_id, outstanding, result, note,
-				completed_at, completed_by
-			) SELECT ?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER), ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
-			WHERE (
-				SELECT id FROM bank_reconciliations WHERE account_id = ?2 AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
-			) IS ?17 AND EXISTS (
-				SELECT 1 FROM accounts WHERE id = ?2 AND reconcile_from IS ?18 AND reconcile_opening_balance IS CAST(?19 AS INTEGER)
-			-- No statement row of the account took a post date after the review, which can move a row it counted.
-			) AND (SELECT COUNT(post_date_recorded_by) FROM bank_import_rows WHERE account_id = ?2) IS ?20
-		`).bind(
-			id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
-			journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
-			JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
-			JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
-			journal.latestId, report.account.reconcileFrom ?? null, report.account.reconcileOpeningBalance ?? null,
-			journal.postDatesRecorded,
-		).run()
-		if (!inserted.meta.changes) {
+		const [inserted] = await db.batch([
+			db.prepare(`
+				INSERT INTO bank_reconciliations (
+					id, account_id, through_date, statement_balance_id, statement_balance, ledger_balance,
+					line_count, row_count, last_sequence, last_row_id, last_duplicate_id, outstanding, result, note,
+					completed_at, completed_by
+				) SELECT ?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER), ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+				WHERE (
+					SELECT id FROM bank_reconciliations WHERE account_id = ?2 AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
+				) IS ?17 AND EXISTS (
+					SELECT 1 FROM accounts WHERE id = ?2 AND reconcile_from IS ?18 AND reconcile_opening_balance IS CAST(?19 AS INTEGER)
+				-- No statement row of the account took a post date after the review, which can move a row it counted.
+				) AND (SELECT COUNT(post_date_recorded_by) FROM bank_import_rows WHERE account_id = ?2) IS ?20
+			`).bind(
+				id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
+				journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
+				JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
+				JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
+				journal.latestId, report.account.reconcileFrom ?? null, report.account.reconcileOpeningBalance ?? null,
+				journal.postDatesRecorded,
+			),
+			...docStatements,
+		])
+		if (!inserted!.meta.changes) {
 			throw new LedgerError('A reconciliation of this account was reopened or completed, its reconcileFrom changed, or a statement row of it took a post date during this one. Run it again.', 409)
 		}
 	} catch (error) {
@@ -1115,11 +1124,13 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 		if (message.includes('reconciliation_actor_invalid')) {
 			throw new LedgerError('Your access cannot complete a reconciliation.', 403)
 		}
+		if (message.includes('reconciliation_dual_control_poster')) {
+			throw new LedgerError(`These Books use dual control. A grant that posted no entries of ${report.account.name} in this period completes the reconciliation.`, 403)
+		}
 		await databaseError(db, error)
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(id).first<ReconciliationRow>()
 	if (!row) throw new Error('The reconciliation is missing after the insert.')
-	if (file) await recordStatementCsv(db, file, { type: 'reconciliation', id })
 	return publicReview(report, readReconciliation(row))
 }
 
