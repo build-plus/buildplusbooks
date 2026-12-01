@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
 import { cn } from '../lib/format'
 import { useDesktop, useStoredState } from '../lib/hooks'
+import { FeedbackDialog, FeedbackTrigger } from './FeedbackDialog'
 import { VersionNotice } from './VersionNotice'
 
 const NAV = [
@@ -45,26 +46,29 @@ export function AppShell() {
 	}, [setCollapsed])
 
 	return (
-		<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
-			<div className="flex h-full min-h-0">
-				{desktop ? (
-					<div
-						data-collapsed={collapsed || undefined}
-						className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
-					>
-						<Sidebar className="w-60" />
+		<FeedbackDialog>
+			<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
+				<div className="flex h-full min-h-0">
+					{desktop ? (
+						<div
+							data-collapsed={collapsed || undefined}
+							inert={collapsed}
+							className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
+						>
+							<Sidebar className="w-60" />
+						</div>
+					) : drawer ? (
+						<div className="fixed inset-0 z-50 flex">
+							<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-foreground/20 animate-fade-in" onClick={() => setDrawer(false)} />
+							<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
+						</div>
+					) : null}
+					<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
+						<Outlet />
 					</div>
-				) : drawer ? (
-					<div className="fixed inset-0 z-50 flex">
-						<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-foreground/20 animate-fade-in" onClick={() => setDrawer(false)} />
-						<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
-					</div>
-				) : null}
-				<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
-					<Outlet />
 				</div>
-			</div>
-		</SidebarContext>
+			</SidebarContext>
+		</FeedbackDialog>
 	)
 }
 
@@ -115,8 +119,9 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 					</a>
 				</li>
 			</ul>
-			<div className="mt-auto border-t-thin px-4 py-3">
+			<div className="mt-auto space-y-2 border-t-thin px-4 py-3">
 				<VersionNotice />
+				<FeedbackTrigger />
 				<form method="post" action="/ledger/logout">
 					<button type="submit" className="text-muted-foreground hover:text-foreground -mx-1 flex items-center gap-2 rounded-sm px-1 py-0.5 text-xs">
 						<LogOut className="size-3.5" />

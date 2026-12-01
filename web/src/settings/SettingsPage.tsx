@@ -5,6 +5,7 @@ import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { Layout } from '../shell/AppShell'
 import { Facts } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 const CODING_CHOICES: { value: Settings['postedCoding']; label: string; detail: (closedThrough: string | null) => string }[] = [
 	{ value: 'fixed', label: 'Fixed', detail: () => 'The coding of a posted entry never changes.' },
@@ -39,9 +40,16 @@ export function SettingsPage() {
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
 				<div className="mx-auto flex max-w-2xl flex-col gap-10 px-4 py-8 sm:px-6">
 					<section aria-labelledby="coding-title">
-						<h2 id="coding-title" className="text-base font-semibold">
-							Coding of posted entries
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="coding-title" className="text-base font-semibold">Coding of posted entries</h2>
+							<PromptSuggestion
+								variant="icon"
+								context={{
+									request: 'Explain which posted entries I can recode under the current policy and how to check an entry before correcting its coding.',
+									subject: `Posted coding policy ${books.books.postedCoding}${books.closedThrough ? `, closed through ${books.closedThrough}` : ''}`,
+								}}
+							/>
+						</div>
 						<p className="text-muted-foreground mt-1 text-detail">
 							When the coding of a posted Journal Entry can change, such as its Project or Department. The amounts, accounts, and dates of a posted entry never change. The entry keeps a record of
 							each change and who made it.
@@ -91,9 +99,10 @@ export function SettingsPage() {
 						</p>
 					</section>
 					<section aria-labelledby="books-title">
-						<h2 id="books-title" className="text-base font-semibold">
-							Books
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="books-title" className="text-base font-semibold">Books</h2>
+							<PromptSuggestion variant="icon" context={{ request: 'Review my Build Plus Books settings and chart of accounts. Explain any missing control accounts and what each is needed for.' }} />
+						</div>
 						<p className="text-muted-foreground mt-1 mb-4 text-detail">Your agent sets these with configure_books.</p>
 						<Facts
 							facts={[

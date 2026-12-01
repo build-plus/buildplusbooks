@@ -9,6 +9,7 @@ import { BooksProvider, isConfigured } from './lib/books'
 import { ContactsPage, InvoicesPage, PayablesPage } from './lists/pages'
 import { SettingsPage } from './settings/SettingsPage'
 import { AppShell } from './shell/AppShell'
+import { EmptyState } from './ui/PromptSuggestion'
 import './styles.css'
 
 const client = new QueryClient({
@@ -22,9 +23,13 @@ function App() {
 	if (config.error) return <Screen>{config.error.message}</Screen>
 	if (!isConfigured(config.data))
 		return (
-			<Screen>
-				<b className="text-foreground">These Books are not set up yet.</b> Ask your agent to configure them with configure_books.
-			</Screen>
+			<div className="grid h-full place-items-center">
+				<EmptyState
+					title="These Books are not set up yet"
+					description="Your agent can help set up the Books and chart of accounts."
+					context={{ request: 'Help me set up Build Plus Books. Ask me for the business name, currency, time zone, and fiscal year start. Propose a chart of accounts and review it with me before you run configure_books.' }}
+				/>
+			</div>
 		)
 	return (
 		<BooksProvider config={config.data}>

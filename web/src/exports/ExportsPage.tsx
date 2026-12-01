@@ -7,6 +7,7 @@ import { cn, longDate } from '../lib/format'
 import { periodRange } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { secondaryButton } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 type Report = { id: string; label: string; dates: 'range' | 'asOf'; basis?: true }
 type Basis = 'accrual' | 'cash'
@@ -70,6 +71,16 @@ export function ExportsPage() {
 		...(report.basis && basis === 'cash' ? { basis } : {}),
 	}
 	const csvValid = report.dates === 'range' ? Boolean(from && to && from <= to) : Boolean(asOf)
+	const reportContext = {
+		request: csvValid
+			? 'Export this Build Plus Books report as CSV, summarize its totals, and give me the download link.'
+			: 'Help me choose valid dates to export this Build Plus Books report as CSV.',
+		subject: [
+			report.label,
+			csvValid ? (report.dates === 'range' ? `${from} through ${to}` : `as of ${asOf}`) : null,
+			report.basis ? `${basis} basis` : null,
+		].filter(Boolean).join(', '),
+	}
 
 	const download = useMutation({
 		mutationFn: ({ path, params }: { kind: 'csv' | 'year-end'; path: string; params: Record<string, string> }) => downloadExport(path, params),
@@ -98,9 +109,18 @@ export function ExportsPage() {
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
 				<div className="mx-auto flex max-w-2xl flex-col gap-10 px-4 py-8 sm:px-6">
 					<section aria-labelledby="package-title">
-						<h2 id="package-title" className="text-base font-semibold">
-							Year-end package
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="package-title" className="text-base font-semibold">Year-end package</h2>
+							<PromptSuggestion
+								variant="icon"
+								context={{
+									request: thresholdMinor
+										? 'Prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and summarize any checks that need attention.'
+										: 'Help me prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and ask for the payment threshold for 1099 review.',
+									subject: `Fiscal year ${year} (${range.from} through ${range.to}), ${basis} basis${thresholdMinor ? `, threshold ${books.money(thresholdMinor)}` : ''}`,
+								}}
+							/>
+						</div>
 						<p className="text-muted-foreground mt-1 text-detail">
 							One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
 							above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
@@ -163,9 +183,10 @@ export function ExportsPage() {
 					</section>
 
 					<section aria-labelledby="csv-title">
-						<h2 id="csv-title" className="text-base font-semibold">
-							Reports as CSV
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="csv-title" className="text-base font-semibold">Reports as CSV</h2>
+							<PromptSuggestion variant="icon" context={reportContext} />
+						</div>
 						<p className="text-muted-foreground mt-1 text-detail">
 							Amounts are plain decimals that a spreadsheet reads as numbers. They match the reports of the same dates.
 						</p>

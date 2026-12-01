@@ -386,9 +386,7 @@ export function Sheet<Row>({
 							))}
 						</div>
 					</div>
-					{empty && !rows.length ? (
-						<div className="max-w-2xl">{empty}</div>
-					) : (
+					{empty && !rows.length ? null : (
 						<div
 							role="rowgroup"
 							className="relative text-detail"
@@ -468,6 +466,7 @@ export function Sheet<Row>({
 						</div>
 					)}
 				</div>
+				{empty && !rows.length ? <div className="sticky left-0 w-full">{empty}</div> : null}
 			</div>
 			<div className="bg-background text-muted-foreground flex h-8 shrink-0 items-center gap-4 border-t-thin px-3 text-xs sm:px-4">
 				<span className="shrink-0">{status}</span>
@@ -476,9 +475,9 @@ export function Sheet<Row>({
 						<span className="text-muted-foreground">{active.column.label}</span>{' '}
 						<span className="text-foreground">{copyText(active.row, active.column) || '—'}</span>
 					</span>
-				) : (
+				) : rows.length ? (
 					<span className="min-w-0 flex-1 truncate">Click a cell, or press Tab, to move with the arrow keys. Enter opens a row.</span>
-				)}
+				) : null}
 				<span role="status" className="flex shrink-0 items-center gap-4">
 					{note ? <span className="text-foreground animate-fade-in">{note}</span> : selection}
 				</span>

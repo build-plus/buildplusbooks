@@ -4,8 +4,9 @@ import { Check, Columns3, Ellipsis, Lock, Pin } from 'lucide-react'
 import { type ReactNode, useMemo, useState } from 'react'
 import type { LedgerSummary } from '../lib/api'
 import type { Books } from '../lib/books'
-import { cn, longDate, monthName } from '../lib/format'
-import { type Period, PERIOD_CHOICES, periodLabel } from '../lib/period'
+import { cn, longDate, monthLabel, monthName } from '../lib/format'
+import { monthOf, type Period, PERIOD_CHOICES, periodLabel } from '../lib/period'
+import { EmptyState } from '../ui/PromptSuggestion'
 import { CLASS_LABELS, type Column, isPinned, type Pins, type View } from './model'
 
 const popup = 'bg-card text-foreground origin-(--transform-origin) rounded-lg border-thin p-1 shadow-lg outline-none data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 transition-opacity duration-100'
@@ -16,7 +17,7 @@ export const tokenClass =
 	'hover:bg-accent decoration-muted-foreground cursor-pointer rounded-t-sm px-0.5 font-semibold underline decoration-dashed decoration-trigger underline-offset-trigger outline-none focus-visible:ring-focus'
 
 /** The sentence that states what the view shows: the account or the Journal, and the dates. */
-export function Sentence({ books, view, period, onPeriod }: { books: Books; view: View; period: Period; onPeriod: (period: Period) => void }) {
+export function Sentence({ books, view, period, onPeriod, latestOutsidePeriod }: { books: Books; view: View; period: Period; onPeriod: (period: Period) => void; latestOutsidePeriod?: string | null }) {
 	const subject = view.accountId ? (
 		<>
 			Entries on <span className="font-semibold">{view.label}</span>
@@ -30,13 +31,13 @@ export function Sentence({ books, view, period, onPeriod }: { books: Books; view
 		<p className="px-4 pt-5 pb-2 text-lg leading-8 sm:px-6 sm:text-xl">
 			{subject},{' '}
 			<span className="whitespace-nowrap">
-				<PeriodMenu books={books} period={period} onPeriod={onPeriod} />.
+				<PeriodMenu books={books} period={period} onPeriod={onPeriod} latestOutsidePeriod={latestOutsidePeriod} />.
 			</span>
 		</p>
 	)
 }
 
-function PeriodMenu({ books, period, onPeriod }: { books: Books; period: Period; onPeriod: (period: Period) => void }) {
+function PeriodMenu({ books, period, onPeriod, latestOutsidePeriod }: { books: Books; period: Period; onPeriod: (period: Period) => void; latestOutsidePeriod?: string | null }) {
 	const [open, setOpen] = useState(false)
 	const [from, setFrom] = useState(period.from ?? '')
 	const [to, setTo] = useState(period.to ?? '')
@@ -69,6 +70,13 @@ function PeriodMenu({ books, period, onPeriod }: { books: Books; period: Period;
 									</button>
 								</li>
 							))}
+							{latestOutsidePeriod ? (
+								<li>
+									<button type="button" className={menuRow} onClick={() => choose(monthOf(latestOutsidePeriod))}>
+										Latest entry ({monthLabel(latestOutsidePeriod)})
+									</button>
+								</li>
+							) : null}
 						</ul>
 						<form
 							className="mt-1 grid grid-cols-2 gap-2 border-t-thin px-2 pt-3 pb-2"
@@ -232,8 +240,7 @@ function ViewPicker({
 							}}
 							className="placeholder:text-muted-foreground h-10 shrink-0 border-b-thin px-3 text-detail outline-none"
 						/>
-						<ul id="view-options" role="listbox" aria-label="Views" className="scroll-thin min-h-0 overflow-y-auto p-1">
-							{matches.length ? null : <li className="text-muted-foreground px-2 py-3 text-detail">No account matches.</li>}
+						<ul id="view-options" role="listbox" aria-label="Views" className={cn('scroll-thin min-h-0 overflow-y-auto p-1', !matches.length && 'hidden')}>
 							{matches.map((item, index) => {
 								const label = item.classification ? CLASS_LABELS[item.classification] : null
 								const heading = label !== group ? label : null
@@ -266,6 +273,17 @@ function ViewPicker({
 								)
 							})}
 						</ul>
+						{matches.length ? null : (
+							<div className="scroll-thin min-h-0 overflow-y-auto">
+								<EmptyState
+									title="No matching accounts"
+									context={{
+										request: 'Look through my Build Plus Books chart of accounts for likely matches. Explain what each match is used for.',
+										subject: `Account search ${JSON.stringify(query.trim())}`,
+									}}
+								/>
+							</div>
+						)}
 					</Popover.Popup>
 				</Popover.Positioner>
 			</Popover.Portal>

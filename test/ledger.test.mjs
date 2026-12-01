@@ -426,10 +426,13 @@ async function scenarioRulebook(t) {
 		// The page costs a few D1 statements and about one for each check, so Books with many checks stay within the limit of a request.
 		assert.ok(Number(response.headers.get('x-d1-statements')) <= 12, 'The scenarios page ran ' + response.headers.get('x-d1-statements') + ' D1 statements.')
 		assert.match(response.headers.get('content-type'), /^text\/html/)
-		// The page has no script, and its policy allows none.
-		assert.match(response.headers.get('content-security-policy'), /^default-src 'none'; style-src 'unsafe-inline';/)
+		// The document loads its prompt module from this origin.
+		assert.match(response.headers.get('content-security-policy'), /^default-src 'none'; script-src 'self'; style-src 'unsafe-inline';/)
 		const page = await response.text()
-		assert.equal(/<script/i.test(page), false)
+		const promptScript = '<script type="module" src="/ledger/assets/scenario-prompts.js"></script>'
+		assert.deepEqual(page.match(/<script\b[^>]*>[^<]*<\/script>/gi), [promptScript])
+		assert.equal((await fetch(url + '/ledger/assets/scenario-prompts.js')).status, 200)
+		assert.match(page, new RegExp('data-prompt-subject="[^"]*' + id + '[^"]*"'))
 		for (const text of [
 			'Scenarios of Rulebook Studio', 'All amounts are in USD.', 'The Books are closed through 2026-02-28.', '2 of 2 scenarios pass',
 			scenario.title, scenario.rule, scenario.rationale, 'Dana Whitfield on 2026-03-02', 'Revision 3, saved by Agent of the owner'.replace('Revision ', ''),
@@ -445,7 +448,7 @@ async function scenarioRulebook(t) {
 		for (const text of ['<h2>Bundled scenarios</h2>', '<code>npm test</code> checks them against a temporary database', 'version ' + version, 'Issue, collect, and reverse', scenario.title]) {
 			assert.equal(withBundled.includes(text), true, text)
 		}
-		assert.equal(/<script/i.test(withBundled), false)
+		assert.deepEqual(withBundled.match(/<script\b[^>]*>[^<]*<\/script>/gi), [promptScript])
 
 		// The Markdown file has the same checks and results as the page.
 		const file = await get('/ledger/scenarios.md')
@@ -474,7 +477,11 @@ async function scenarioRulebook(t) {
 		for (const text of ['1 of 1 scenario passes', '<h2>Revisions</h2>', 'Changed the checks', 'Changed the confirmed on, checks', 'First revision', '<h2>Recorded runs</h2>', 'Period close', 'Statement import', 'Scenario tool', 'Outside accountant']) {
 			assert.equal(one.includes(text), true, text)
 		}
-		assert.equal((await get('/ledger/scenarios?scenario=no-such-scenario')).status, 404)
+		const missing = await get('/ledger/scenarios?scenario=no-such-scenario')
+		assert.equal(missing.status, 404)
+		const missingPage = await missing.text()
+		assert.match(missingPage, /data-empty-title="Scenario not found"/)
+		assert.match(missingPage, /<p>The Books have no scenario no-such-scenario\.<\/p>/)
 		// A request with another method is refused, and the view token reads the page too.
 		assert.equal((await fetch(url + '/ledger/scenarios', { method: 'POST', headers: { Cookie: cookie, Origin: url } })).status, 405)
 
@@ -1756,6 +1763,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const page = await fetch(url + '/ledger/contacts', { headers: { Cookie: cookie } })
 		assert.equal(page.status, 200)
 		assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
+		assert.match(page.headers.get('content-security-policy'), /connect-src [^;]*https:\/\/buildplusbooks\.com(?:;| )/)
 		const html = await page.text()
 		assert.match(html, /<div id="root">/)
 		const script = html.match(/src="(\/ledger\/assets\/[^"]+\.js)"/)?.[1]

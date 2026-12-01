@@ -1,12 +1,13 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { type Details, detailQuery, type ListKind, type Lists, listQuery } from '../lib/api'
 import { cn, plural } from '../lib/format'
 import { useSettled } from '../lib/hooks'
 import { Layout } from '../shell/AppShell'
 import { TwoColumn } from '../shell/TwoColumn'
-import { EmptyState, PanelBar, PanelLoading, SearchInput } from '../ui/parts'
+import { PanelBar, PanelLoading, SearchInput } from '../ui/parts'
+import { EmptyState, type PromptContext, PromptSuggestion } from '../ui/PromptSuggestion'
 
 export type ListColumn<Row> = {
 	id: string
@@ -38,6 +39,8 @@ export function DocumentList<Kind extends ListKind>({
 	rowLabel,
 	detailLabel,
 	renderDetail,
+	listPrompt,
+	detailPrompt,
 	empty,
 }: {
 	kind: Kind
@@ -51,7 +54,9 @@ export function DocumentList<Kind extends ListKind>({
 	rowLabel: (row: RowOf<Kind>) => string
 	detailLabel: (detail: DetailOf<Kind>) => string
 	renderDetail: (detail: DetailOf<Kind>) => ReactNode
-	empty: string
+	listPrompt: string
+	detailPrompt: (detail: DetailOf<Kind>) => PromptContext
+	empty: ComponentProps<typeof EmptyState>
 }) {
 	const { id } = useParams()
 	const navigate = useNavigate()
@@ -70,6 +75,7 @@ export function DocumentList<Kind extends ListKind>({
 	const list = useInfiniteQuery(listQuery(kind, q))
 	const rows = useMemo(() => (list.data?.pages.flatMap((page) => page.rows) ?? []) as RowOf<Kind>[], [list.data])
 	const detail = useQuery({ ...detailQuery(kind, id ?? ''), enabled: Boolean(id) })
+	const record = detail.data
 	const suffix = params.size ? `?${params}` : ''
 	const go = (rowId: string | null) => navigate(`${path}${rowId ? `/${encodeURIComponent(rowId)}` : ''}${suffix}`, { replace: Boolean(rowId && id) })
 
@@ -93,7 +99,7 @@ export function DocumentList<Kind extends ListKind>({
 	useEffect(() => {
 		if (!id) return
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape' && !(event.target as HTMLElement).closest('input, [role="dialog"], [role="menu"]')) go(null)
+			if (event.key === 'Escape' && !event.defaultPrevented && event.target instanceof Element && !event.target.closest('input, [role="dialog"], [role="menu"]')) go(null)
 		}
 		window.addEventListener('keydown', onKeyDown)
 		return () => window.removeEventListener('keydown', onKeyDown)
@@ -102,10 +108,16 @@ export function DocumentList<Kind extends ListKind>({
 	const template = columns.map((column) => column.width).join(' ')
 	const wideTemplate = template
 	const narrowTemplate = columns.filter((column) => !column.wide).map((column) => column.width).join(' ')
+	const searchContext = {
+		request: `Help me find ${noun[1]} related to this search. Try broader matches and summarize what you find.`,
+		subject: `Search text ${JSON.stringify(q)}`,
+	}
 
 	const listView = (
 		<div className="flex min-h-0 flex-1 flex-col">
-			<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder} />
+			<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder}>
+				<PromptSuggestion variant="icon" context={q ? searchContext : { request: listPrompt }} />
+			</SearchInput>
 			<div className="scroll-thin min-h-0 flex-1 overflow-auto [container-type:inline-size]">
 				<div role="table" aria-label={title} className="min-w-full text-detail">
 					<div role="rowgroup" className="bg-card sticky top-0 z-10">
@@ -164,7 +176,9 @@ export function DocumentList<Kind extends ListKind>({
 						{list.error.message}
 					</p>
 				) : !rows.length ? (
-					<EmptyState>{q ? `No ${noun[0]} matches “${q}”.` : empty}</EmptyState>
+					q ? (
+						<EmptyState title={`No matching ${noun[1]}`} description={`No ${noun[0]} matches “${q}”.`} context={searchContext} />
+					) : <EmptyState {...empty} />
 				) : null}
 				<div ref={end} className="text-muted-foreground px-4 py-3 text-xs sm:px-6">
 					{isFetchNextPageError ? (
@@ -178,7 +192,7 @@ export function DocumentList<Kind extends ListKind>({
 	)
 
 	return (
-		<Layout title={title} titleTo={path} crumbs={id ? [{ label: detail.data ? detailLabel(detail.data as DetailOf<Kind>) : (rows[index] ? rowLabel(rows[index]) : '…') }] : []}>
+		<Layout title={title} titleTo={path} crumbs={id ? [{ label: record ? detailLabel(record) : (rows[index] ? rowLabel(rows[index]) : '…') }] : []}>
 			<TwoColumn
 				layoutKey={kind}
 				list={listView}
@@ -193,8 +207,16 @@ export function DocumentList<Kind extends ListKind>({
 									onPrevious={previous ? () => go(previous.id) : null}
 									onNext={next ? () => go(next.id) : null}
 									next={next ? rowLabel(next) : null}
-								/>
-								{detail.data ? renderDetail(detail.data as DetailOf<Kind>) : <PanelLoading error={detail.error} />}
+								>
+									<PromptSuggestion
+										variant="icon"
+										context={record ? detailPrompt(record) : {
+											request: `Find this ${noun[0]} in Build Plus Books and summarize it for me.`,
+											subject: `${noun[0]} ID ${JSON.stringify(id)}`,
+										}}
+									/>
+								</PanelBar>
+								{record ? renderDetail(record) : <PanelLoading error={detail.error} />}
 							</div>
 						</aside>
 					) : null

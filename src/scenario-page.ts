@@ -293,6 +293,16 @@ p { margin: 0 0 calc(var(--books-space) * 3); }
 .links { display: flex; flex-wrap: wrap; gap: var(--books-space) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); padding: var(--books-space-none); list-style: none; }
 .scenario { background: var(--books-color-card); border: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); border-radius: var(--books-radius-scenario); padding: calc(var(--books-space) * 4.4) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); }
 .scenario header { display: flex; align-items: baseline; justify-content: space-between; gap: calc(var(--books-space) * 4); margin: 0 0 calc(var(--books-space) * 3); }
+.scenario-actions { display: flex; flex: none; gap: calc(var(--books-space) * 2); align-items: center; }
+.scenario-empty-fallback { text-align: center; padding: calc(var(--books-space) * 12) calc(var(--books-space) * 4); color: var(--books-color-document-muted-foreground); }
+.scenario-empty-fallback p { margin: 0 0 var(--books-space); }
+.scenario-empty-fallback strong { color: var(--books-color-foreground); }
+[data-scenario-prompt]:empty { display: none; }
+[data-scenario-prompt] button { cursor: pointer; }
+[data-scenario-prompt] button:focus-visible { outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring); outline-offset: var(--books-focus-offset); }
+.books-empty-state-copy p { margin: 0; }
+[data-scenario-prompt] .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media screen { [data-scenario-prompt]:not(:empty) + .scenario-empty-fallback { display: none; } }
 .badge { flex: none; font-size: var(--books-text-compact); font-weight: var(--books-weight-semibold); border-radius: var(--books-radius-full); padding: calc(var(--books-space) * .4) calc(var(--books-space) * 2.4); border: var(--books-border-width) var(--books-border-style); }
 .pass { color: var(--books-color-success-foreground); border-color: var(--books-color-success-border); background: var(--books-color-success-background); }
 .fail { color: var(--books-color-error-foreground); border-color: var(--books-color-error-border); background: var(--books-color-error-background); }
@@ -313,7 +323,8 @@ code { font: var(--books-text-compact) var(--books-font-mono); overflow-wrap: an
 	:root { background: var(--books-color-card); font-size: var(--books-text-caption); }
 	body { padding: var(--books-space-none); }
 	main { max-width: none; }
-	.links { display: none; }
+	.links, [data-scenario-prompt], .agent-prompt-tooltip-positioner { display: none; }
+	.scenario-empty-fallback { padding: var(--books-space-none); text-align: left; }
 	.scenario { border: var(--books-border-none); border-top: var(--books-border-width) var(--books-border-style) var(--books-color-print-border); border-radius: var(--books-radius-none); padding: calc(var(--books-space) * 3) var(--books-space-none) var(--books-space-none); break-inside: avoid; }
 	h2 { break-after: avoid; }
 	tr, dl { break-inside: avoid; }
@@ -335,6 +346,12 @@ ${rows.map((row) => cells('td', row, (index) => index === resultColumn ? ` class
 
 const lines = (values: string[]) => values.map(escapeHtml).join('<br>')
 const entryLink = (entryId: string, text: string) => `<a href="${escapeHtml(entryHref(entryId))}">${escapeHtml(text)}</a>`
+const scenarioSubject = (scenario: ScenarioSection) => `${scenario.title} (${scenario.id}). Current result: ${result(scenario.passed)}.`
+
+function scenarioEmpty({ title, description, request, subject }: { title: string; description: string; request: string; subject?: string }) {
+	return `<div data-scenario-prompt="${escapeHtml(request)}" data-prompt-subject="${escapeHtml(subject ?? '')}" data-empty-title="${escapeHtml(title)}" data-empty-description="${escapeHtml(description)}"></div>
+<div class="scenario-empty-fallback"><p><strong>${escapeHtml(title)}</strong></p><p>${escapeHtml(description)}</p></div>`
+}
 
 function scenarioHtml(scenario: ScenarioSection, pageQuery: (changes: Record<string, string | null>) => string) {
 	const facts = [
@@ -357,7 +374,10 @@ function scenarioHtml(scenario: ScenarioSection, pageQuery: (changes: Record<str
 	return `<article class="scenario" id="${escapeHtml(scenario.id)}">
 <header>
 <h3><a href="${escapeHtml(pageQuery({ scenario: scenario.id }))}">${escapeHtml(scenario.title)}</a></h3>
+<div class="scenario-actions">
 <span class="badge ${scenario.passed ? 'pass' : 'fail'}">${result(scenario.passed)}</span>
+<span data-scenario-prompt="Review this accounting scenario in Build Plus Books. Explain the rule and summarize the latest check results, including what caused any failures." data-prompt-subject="${escapeHtml(scenarioSubject(scenario))}"></span>
+</div>
 </header>
 <dl>
 ${facts.map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`).join('\n')}
@@ -403,7 +423,7 @@ function bundledHtml(markdown: string) {
 	}).join('\n')
 }
 
-/** The page as HTML with no script. It prints as a document. */
+/** The page as a printable document, with interactive agent prompts on screen. */
 export function renderScenarioPage(model: PageModel) {
 	// A link to this page with other search parameters. Null leaves a parameter out.
 	const pageQuery = (changes: Record<string, string | null>, path = '/ledger/scenarios') => {
@@ -418,8 +438,16 @@ export function renderScenarioPage(model: PageModel) {
 		[pageQuery({}, '/ledger/scenarios.md'), 'Markdown file'],
 		[pageQuery({ bundled: model.bundled ? null : '1' }), model.bundled ? 'Hide the bundled scenarios' : 'Show the bundled scenarios'],
 	]
-	const empty = model.selected ? `The Books have no scenario ${model.selected}.`
-		: 'The Books have no custom scenario yet. The agent saves one with upsert_accounting_scenario when the owner confirms a treatment.'
+	const empty = model.selected ? {
+		title: 'Scenario not found',
+		description: `The Books have no scenario ${model.selected}.`,
+		request: 'Find the accounting scenario I’m looking for in Build Plus Books. List the closest matches and describe what each checks.',
+		subject: `Requested scenario ID ${model.selected}.`,
+	} : {
+		title: 'No custom scenarios yet',
+		description: 'Scenarios save accounting decisions and check them against the Books.',
+		request: 'Help me define my first accounting scenario in Build Plus Books. Ask which treatment I want to verify and propose a rule and checks for me to confirm before saving it.',
+	}
 	const history = model.history ? `
 <h2>Revisions</h2>
 ${htmlTable(['Revision', 'Saved', 'Saved by', 'Change'], model.history.revisions.map((revision) => [
@@ -431,10 +459,16 @@ ${model.history.runs.length ? htmlTable(['Run', 'Started by', 'Run by', 'Revisio
 		escapeHtml(minute(run.ranAt)), startNames[run.startedBy], escapeHtml(run.ranBy), String(run.revision),
 		run.passed ? 'Pass' : 'Fail',
 	]), 4) + '<p class="note">The latest 20 runs of a scenario tool, a close, or a statement import. This page records no run.</p>'
-		: '<p class="note">No run is recorded. This page records no run.</p>'}` : ''
+		: scenarioEmpty({
+			title: 'No recorded runs yet',
+			description: 'Recorded runs appear after an agent runs the scenario or a close or statement import checks it.',
+			request: 'Run this accounting scenario in Build Plus Books and explain what its checks found.',
+			subject: `Scenario ID ${model.selected}.`,
+		})}` : ''
 	return renderDocument({
 		title: `Scenarios · ${model.booksName}`,
 		styles,
+		module: '/ledger/assets/scenario-prompts.js',
 		body: `
 <main>
 <p class="mark">BUILD+BOOKS</p>
@@ -448,7 +482,7 @@ ${model.history.runs.length ? htmlTable(['Run', 'Started by', 'Run by', 'Revisio
 <ul class="links">
 ${links.map(([href, text]) => `<li><a href="${escapeHtml(href)}">${escapeHtml(text)}</a></li>`).join('\n')}
 </ul>
-${model.scenarioCount ? '' : `<p>${escapeHtml(empty)}</p>`}
+${model.scenarioCount ? '' : scenarioEmpty(empty)}
 ${model.groups.map(({ tag, scenarios }) => `<section>
 <h2>${escapeHtml(tag)}</h2>
 ${scenarios.map((scenario) => scenarioHtml(scenario, pageQuery)).join('\n')}
@@ -459,6 +493,7 @@ ${model.bundled ? `<section class="bundled">
 <p class="note">${inlineHtml(bundledNote)}</p>
 ${bundledHtml(bundledScenarios)}
 </section>` : ''}
+<div id="scenario-prompts"></div>
 </main>`,
 	})
 }

@@ -4,6 +4,7 @@ import { type EntryDetail, entryQuery } from '../lib/api'
 import { type Books, useBooks } from '../lib/books'
 import { longDate, plural, timestamp } from '../lib/format'
 import { Facts, PanelBar, PanelLoading, Section, TextLink } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 import { documentHref, documentLabel } from './model'
 
 const entryHref = (id: string) => `/?${new URLSearchParams({ period: 'all', entry: id })}`
@@ -28,11 +29,20 @@ export function EntryPanel({
 }) {
 	const books = useBooks()
 	const entry = useQuery(entryQuery(entryId))
+	const record = entry.data
 	return (
 		<aside aria-label="Journal Entry" className="flex min-h-0 flex-1 flex-col">
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-				<PanelBar onPrevious={onPrevious} onNext={onNext} next={next} onClose={onClose} />
-				{entry.data ? <EntryBody entry={entry.data} books={books} /> : <PanelLoading error={entry.error} />}
+				<PanelBar onPrevious={onPrevious} onNext={onNext} next={next} onClose={onClose}>
+					<PromptSuggestion
+						variant="icon"
+						context={{
+							request: 'Explain this Journal Entry. Summarize the debits and credits and trace its source and any related entries.',
+							subject: `${record ? `Journal Entry #${record.sequence}, posted ${record.postingDate}` : 'Journal Entry'}, ID ${JSON.stringify(entryId)}`,
+						}}
+					/>
+				</PanelBar>
+				{record ? <EntryBody entry={record} books={books} /> : <PanelLoading error={entry.error} />}
 			</div>
 		</aside>
 	)

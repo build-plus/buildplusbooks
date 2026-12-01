@@ -2,8 +2,8 @@ import designTokens from '../web/src/design-tokens.css'
 
 /**
  * The pages that the Worker renders itself: the sign-in form of the read-only
- * Ledger, and the scenarios page of src/scenario-page.ts. They work with no
- * script. After sign-in, the browser app at /ledger shows the Books.
+ * Ledger, and the scenarios page of src/scenario-page.ts. Their content works
+ * without scripts. After sign-in, the browser app at /ledger shows the Books.
  */
 
 const documentCss = `
@@ -34,7 +34,7 @@ export function escapeHtml(value: string) {
 }
 
 /** A whole page with its styles in the document, as the Content Security Policy of the Worker asks. */
-export function renderDocument({ title, styles, body }: { title: string; styles: string; body: string }) {
+export function renderDocument({ title, styles, body, module }: { title: string; styles: string; body: string; module?: string }) {
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -42,6 +42,7 @@ export function renderDocument({ title, styles, body }: { title: string; styles:
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<title>${escapeHtml(title)}</title>
 	<style>${designTokens}${documentCss}${styles}</style>
+${module ? `	<script type="module" src="${escapeHtml(module)}"></script>` : ''}
 </head>
 <body>${body}
 </body>

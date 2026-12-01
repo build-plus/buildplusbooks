@@ -153,15 +153,6 @@ export function SearchInput({
 	)
 }
 
-export function EmptyState({ children, action }: { children: ReactNode; action?: ReactNode }) {
-	return (
-		<div className="mx-4 my-10 flex flex-col items-start gap-3 rounded-lg border-thin border-style-dashed px-5 py-6 text-sm sm:mx-6">
-			<p className="text-muted-foreground">{children}</p>
-			{action}
-		</div>
-	)
-}
-
 export const secondaryButton = 'hover:bg-accent inline-flex h-8 items-center gap-1.5 rounded-md border-thin px-3 text-detail font-medium'
 
 export function PanelLoading({ error }: { error?: Error | null }) {

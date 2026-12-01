@@ -6,10 +6,11 @@ import { entriesQuery, entryQuery, type LedgerFilters, type LedgerRow, summaryQu
 import { useBooks } from '../lib/books'
 import { monthLabel, plural, shortDate } from '../lib/format'
 import { useSettled, useStoredState } from '../lib/hooks'
-import { monthOf, type Period, readPeriod, writePeriod } from '../lib/period'
+import { type Period, readPeriod, writePeriod } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { TwoColumn } from '../shell/TwoColumn'
-import { EmptyState, SearchInput, secondaryButton } from '../ui/parts'
+import { SearchInput } from '../ui/parts'
+import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 import { CloseLine, ColumnsMenu, Sentence, ViewTabs } from './Controls'
 import { EntryPanel } from './EntryPanel'
 import {
@@ -128,34 +129,52 @@ export function LedgerPage() {
 		balance: summary.data?.closingBalance ? books.money(summary.data.closingBalance) : null,
 	}
 
-	const latest = summary.data?.latest
-	const empty = entries.isPending ? (
-		<p className="text-muted-foreground px-4 py-8 text-sm sm:px-6">Reading the Ledger…</p>
-	) : entries.error ? (
+	const latest = summary.isPlaceholderData ? null : summary.data?.latest
+	const viewContext = [
+		account ? `Ledger account ${JSON.stringify(account.id)}` : 'Journal',
+		period.from ? `from ${period.from}` : null,
+		period.to ? `through ${period.to}` : null,
+		!period.from && !period.to ? 'all dates' : null,
+	].filter(Boolean).join(', ')
+	const searchContext = { request: 'Help me find Journal Entries related to this search. Try broader matches and summarize what you find.', subject: `${viewContext}. Search text ${JSON.stringify(q)}` }
+	const reviewContext = {
+		request: account
+			? 'Review this account for the selected dates. Explain its opening balance, main movements, and closing balance.'
+			: 'Review the Journal for the selected dates. Summarize the activity and flag entries that need my attention.',
+		subject: viewContext,
+	}
+	const empty = entries.error ? (
 		<p role="alert" className="text-destructive px-4 py-8 text-sm sm:px-6">
 			{entries.error.message}
 		</p>
+	) : entries.isPending || (!q && (summary.isPending || summary.isPlaceholderData)) ? (
+		<p className="text-muted-foreground px-4 py-8 text-sm sm:px-6">Reading the Ledger…</p>
 	) : q ? (
-		<EmptyState action={<button type="button" className={secondaryButton} onClick={() => setSearch('')}>Clear the search</button>}>
-			No entry matches “{q}” in these dates.
-		</EmptyState>
-	) : latest ? (
+		<EmptyState title="No matching entries" description={`No entry matches “${q}” in these dates.`} context={searchContext} />
+	) : latest || summary.isError ? (
 		<EmptyState
-			action={
-				<button type="button" className={secondaryButton} onClick={() => setPeriod(monthOf(latest))}>
-					Show {monthLabel(latest)}
-				</button>
-			}
-		>
-			No entries in these dates. The latest is in {monthLabel(latest)}.
-		</EmptyState>
+			title="No entries in these dates"
+			description={latest ? `The latest entry is in ${monthLabel(latest)}.` : undefined}
+			context={{
+				request: 'Confirm whether any entries were posted for the selected dates, then summarize the most recent activity outside that period.',
+				subject: latest ? `${viewContext}. Latest posting date ${latest}` : viewContext,
+			}}
+		/>
 	) : (
-		<EmptyState>{view.accountId ? `No entry posts to ${view.label} yet.` : 'Entries show here when your agent posts them.'}</EmptyState>
+		<EmptyState
+			title={account ? `No entries in ${view.label} yet` : 'No Journal Entries yet'}
+			context={{
+				request: account
+					? 'Help me prepare the first entries for this account. Check the account setup, ask me for any source records you need, and show me what you would post.'
+					: 'Help me record my first transactions in Build Plus Books. Ask for the source records you need and show me the proposed entries before posting.',
+				subject: account ? `Ledger account ${JSON.stringify(account.id)}` : undefined,
+			}}
+		/>
 	)
 
 	const list = (
 		<div className="flex min-h-0 flex-1 flex-col">
-			<Sentence books={books} view={view} period={period} onPeriod={setPeriod} />
+			<Sentence books={books} view={view} period={period} onPeriod={setPeriod} latestOutsidePeriod={!rows.length && !q ? latest : null} />
 			<CloseLine books={books} view={view} summary={summary.data} period={period} />
 			<ViewTabs
 				views={views}
@@ -167,6 +186,7 @@ export function LedgerPage() {
 			/>
 			<div ref={searchBox}>
 				<SearchInput value={search} onChange={setSearch} label="Search the entries" placeholder="Search memo, contact, coding, amount, or #number">
+					<PromptSuggestion variant="icon" context={q ? searchContext : reviewContext} />
 					<ColumnsMenu columns={columns} hidden={hidden} onChange={setHidden} />
 				</SearchInput>
 			</div>

@@ -16,8 +16,19 @@ export default defineConfig({
 		outDir: fileURLToPath(new URL('../dist/web', import.meta.url)),
 		emptyOutDir: true,
 		assetsDir: 'ledger/assets',
+		rolldownOptions: {
+			input: {
+				index: fileURLToPath(new URL('index.html', import.meta.url)),
+				'scenario-prompts': fileURLToPath(new URL('src/scenario-prompts.tsx', import.meta.url)),
+			},
+			output: {
+				entryFileNames: ({ name }) => name === 'scenario-prompts'
+					? 'ledger/assets/scenario-prompts.js'
+					: 'ledger/assets/[name]-[hash].js',
+			},
+		},
 	},
 	server: {
-		proxy: { '/ledger/api': proxy, '/ledger/login': proxy, '/ledger/logout': proxy, '/ledger/scenarios': proxy },
+		proxy: { '/ledger/api': proxy, '/ledger/login': proxy, '/ledger/logout': proxy, '/ledger/scenarios': proxy, '/ledger/assets': proxy },
 	},
 })

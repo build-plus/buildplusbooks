@@ -361,14 +361,14 @@ function html(content: string, status = 200, headers: Record<string, string> = {
 		status,
 		headers: {
 			...securityHeaders,
-			...headers,
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			...headers,
 		},
 	})
 }
 
-/** The page of the browser app. Its scripts and styles come from this origin, and it reads only /ledger/api. */
+/** The page of the browser app. Its scripts and styles come from this origin. */
 async function appPage(url: URL, env: Env) {
 	const page = env.ASSETS && await env.ASSETS.fetch(new Request(new URL('/', url)))
 	if (!page?.ok) return html(renderLogin({ error: 'This Worker has no browser app. Run npm run build:web and deploy again.' }), 503)
@@ -376,8 +376,7 @@ async function appPage(url: URL, env: Env) {
 		headers: {
 			...securityHeaders,
 			'Content-Type': 'text/html; charset=utf-8',
-			// The app reads the Books from this origin, and the latest release from GitHub to tell of a newer version.
-			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com https://buildplusbooks.com; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		},
 	})
 }
@@ -679,7 +678,7 @@ async function serveBearerExport(request: Request, url: URL, env: Env) {
 	return serveExport(env, url, actor, '/exports/')
 }
 
-/** The scenarios page and its Markdown file. The Worker renders them with no script. */
+/** The scenarios page and its Markdown file. The Worker renders their content. */
 const scenarioPaths = /^\/ledger\/scenarios(?:\.md)?$/
 
 /**
@@ -700,7 +699,9 @@ async function serveScenarios(url: URL, env: Env) {
 			},
 		})
 	}
-	return html(renderScenarioPage(model), status)
+	return html(renderScenarioPage(model), status, {
+		'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+	})
 }
 
 /** The pages of the browser app. Each one opens the same app, which reads the path. */

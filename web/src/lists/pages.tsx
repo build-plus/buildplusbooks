@@ -3,11 +3,14 @@ import type { Application, BillDetail, BillRow, ContactDetail, ContactRow, Invoi
 import { type Books, useBooks } from '../lib/books'
 import { longDate, plural, shortDate, timestamp } from '../lib/format'
 import { Facts, Section, StatusPill, TextLink } from '../ui/parts'
+import { EmptyState } from '../ui/PromptSuggestion'
 import { DocumentList, type ListColumn } from './DocumentList'
 
 const entryHref = (id: string) => `/?${new URLSearchParams({ period: 'all', entry: id })}`
 const contactHref = (id: string) => `/contacts/${encodeURIComponent(id)}`
 const muted = (text: string | null | undefined) => (text ? text : <span className="text-muted-foreground">—</span>)
+const documentSubject = (kind: 'Invoice' | 'Bill', { id, number }: { id: string; number: string }, date: string) =>
+	`${kind} ${JSON.stringify(number)}, dated ${date}, ID ${JSON.stringify(id)}`
 
 export function InvoicesPage() {
 	const books = useBooks()
@@ -31,7 +34,17 @@ export function InvoicesPage() {
 			rowLabel={(row) => `${row.number}, ${row.contactName}, ${books.money(row.total)}`}
 			detailLabel={(invoice) => `Invoice ${invoice.number}`}
 			renderDetail={(invoice) => <InvoiceDetails invoice={invoice} books={books} />}
-			empty="Invoices show here when your agent saves them."
+			listPrompt="Review my customer invoices. Summarize outstanding balances, overdue invoices, and drafts that need attention."
+			detailPrompt={(invoice) => ({
+				request: invoice.status === 'draft'
+					? 'Review this draft invoice. Summarize its lines and tax, then tell me what to check before issuing it.'
+					: 'Explain the status and balance of this invoice. Trace its postings and any payments, credits, or write-offs.',
+				subject: documentSubject('Invoice', invoice, invoice.issueDate),
+			})}
+			empty={{
+				title: 'No invoices yet',
+				context: { request: 'Help me draft my first customer invoice in Build Plus Books. Ask for the customer, line items, and due date, then show me the draft for review.' },
+			}}
 		/>
 	)
 }
@@ -58,7 +71,17 @@ export function PayablesPage() {
 			rowLabel={(row) => `${row.number}, ${row.contactName}, ${books.money(row.total)}`}
 			detailLabel={(bill) => `Bill ${bill.number}`}
 			renderDetail={(bill) => <BillDetails bill={bill} books={books} />}
-			empty="Supplier Bills show here when your agent saves them."
+			listPrompt="Review my supplier bills. Summarize outstanding balances, upcoming payments, and drafts that need attention."
+			detailPrompt={(bill) => ({
+				request: bill.status === 'draft'
+					? 'Review this draft supplier bill. Summarize its lines and accounts, then tell me what to check before approving it.'
+					: 'Explain the status and balance of this supplier bill. Trace its approval and any payment or reversal entries.',
+				subject: documentSubject('Bill', bill, bill.billDate),
+			})}
+			empty={{
+				title: 'No supplier bills yet',
+				context: { request: 'Help me draft my first supplier bill in Build Plus Books. Ask for the supplier and bill details, then show me the proposed accounts and amounts for review.' },
+			}}
 		/>
 	)
 }
@@ -82,7 +105,15 @@ export function ContactsPage() {
 			rowLabel={(row) => row.name}
 			detailLabel={(contact) => contact.name}
 			renderDetail={(contact) => <ContactDetails contact={contact} books={books} />}
-			empty="Customers and suppliers show here when your agent saves them."
+			listPrompt="Review my contacts. Identify apparent duplicates and summarize open invoices and bills by contact."
+			detailPrompt={(contact) => ({
+				request: 'Review this contact in Build Plus Books. Summarize its invoices, bills, and open balances, and explain any recent changes.',
+				subject: `Contact ID ${JSON.stringify(contact.id)}`,
+			})}
+			empty={{
+				title: 'No contacts yet',
+				context: { request: 'Help me add a customer or supplier to Build Plus Books. Ask for the details you need, then show me the contact before saving it.' },
+			}}
 		/>
 	)
 }
@@ -118,8 +149,16 @@ const APPLICATION_LABELS: Record<string, string> = {
 }
 
 /** The entries of the Journal that a document posted: its own entry, each payment, credit, or write-off, and its void. */
-function InTheBooks({ books, journalEntryId, voidJournalEntryId, applications, posted }: { books: Books; journalEntryId: string | null; voidJournalEntryId: string | null; applications: Application[]; posted: string }) {
-	if (!journalEntryId) return <Section title="In the books"><p className="text-muted-foreground text-detail">Nothing posted yet. A draft posts nothing.</p></Section>
+function InTheBooks({ books, journalEntryId, voidJournalEntryId, applications, posted, subject }: { books: Books; journalEntryId: string | null; voidJournalEntryId: string | null; applications: Application[]; posted: string; subject: string }) {
+	if (!journalEntryId) return (
+		<Section title="In the books">
+			<EmptyState
+				title="No entries posted yet"
+				description="Drafts stay out of the Journal."
+				context={{ request: 'Show me the Journal Entry this draft would create and explain how to post it once I approve.', subject }}
+			/>
+		</Section>
+	)
 	return (
 		<Section title="In the books" aside={plural(1 + applications.length + (voidJournalEntryId ? 1 : 0), 'entry', 'entries')}>
 			<ul className="divide-y-thin rounded-md border-thin text-detail">
@@ -249,7 +288,7 @@ function InvoiceDetails({ invoice, books }: { invoice: InvoiceDetail; books: Boo
 					) : null}
 				</dl>
 			</Section>
-			<InTheBooks books={books} journalEntryId={invoice.journalEntryId} voidJournalEntryId={invoice.voidJournalEntryId} applications={invoice.applications} posted={`Issue, ${longDate(invoice.issueDate)}`} />
+			<InTheBooks books={books} journalEntryId={invoice.journalEntryId} voidJournalEntryId={invoice.voidJournalEntryId} applications={invoice.applications} posted={`Issue, ${longDate(invoice.issueDate)}`} subject={documentSubject('Invoice', invoice, invoice.issueDate)} />
 			<History books={books} changes={invoice.changes} />
 		</div>
 	)
@@ -297,7 +336,7 @@ function BillDetails({ bill, books }: { bill: BillDetail; books: Books }) {
 					</tbody>
 				</table>
 			</Section>
-			<InTheBooks books={books} journalEntryId={bill.journalEntryId} voidJournalEntryId={bill.voidJournalEntryId} applications={bill.applications} posted={`Approval, ${longDate(bill.billDate)}`} />
+			<InTheBooks books={books} journalEntryId={bill.journalEntryId} voidJournalEntryId={bill.voidJournalEntryId} applications={bill.applications} posted={`Approval, ${longDate(bill.billDate)}`} subject={documentSubject('Bill', bill, bill.billDate)} />
 			<History books={books} changes={bill.changes} />
 		</div>
 	)
