@@ -812,3 +812,109 @@ test('A card statement reconciles by post date while each row posts on its trans
 	})
 	assert.equal(early.rows[0].error, 'The post date comes before the transaction date.')
 })
+
+test('Document payment, credit, write-off, and customer credit retries reject differing payloads', async (t) => {
+	const { owner } = await books(t)
+	await owner.call('configure_books', {
+		accounts: [
+			account('savings', 'Savings', 'asset', 'debit', { section: 'cash' }),
+			account('bad-debt', 'Bad Debt Expense', 'expense', 'debit', { section: 'operating' }),
+		],
+	})
+	const customer = await owner.call('save_contact', { name: 'Retry Customer' })
+	const supplier = await owner.call('save_contact', { name: 'Retry Supplier' })
+	const inv1 = await owner.call('save_invoice', {
+		contactId: customer.id, number: 'INV-R1', issueDate: '2026-01-10',
+		lines: [{ description: 'Work', quantity: '1', unitPrice: '10000', taxAmount: '1000', revenueAccountId: 'sales' }],
+	})
+	await owner.call('issue_invoice', { invoiceId: inv1.id })
+	const inv2 = await owner.call('save_invoice', {
+		contactId: customer.id, number: 'INV-R2', issueDate: '2026-01-10',
+		lines: [{ description: 'Work 2', quantity: '1', unitPrice: '5000', revenueAccountId: 'sales' }],
+	})
+	await owner.call('issue_invoice', { invoiceId: inv2.id })
+	const bill = await owner.call('save_bill', {
+		contactId: supplier.id, number: 'BILL-R1', billDate: '2026-01-10',
+		lines: [{ description: 'Materials', quantity: '1', unitPrice: '8000', accountId: 'materials' }],
+	})
+	await owner.call('approve_bill', { billId: bill.id })
+
+	// 1. record_invoice_payment: identical retry succeeds; differing amount/date/account/memo conflicts.
+	const pay = await owner.call('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '3000', postingDate: '2026-01-15', accountId: 'cash', idempotencyKey: 'inv-pay-1',
+	})
+	const payRetry = await owner.call('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '3000', postingDate: '2026-01-15', accountId: 'cash', idempotencyKey: 'inv-pay-1',
+	})
+	assert.equal(payRetry.journalEntryId, pay.journalEntryId)
+	await owner.refused('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '4000', postingDate: '2026-01-15', accountId: 'cash', idempotencyKey: 'inv-pay-1',
+	}, /idempotency key already belongs/)
+	await owner.refused('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '3000', postingDate: '2026-01-16', accountId: 'cash', idempotencyKey: 'inv-pay-1',
+	}, /idempotency key already belongs/)
+	await owner.refused('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '3000', postingDate: '2026-01-15', accountId: 'savings', idempotencyKey: 'inv-pay-1',
+	}, /idempotency key already belongs/)
+
+	// 2. credit_invoice: identical retry succeeds; differing net/tax/reason conflicts.
+	const cred = await owner.call('credit_invoice', {
+		invoiceId: inv1.id, amount: '1000', taxAmount: '100', postingDate: '2026-01-16', reason: 'Discount', idempotencyKey: 'inv-cred-1',
+	})
+	assert.equal((await owner.call('credit_invoice', {
+		invoiceId: inv1.id, amount: '1000', taxAmount: '100', postingDate: '2026-01-16', reason: 'Discount', idempotencyKey: 'inv-cred-1',
+	})).journalEntryId, cred.journalEntryId)
+	await owner.refused('credit_invoice', {
+		invoiceId: inv1.id, amount: '1000', taxAmount: '200', postingDate: '2026-01-16', reason: 'Discount', idempotencyKey: 'inv-cred-1',
+	}, /idempotency key already belongs/)
+	await owner.refused('credit_invoice', {
+		invoiceId: inv1.id, amount: '1000', taxAmount: '100', postingDate: '2026-01-16', reason: 'Other reason', idempotencyKey: 'inv-cred-1',
+	}, /idempotency key already belongs/)
+
+	// 3. Overpayment retry still works after Invoice is settled (balanceDue === 0), and differing amount conflicts.
+	const over = await owner.call('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '9000', postingDate: '2026-01-17', accountId: 'cash', idempotencyKey: 'inv-over-1',
+	})
+	assert.equal(over.invoice.balanceDue, '0')
+	assert.equal((await owner.call('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '9000', postingDate: '2026-01-17', accountId: 'cash', idempotencyKey: 'inv-over-1',
+	})).journalEntryId, over.journalEntryId)
+	await owner.refused('record_invoice_payment', {
+		invoiceId: inv1.id, amount: '8000', postingDate: '2026-01-17', accountId: 'cash', idempotencyKey: 'inv-over-1',
+	}, /idempotency key already belongs/)
+
+	// 4. apply_customer_credit & write_off_invoice retries.
+	const app = await owner.call('apply_customer_credit', {
+		invoiceId: inv2.id, amount: '1000', postingDate: '2026-01-18', idempotencyKey: 'cc-1',
+	})
+	assert.equal((await owner.call('apply_customer_credit', {
+		invoiceId: inv2.id, amount: '1000', postingDate: '2026-01-18', idempotencyKey: 'cc-1',
+	})).journalEntryId, app.journalEntryId)
+	await owner.refused('apply_customer_credit', {
+		invoiceId: inv2.id, amount: '500', postingDate: '2026-01-18', idempotencyKey: 'cc-1',
+	}, /idempotency key already belongs/)
+
+	const wo = await owner.call('write_off_invoice', {
+		invoiceId: inv2.id, amount: '1500', postingDate: '2026-01-19', expenseAccountId: 'bad-debt', reason: 'Uncollectible', idempotencyKey: 'wo-1',
+	})
+	assert.equal((await owner.call('write_off_invoice', {
+		invoiceId: inv2.id, amount: '1500', postingDate: '2026-01-19', expenseAccountId: 'bad-debt', reason: 'Uncollectible', idempotencyKey: 'wo-1',
+	})).journalEntryId, wo.journalEntryId)
+	await owner.refused('write_off_invoice', {
+		invoiceId: inv2.id, amount: '2000', postingDate: '2026-01-19', expenseAccountId: 'bad-debt', reason: 'Uncollectible', idempotencyKey: 'wo-1',
+	}, /idempotency key already belongs/)
+
+	// 5. record_bill_payment: identical retry succeeds; differing amount/account conflicts.
+	const bp = await owner.call('record_bill_payment', {
+		billId: bill.id, amount: '3000', postingDate: '2026-01-20', accountId: 'cash', idempotencyKey: 'bill-pay-1',
+	})
+	assert.equal((await owner.call('record_bill_payment', {
+		billId: bill.id, amount: '3000', postingDate: '2026-01-20', accountId: 'cash', idempotencyKey: 'bill-pay-1',
+	})).journalEntryId, bp.journalEntryId)
+	await owner.refused('record_bill_payment', {
+		billId: bill.id, amount: '5000', postingDate: '2026-01-20', accountId: 'cash', idempotencyKey: 'bill-pay-1',
+	}, /idempotency key already belongs/)
+	await owner.refused('record_bill_payment', {
+		billId: bill.id, amount: '3000', postingDate: '2026-01-20', accountId: 'savings', idempotencyKey: 'bill-pay-1',
+	}, /idempotency key already belongs/)
+})

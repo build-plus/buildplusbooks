@@ -4,10 +4,12 @@ import {
 	currentBooks,
 	dayIn,
 	getBooksConfig,
+	getJournalEntry,
 	LedgerError,
 	postJournalEntry,
 	postJournalEntrySchema,
 } from './core'
+import { orderedJson } from './changes'
 import { documentWriteError, getInvoice, id } from './documents'
 
 /**
@@ -66,21 +68,26 @@ async function customerCreditBalance(db: D1Database, creditAccountId: string, co
 	return BigInt(row?.balance ?? '0')
 }
 
+type JournalEntry = Awaited<ReturnType<typeof getJournalEntry>>
+const sameCoding = (a?: Record<string, string>, b?: Record<string, string>) =>
+	JSON.stringify(orderedJson(a ?? {})) === JSON.stringify(orderedJson(b ?? {}))
+
 /**
  * Posts one entry that lowers the balance due of an Invoice by `applied`.
- * `lines` are the other lines of the entry. A retry with the same key posts
- * nothing and returns the Invoice.
+ * `lines` are the other lines of the entry. A retry with the same key and
+ * matching payload posts nothing and returns the Invoice.
  */
 async function settle(
 	db: D1Database,
 	input: { invoiceId: string; postingDate: string; idempotencyKey: string },
 	type: string,
+	matchesRetry: (entry: JournalEntry, invoice: Invoice) => boolean | Promise<boolean>,
 	build: (invoice: Invoice, balance: bigint) => Promise<{ applied: bigint; lines: Line[]; memo: string }>,
 ) {
-	const retry = await retriedEntry(db, input.idempotencyKey, type, input.invoiceId)
-	if (retry) return { journalEntryId: retry, invoice: await getInvoice(db, input.invoiceId) }
-
 	const invoice = await getInvoice(db, input.invoiceId)
+	const retry = await retriedEntry(db, input.idempotencyKey, type, input.invoiceId, (entry) => matchesRetry(entry, invoice))
+	if (retry) return { journalEntryId: retry, invoice }
+
 	if (invoice.status !== 'issued' || !invoice.receivableAccountId || invoice.balanceDue === null) {
 		throw new LedgerError('Only an issued Invoice takes a payment, a credit, or a write-off', 409)
 	}
@@ -117,15 +124,25 @@ async function settle(
 
 /**
  * The entry that an earlier request posted with this key for this document.
- * A key of another entry is a conflict.
+ * A key of another entry or a retry with different details is a conflict.
  */
-export async function retriedEntry(db: D1Database, idempotencyKey: string, sourceType: string, sourceId: string) {
+export async function retriedEntry(
+	db: D1Database,
+	idempotencyKey: string,
+	sourceType: string,
+	sourceId: string,
+	matches: (entry: JournalEntry) => boolean | Promise<boolean>,
+) {
 	const entry = await db.prepare(`
 		SELECT id, source_type AS sourceType, source_id AS sourceId FROM journal_entries
 		WHERE idempotency_key = ? AND posted = 1
 	`).bind(idempotencyKey).first<{ id: string; sourceType: string | null; sourceId: string | null }>()
 	if (!entry) return null
 	if (entry.sourceType !== sourceType || entry.sourceId !== sourceId) {
+		throw new LedgerError('This idempotency key already belongs to a different Journal Entry.', 409)
+	}
+	const posted = await getJournalEntry(db, entry.id)
+	if (!await matches(posted)) {
 		throw new LedgerError('This idempotency key already belongs to a different Journal Entry.', 409)
 	}
 	return entry.id
@@ -146,19 +163,28 @@ async function requireAccount(db: D1Database, accountId: string, classification:
  */
 export async function recordInvoicePayment(db: D1Database, input: z.infer<typeof recordInvoicePaymentSchema>) {
 	await requireAccount(db, input.accountId, 'asset', 'the payment')
-	return settle(db, input, 'invoice_payment', async (invoice, balance) => {
-		if (input.accountId === invoice.receivableAccountId) {
-			throw new LedgerError('Choose the account that received the money, not the receivable account')
-		}
-		const paid = BigInt(input.amount)
-		const lines: Line[] = [{ accountId: input.accountId, amount: paid.toString() }]
-		if (paid > balance) lines.push(await overpaymentLine(db, invoice.contactId, paid - balance))
-		return {
-			applied: paid > balance ? balance : paid,
-			lines,
-			memo: input.memo ?? `Payment for Invoice ${invoice.number}`,
-		}
-	})
+	return settle(
+		db,
+		input,
+		'invoice_payment',
+		(entry, invoice) =>
+			entry.postingDate === input.postingDate
+			&& entry.memo === (input.memo ?? `Payment for Invoice ${invoice.number}`)
+			&& entry.lines.some((line) => line.accountId === input.accountId && line.amount === input.amount),
+		async (invoice, balance) => {
+			if (input.accountId === invoice.receivableAccountId) {
+				throw new LedgerError('Choose the account that received the money, not the receivable account')
+			}
+			const paid = BigInt(input.amount)
+			const lines: Line[] = [{ accountId: input.accountId, amount: paid.toString() }]
+			if (paid > balance) lines.push(await overpaymentLine(db, invoice.contactId, paid - balance))
+			return {
+				applied: paid > balance ? balance : paid,
+				lines,
+				memo: input.memo ?? `Payment for Invoice ${invoice.number}`,
+			}
+		},
+	)
 }
 
 /** The line that holds the part of a receipt above the balance due as a credit of the customer. */
@@ -183,37 +209,61 @@ export async function overpaymentLine(db: D1Database, contactId: string, excess:
  * a return, or a correction of the price.
  */
 export async function creditInvoice(db: D1Database, input: z.infer<typeof creditInvoiceSchema>) {
-	return settle(db, input, 'invoice_credit', async (invoice, balance) => {
-		const net = BigInt(input.amount)
-		const tax = BigInt(input.taxAmount)
-		if (net + tax > balance) {
-			throw new LedgerError('The credit is more than the balance due. Refund a paid amount with a Journal Entry', 409)
-		}
-		const revenueAccounts = [...new Set(invoice.lines.map((line) => line.revenueAccountId))]
-		const revenueAccountId = input.revenueAccountId ?? (revenueAccounts.length === 1 ? revenueAccounts[0] : undefined)
-		if (!revenueAccountId || !revenueAccounts.includes(revenueAccountId)) {
-			throw new LedgerError('Choose the account of an Invoice Line for the credit: its Revenue account, or its Liability account for revenue that is not earned yet')
-		}
-		// The credits of an Invoice together stay within its subtotal and its tax.
-		const books = await currentBooks(db)
-		const earlier = await db.prepare(`
-			SELECT CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN line.amount ELSE 0 END), 0) AS TEXT) AS tax,
-				CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN 0 ELSE line.amount END), 0) AS TEXT) AS net
-			FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
-			WHERE entry.posted = 1 AND line.source_type = 'invoice_credit' AND line.source_id = ?2
-		`).bind(books?.taxPayableAccountId ?? null, invoice.id).first<{ tax: string; net: string }>()
-		if (net + BigInt(earlier?.net ?? '0') > BigInt(invoice.subtotal)) {
-			throw new LedgerError('The credits are more than the subtotal of the Invoice. Put the tax part in taxAmount', 409)
-		}
-		const lines: Line[] = [{ accountId: revenueAccountId, amount: net.toString(), coding: input.coding }]
-		if (tax > 0n) {
-			if (!books?.taxPayableAccountId || tax + BigInt(earlier?.tax ?? '0') > BigInt(invoice.taxTotal)) {
-				throw new LedgerError('The tax of the credit is more than the tax of the Invoice', 409)
+	return settle(
+		db,
+		input,
+		'invoice_credit',
+		(entry, invoice) => {
+			const net = BigInt(input.amount)
+			const tax = BigInt(input.taxAmount)
+			const revenueAccounts = [...new Set(invoice.lines.map((line) => line.revenueAccountId))]
+			const revenueAccountId = input.revenueAccountId ?? (revenueAccounts.length === 1 ? revenueAccounts[0] : undefined)
+			if (!revenueAccountId) return false
+			const debits = entry.lines.filter((line) => BigInt(line.amount) > 0n)
+			const receivable = entry.lines.find((line) => line.accountId === invoice.receivableAccountId && line.source?.type === 'invoice')
+			const netIndex = debits.findIndex((line) => line.accountId === revenueAccountId && line.amount === input.amount && sameCoding(line.coding, input.coding))
+			const otherDebits = netIndex >= 0 ? debits.filter((_, index) => index !== netIndex) : []
+			const hasTax = tax === 0n
+				? otherDebits.length === 0
+				: otherDebits.length === 1 && otherDebits[0]!.amount === input.taxAmount
+			return entry.postingDate === input.postingDate
+				&& entry.memo === `Credit for Invoice ${invoice.number}: ${input.reason}`
+				&& receivable?.amount === (-(net + tax)).toString()
+				&& netIndex >= 0
+				&& hasTax
+		},
+		async (invoice, balance) => {
+			const net = BigInt(input.amount)
+			const tax = BigInt(input.taxAmount)
+			if (net + tax > balance) {
+				throw new LedgerError('The credit is more than the balance due. Refund a paid amount with a Journal Entry', 409)
 			}
-			lines.push({ accountId: books.taxPayableAccountId, amount: tax.toString() })
-		}
-		return { applied: net + tax, lines, memo: `Credit for Invoice ${invoice.number}: ${input.reason}` }
-	})
+			const revenueAccounts = [...new Set(invoice.lines.map((line) => line.revenueAccountId))]
+			const revenueAccountId = input.revenueAccountId ?? (revenueAccounts.length === 1 ? revenueAccounts[0] : undefined)
+			if (!revenueAccountId || !revenueAccounts.includes(revenueAccountId)) {
+				throw new LedgerError('Choose the account of an Invoice Line for the credit: its Revenue account, or its Liability account for revenue that is not earned yet')
+			}
+			// The credits of an Invoice together stay within its subtotal and its tax.
+			const books = await currentBooks(db)
+			const earlier = await db.prepare(`
+				SELECT CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN line.amount ELSE 0 END), 0) AS TEXT) AS tax,
+					CAST(COALESCE(SUM(CASE WHEN line.account_id IS ?1 THEN 0 ELSE line.amount END), 0) AS TEXT) AS net
+				FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+				WHERE entry.posted = 1 AND line.source_type = 'invoice_credit' AND line.source_id = ?2
+			`).bind(books?.taxPayableAccountId ?? null, invoice.id).first<{ tax: string; net: string }>()
+			if (net + BigInt(earlier?.net ?? '0') > BigInt(invoice.subtotal)) {
+				throw new LedgerError('The credits are more than the subtotal of the Invoice. Put the tax part in taxAmount', 409)
+			}
+			const lines: Line[] = [{ accountId: revenueAccountId, amount: net.toString(), coding: input.coding }]
+			if (tax > 0n) {
+				if (!books?.taxPayableAccountId || tax + BigInt(earlier?.tax ?? '0') > BigInt(invoice.taxTotal)) {
+					throw new LedgerError('The tax of the credit is more than the tax of the Invoice', 409)
+				}
+				lines.push({ accountId: books.taxPayableAccountId, amount: tax.toString() })
+			}
+			return { applied: net + tax, lines, memo: `Credit for Invoice ${invoice.number}: ${input.reason}` }
+		},
+	)
 }
 
 /**
@@ -228,41 +278,63 @@ export async function writeOffInvoice(db: D1Database, input: z.infer<typeof writ
 	if (!debitAccountId) throw new LedgerError('Give expenseAccountId or allowanceAccountId for the write-off')
 	if (input.allowanceAccountId) await requireAccount(db, input.allowanceAccountId, 'asset', 'the allowance for credit losses')
 	else await requireAccount(db, debitAccountId, 'expense', 'the write-off')
-	return settle(db, input, 'invoice_write_off', async (invoice, balance) => {
-		if (debitAccountId === invoice.receivableAccountId) {
-			throw new LedgerError('Choose the allowance account, not the receivable account. The allowance is a separate Asset account with a credit balance')
-		}
-		const written = input.amount ? BigInt(input.amount) : balance
-		if (written > balance) throw new LedgerError('The write-off is more than the balance due', 409)
-		return {
-			applied: written,
-			lines: [{ accountId: debitAccountId, amount: written.toString(), coding: input.coding }],
-			memo: `Write-off of Invoice ${invoice.number}: ${input.reason}`,
-		}
-	})
+	return settle(
+		db,
+		input,
+		'invoice_write_off',
+		(entry, invoice) =>
+			entry.postingDate === input.postingDate
+			&& entry.memo === `Write-off of Invoice ${invoice.number}: ${input.reason}`
+			&& entry.lines.some((line) =>
+				line.accountId === debitAccountId
+				&& BigInt(line.amount) > 0n
+				&& (input.amount === undefined || line.amount === input.amount)
+				&& sameCoding(line.coding, input.coding)),
+		async (invoice, balance) => {
+			if (debitAccountId === invoice.receivableAccountId) {
+				throw new LedgerError('Choose the allowance account, not the receivable account. The allowance is a separate Asset account with a credit balance')
+			}
+			const written = input.amount ? BigInt(input.amount) : balance
+			if (written > balance) throw new LedgerError('The write-off is more than the balance due', 409)
+			return {
+				applied: written,
+				lines: [{ accountId: debitAccountId, amount: written.toString(), coding: input.coding }],
+				memo: `Write-off of Invoice ${invoice.number}: ${input.reason}`,
+			}
+		},
+	)
 }
 
 /** Uses the credit of a customer from an earlier overpayment to lower the balance due of an Invoice. */
 export async function applyCustomerCredit(db: D1Database, input: z.infer<typeof applyCustomerCreditSchema>) {
-	return settle(db, input, 'customer_credit_application', async (invoice, balance) => {
-		const books = await currentBooks(db)
-		const used = BigInt(input.amount)
-		if (!books?.customerCreditAccountId) throw new LedgerError('The Books have no customer credit account', 409)
-		const available = await customerCreditBalance(db, books.customerCreditAccountId, invoice.contactId)
-		if (used > available) {
-			throw new LedgerError(`The customer has a credit of ${available} in minor units. The amount is more than that`, 409)
-		}
-		if (used > balance) throw new LedgerError('The amount is more than the balance due', 409)
-		return {
-			applied: used,
-			lines: [{
-				accountId: books.customerCreditAccountId,
-				amount: used.toString(),
-				source: { type: 'customer_credit', id: invoice.contactId },
-			}],
-			memo: `Customer credit for Invoice ${invoice.number}`,
-		}
-	})
+	return settle(
+		db,
+		input,
+		'customer_credit_application',
+		(entry, invoice) =>
+			entry.postingDate === input.postingDate
+			&& entry.memo === `Customer credit for Invoice ${invoice.number}`
+			&& entry.lines.some((line) => line.source?.type === 'customer_credit' && line.amount === input.amount),
+		async (invoice, balance) => {
+			const books = await currentBooks(db)
+			const used = BigInt(input.amount)
+			if (!books?.customerCreditAccountId) throw new LedgerError('The Books have no customer credit account', 409)
+			const available = await customerCreditBalance(db, books.customerCreditAccountId, invoice.contactId)
+			if (used > available) {
+				throw new LedgerError(`The customer has a credit of ${available} in minor units. The amount is more than that`, 409)
+			}
+			if (used > balance) throw new LedgerError('The amount is more than the balance due', 409)
+			return {
+				applied: used,
+				lines: [{
+					accountId: books.customerCreditAccountId,
+					amount: used.toString(),
+					source: { type: 'customer_credit', id: invoice.contactId },
+				}],
+				memo: `Customer credit for Invoice ${invoice.number}`,
+			}
+		},
+	)
 }
 
 type OpenInvoiceRow = {

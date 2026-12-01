@@ -355,8 +355,18 @@ export async function getBillPayable(db: D1Database, billId: string) {
 
 /** Records a payment of a Bill from an Asset account. A payment below the balance due leaves the Bill partly paid. */
 export async function recordBillPayment(db: D1Database, input: z.infer<typeof recordBillPaymentSchema>) {
-	const retry = await retriedEntry(db, input.idempotencyKey, 'bill_payment', input.billId)
-	if (retry) return { journalEntryId: retry, bill: await getBill(db, input.billId) }
+	const existingBill = await getBill(db, input.billId)
+	const retry = await retriedEntry(
+		db,
+		input.idempotencyKey,
+		'bill_payment',
+		input.billId,
+		(entry) =>
+			entry.postingDate === input.postingDate
+			&& entry.memo === (input.memo ?? `Payment of Bill ${existingBill.number}`)
+			&& entry.lines.some((line) => line.accountId === input.accountId && line.amount === `-${input.amount}`),
+	)
+	if (retry) return { journalEntryId: retry, bill: existingBill }
 	const { accounts } = await getBooksConfig(db)
 	if (!accounts.some((account) => account.id === input.accountId && account.classification === 'asset')) {
 		throw new LedgerError('Choose an Asset account for the payment')
