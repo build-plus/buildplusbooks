@@ -397,6 +397,18 @@ set `inflowsPositive` to `false`. For separate debit and credit columns,
 map amounts that debit the Ledger Account to `moneyIn` and amounts that
 credit it to `moneyOut`.
 
+A card export often has a Transaction Date and a Post Date. Map the
+transaction date to `date` and the post date to `postDate`. Each row posts on
+its transaction date, the accrual date, and the Books keep its post date. A
+statement cycles by post date, so a reconciliation places each row on its
+statement by the post date. A row with an empty post date, such as a pending
+charge, counts by its transaction date. A post date before the transaction
+date is a row error. For rows imported before with no post date, preview the
+same file again with `postDate` in the mapping: each row that takes a post
+date shows `postDateToRecord`. Post those rows to record it, and each one comes
+back `post_date_recorded`. A post date is recorded once, and not on a row that
+a completed reconciliation covers: reopen that reconciliation first.
+
 Use ISO dates by default.
 Set `dateFormat` in the mapping to `mdy` or `dmy` for month-first or day-first
 dates. One tool call reads at most 1,000 transactions and 150,000 characters
@@ -535,7 +547,11 @@ the whole difference. Reconcile each statement after you import its rows.
    - `outstandingJournalLines`: posted lines through the date with no
      statement row through the date, listed in `outstandingJournalLines`.
      They count against the difference: a check that has not cleared, a
-     deposit in transit, or an entry posted twice.
+     deposit in transit, a card charge that posts after the statement date,
+     or an entry posted twice. A statement row counts on the date the bank
+     posted it when the import had its post date, else on its bank date, so a
+     charge on the last day of a statement that posts the next day waits here
+     and clears on the next statement.
    - `statementRowsWithoutJournalLine`: imported statement rows through the
      date whose line is dated after the date, or whose entry was reversed,
      listed in `statementRowsWithoutJournalLine`.

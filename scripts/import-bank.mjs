@@ -69,10 +69,11 @@ async function run() {
 		for (const row of rows) {
 			const status = row.status ?? 'invalid'
 			counts[status] = (counts[status] ?? 0) + 1
+			if (row.postDateToRecord) counts.post_date_to_record = (counts.post_date_to_record ?? 0) + 1
 		}
 		const visible = !isPreview ? rows : selectedPreviewRows.size
 			? rows.filter((row) => selectedPreviewRows.has(row.rowNumber))
-			: options.reviewOnly ? rows.filter((row) => !['ready', 'already_posted'].includes(row.status)) : rows
+			: options.reviewOnly ? rows.filter((row) => row.postDateToRecord || !['ready', 'already_posted'].includes(row.status)) : rows
 		const file = !split ? { fingerprint } : {
 			chunks: await Promise.all(parts.map(async ({ csv: text, firstRow, lastRow }) => ({ fingerprint: await statementFingerprint(text), firstRow, lastRow }))),
 		}

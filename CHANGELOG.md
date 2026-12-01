@@ -15,6 +15,7 @@
 - `save_contact` takes an `idempotencyKey` on a create. A retry with the same key and details returns the first Contact instead of adding a second one.
 - `list_contacts`, `list_invoices`, and `list_bills` return `nextCursor` when more rows match, and page in a fixed order.
 - `configure_books` takes `removeAccounts` to remove an account that nothing uses. An account in use is refused with what uses it.
+- A card export's Post Date maps to `mapping.postDate`. Each row posts on its transaction date, and `reconcile_account` places it on its statement by the post date, so a charge on the last day of a statement that posts the next day waits as an outstanding line. Rows imported before take their post date when the same file posts again.
 - A statement rule reads a row that links a line of a reclass, such as the savings side of a moved transfer, as the net of the corrected entry and its reclasses. Before, it showed the account before the reclass.
 - A statement rule of a few hundred rows no longer overloads D1: each step of its reclass chain searches the source index.
 

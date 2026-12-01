@@ -190,6 +190,8 @@ export type EntryDetail = {
 	}[]
 	statementRows: {
 		bankDate: string
+		/** The date the bank posted the row, when the import had it. */
+		postDate: string | null
 		accountName: string
 		description: string
 		amount: string

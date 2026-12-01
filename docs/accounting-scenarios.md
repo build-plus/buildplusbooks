@@ -751,6 +751,8 @@ The test opens the D1 database file with SQLite and sends each statement below. 
 | Change the role of a grant | `UPDATE access_grants SET role = 'owner' WHERE role = 'viewer'` | access_grant_fixed |
 | Delete the access records | `DELETE FROM access_grants` | access_grant_fixed |
 | Change the amount of a statement row | `UPDATE bank_import_rows SET amount = '1'` | bank_import_fixed |
+| Set a post date and change the amount of a statement row | `UPDATE bank_import_rows SET post_date = bank_date, post_date_recorded_by = 'root', amount = '1'` | bank_import_fixed |
+| Set the post date of a statement row with no grant | `UPDATE bank_import_rows SET post_date = bank_date, post_date_recorded_by = 'nobody'` | bank_import_access_denied |
 | Delete the statement rows | `DELETE FROM bank_import_rows` | bank_import_fixed |
 | Change who made a change to a Contact | `UPDATE change_log SET changed_by = 'root' WHERE entity_type = 'contact'` | change_log_fixed |
 | Change the old values of a change to the Books settings | `UPDATE change_log SET before = '{}' WHERE entity_type = 'books'` | change_log_fixed |

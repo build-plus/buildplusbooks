@@ -167,7 +167,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 								<div className="min-w-0 flex-1">
 									<p className="break-words">{row.description}</p>
 									<p className="text-muted-foreground text-xs">
-										{row.accountName} · {longDate(row.bankDate)} · Row {row.rowNumber} of file <code className="font-mono">{row.fileFingerprint.slice(0, 12)}</code> · Matched by {row.linkedBy}
+										{row.accountName} · {longDate(row.bankDate)}{row.postDate && row.postDate !== row.bankDate ? ` · Posted ${longDate(row.postDate)}` : ''} · Row {row.rowNumber} of file <code className="font-mono">{row.fileFingerprint.slice(0, 12)}</code> · Matched by {row.linkedBy}
 									</p>
 								</div>
 								<span className="tabular shrink-0">{books.money(row.amount)}</span>

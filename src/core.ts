@@ -345,6 +345,7 @@ const knownDatabaseErrors = [
   ["bank_import_line_unavailable", "This Journal Line can no longer match the statement row. Preview the file again.", 409],
   ["bank_import_access_denied", "Your access cannot link a statement row.", 403],
   ["bank_import_fixed", "A statement row is fixed after it links to the Journal.", 409],
+  ["bank_import_post_date_reconciled", "A completed reconciliation of the account covers this statement row, and its post date can move the row to another statement. Reopen the reconciliation, latest first, then post the row again to record its post date.", 409],
   ["bank_import_correction_conflict", "The previous bank posting has changed. Preview the file again.", 409],
   ["UNIQUE constraint failed: bank_import_rows.", "This statement row, transaction, or Journal Line already has an import. Preview the file again.", 409],
   ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
@@ -1058,7 +1059,7 @@ export async function getJournalEntry(db: D1Database, id: string) {
   `).bind(id).all<JournalLineRow>();
 
   const { results: statementRows } = await db.prepare(`
-    SELECT row.bank_date AS bankDate, row.account_id AS accountId,
+    SELECT row.bank_date AS bankDate, row.post_date AS postDate, row.account_id AS accountId,
       account.name AS accountName, row.amount, row.description,
       row.row_number AS rowNumber, row.file_fingerprint AS fileFingerprint, row.source_key AS sourceKey,
       row.journal_line_id AS journalLineId, grant.name AS linkedBy
@@ -1066,7 +1067,7 @@ export async function getJournalEntry(db: D1Database, id: string) {
     JOIN access_grants AS grant ON grant.id = row.linked_by
     WHERE row.journal_entry_id = ? ORDER BY row.bank_date, row.source_key
   `).bind(id).all<{
-    bankDate: string; accountId: string; accountName: string; amount: string; description: string;
+    bankDate: string; postDate: string | null; accountId: string; accountName: string; amount: string; description: string;
     rowNumber: number; fileFingerprint: string; sourceKey: string; journalLineId: string; linkedBy: string;
   }>();
 

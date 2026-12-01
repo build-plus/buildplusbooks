@@ -93,6 +93,13 @@ type ReviewOptions = { file?: StatementFile; outstandingAtStart?: string[] }
 export const reopenReconciliationSchema = z.strictObject({ accountId: identifier, through: date, reason: text })
 export const listReconciliationsSchema = z.strictObject({ accountId: identifier.optional() })
 
+/**
+ * The SQL date of a statement row on the bank statement: the post date when
+ * the import had one, else the bank date. A statement cycles by post date,
+ * so a reconciliation places each row in its period by this date.
+ */
+export const statementDate = (alias: string) => `COALESCE(${alias}.post_date, ${alias}.bank_date)`
+
 /** The SQL condition of a statement row that no later row replaces and no duplicate record withdraws. */
 export const liveRow = (alias: string) => `(
 	NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ${alias}.source_key)
@@ -110,15 +117,15 @@ export const staleThrough = (alias: string, day: string) => `(
 		WHERE stale_entry.posted = 1 AND stale_line.account_id = ${alias}.account_id
 			AND stale_entry.posting_date <= ${day} AND stale_entry.sequence > ${alias}.last_sequence)
 	OR EXISTS (SELECT 1 FROM bank_import_rows AS stale_row
-		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+		WHERE stale_row.account_id = ${alias}.account_id AND ${statementDate('stale_row')} <= ${day}
 			AND stale_row.id > COALESCE(${alias}.last_row_id, -1))
 	OR EXISTS (SELECT 1 FROM bank_import_rows AS stale_row
 		JOIN bank_import_rows AS stale_later ON stale_later.supersedes_source_key = stale_row.source_key
-		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+		WHERE stale_row.account_id = ${alias}.account_id AND ${statementDate('stale_row')} <= ${day}
 			AND stale_later.id > COALESCE(${alias}.last_row_id, -1))
 	OR EXISTS (SELECT 1 FROM bank_import_duplicates AS stale_duplicate
 		JOIN bank_import_rows AS stale_row ON stale_row.source_key = stale_duplicate.source_key
-		WHERE stale_row.account_id = ${alias}.account_id AND stale_row.bank_date <= ${day}
+		WHERE stale_row.account_id = ${alias}.account_id AND ${statementDate('stale_row')} <= ${day}
 			AND stale_duplicate.id > COALESCE(${alias}.last_duplicate_id, -1))
 	OR EXISTS (SELECT 1 FROM bank_statement_balances AS used JOIN bank_statement_balances AS latest ON latest.id = (
 			SELECT MAX(id) FROM bank_statement_balances
@@ -350,6 +357,9 @@ type RowRow = {
 	id: number
 	sourceKey: string
 	bankDate: string
+	postDate: string | null
+	/** The post date, else the bank date. */
+	statementDate: string
 	description: string
 	amount: string
 	fileFingerprint: string
@@ -363,6 +373,7 @@ type RowRow = {
 
 type RemovedRow = {
 	bankDate: string
+	postDate: string | null
 	description: string
 	amount: string
 	journalEntryId: string
@@ -407,6 +418,8 @@ type Outstanding = {
 type RowWithoutLine = {
 	reason: 'journal_line_after_through_date' | 'entry_reversed' | 'journal_line_reconciled_before'
 	bankDate: string
+	/** The date the bank posted the row, when the import had it. The reconciliation dates the row by it. */
+	postDate?: string
 	description: string
 	amount: string
 	journalEntryId: string
@@ -427,7 +440,7 @@ type Change = {
 }
 
 const reversedRowSchema = z.object({
-	bankDate: z.string(), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
+	bankDate: z.string(), postDate: z.string().nullable().transform((value) => value ?? undefined), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
 	repeatsRow: z.union([z.boolean(), z.number()]).transform(Boolean),
 })
 
@@ -445,8 +458,8 @@ const lineColumns = `
 		e.posting_date AS postingDate, e.event_date AS eventDate, e.memo, CAST(l.amount AS TEXT) AS amount,
 		e.reverses_entry_id AS reversesEntryId,
 		(SELECT posting_date FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1) AS reversedOn,
-		(SELECT MIN(r.bank_date) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate,
-		(SELECT json_object('bankDate', r.bank_date, 'description', r.description, 'amount', r.amount,
+		(SELECT MIN(${statementDate('r')}) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate,
+		(SELECT json_object('bankDate', r.bank_date, 'postDate', r.post_date, 'description', r.description, 'amount', r.amount,
 				'journalEntryId', r.journal_entry_id, 'journalLineId', r.journal_line_id,
 				-- Another live row with the same date and amount whose entry stands: the reversed row may repeat it.
 				'repeatsRow', EXISTS (SELECT 1 FROM bank_import_rows AS other
@@ -455,12 +468,13 @@ const lineColumns = `
 						AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE reverses_entry_id = other.journal_entry_id AND posted = 1)))
 			FROM journal_lines AS original JOIN bank_import_rows AS r ON r.journal_line_id = original.id
 			WHERE original.entry_id = e.reverses_entry_id AND original.line_number = l.line_number
-				AND original.account_id = l.account_id AND r.bank_date <= ?2 AND ${liveRow('r')}) AS reversedRow
+				AND original.account_id = l.account_id AND ${statementDate('r')} <= ?2 AND ${liveRow('r')}) AS reversedRow
 	FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
 `
 
 const rowColumns = `
-	SELECT r.id, r.source_key AS sourceKey, r.bank_date AS bankDate, r.description, r.amount,
+	SELECT r.id, r.source_key AS sourceKey, r.bank_date AS bankDate, r.post_date AS postDate,
+		${statementDate('r')} AS statementDate, r.description, r.amount,
 		r.file_fingerprint AS fileFingerprint, r.journal_entry_id AS journalEntryId, r.journal_line_id AS journalLineId,
 		e.sequence, e.posting_date AS lineDate, e.event_date AS lineEventDate,
 		(SELECT name FROM access_grants WHERE id = r.linked_by) AS linkedBy
@@ -491,6 +505,7 @@ type FilePreview = Awaited<ReturnType<typeof importBankCsv>>
 type RowNotImported = {
 	rowNumber: number
 	bankDate: string
+	postDate?: string
 	description: string
 	amount: string
 	status: string
@@ -561,12 +576,12 @@ async function reviewOnce(
 		JSON.stringify(!previous && existing ? existing.outstandingLineIds : []),
 	] as const
 	const unpaired = `e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2 AND NOT EXISTS (
-		SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date <= ?2 AND ${liveRow('r')}
+		SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${statementDate('r')} <= ?2 AND ${liveRow('r')}
 	)`
 	// The first reconciliation: a line before the start with no statement row is part of the opening, unless
 	// its statement row is dated after the date or the caller names its entry as outstanding at the start.
 	const opening = `?4 IS NULL AND ?3 IS NOT NULL AND e.posting_date < ?3
-		AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND r.bank_date > ?2 AND ${liveRow('r')})
+		AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${statementDate('r')} > ?2 AND ${liveRow('r')})
 		AND l.entry_id NOT IN (SELECT value FROM json_each(?10)) AND l.id NOT IN (SELECT value FROM json_each(?11))`
 	// After a reconciliation: a line is new when it is dated after it or posted after it, or it was outstanding.
 	const newLine = `(e.posting_date > ?4 OR e.sequence > ?5 OR l.id IN (SELECT value FROM json_each(?6)))`
@@ -586,20 +601,21 @@ async function reviewOnce(
 					WHERE e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2) AS ledgerBalance,
 				(SELECT COUNT(*) FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
 					WHERE e.posted = 1 AND l.account_id = ?1 AND e.posting_date <= ?2) AS lineCount,
+				-- The trigger of bank_reconciliations counts by bank date, so the record matches it at the insert.
 				(SELECT COUNT(*) FROM bank_import_rows WHERE account_id = ?1 AND bank_date <= ?2) AS rowCount,
 				(SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1) AS lastSequence,
 				(SELECT COALESCE(MAX(id), 0) FROM bank_import_rows) AS lastRowId,
 				(SELECT COALESCE(MAX(id), 0) FROM bank_import_duplicates) AS lastDuplicateId,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
-					WHERE r.account_id = ?1 AND ?3 IS NOT NULL AND r.bank_date < ?3 AND ${liveRow('r')}) AS rowsBefore,
+					WHERE r.account_id = ?1 AND ?3 IS NOT NULL AND ${statementDate('r')} < ?3 AND ${liveRow('r')}) AS rowsBefore,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
-					WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND (?3 IS NULL OR r.bank_date >= ?3) AND ${liveRow('r')}) AS rowsInPeriod,
+					WHERE r.account_id = ?1 AND ${statementDate('r')} <= ?2 AND (?3 IS NULL OR ${statementDate('r')} >= ?3) AND ${liveRow('r')}) AS rowsInPeriod,
 				(SELECT CAST(COALESCE(SUM(l.amount), 0) AS TEXT) FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
 					WHERE ${unpaired} AND ${opening}) AS openingLines,
 				-- The statement rows between the previous reconciliation and the start of this statement.
 				(SELECT CAST(COALESCE(SUM(CASE
-						WHEN r.bank_date > ?4 AND r.bank_date < ?9 THEN CAST(r.amount AS INTEGER)
-						WHEN r.bank_date >= ?9 AND r.bank_date <= ?4 THEN -CAST(r.amount AS INTEGER)
+						WHEN ${statementDate('r')} > ?4 AND ${statementDate('r')} < ?9 THEN CAST(r.amount AS INTEGER)
+						WHEN ${statementDate('r')} >= ?9 AND ${statementDate('r')} <= ?4 THEN -CAST(r.amount AS INTEGER)
 						ELSE 0 END), 0) AS TEXT)
 					FROM bank_import_rows AS r WHERE r.account_id = ?1 AND ${liveRow('r')}) AS openingShift
 		`),
@@ -609,19 +625,19 @@ async function reviewOnce(
 			: bound(lineColumns + `WHERE ${unpaired} AND NOT (${opening}) ORDER BY e.posting_date, e.sequence, l.line_number`),
 		previous
 			// Rows dated after the previous reconciliation, and earlier rows that linked after it.
-			? bound(rowColumns + `WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND ${liveRow('r')} AND (r.bank_date > ?4 OR r.id > ?7)
-				ORDER BY r.bank_date, e.sequence`)
-			: bound(rowColumns + `WHERE r.account_id = ?1 AND r.bank_date <= ?2 AND ${liveRow('r')}
-				AND (?3 IS NULL OR r.bank_date >= ?3 OR e.posting_date > ?2) ORDER BY r.bank_date, e.sequence`),
+			? bound(rowColumns + `WHERE r.account_id = ?1 AND ${statementDate('r')} <= ?2 AND ${liveRow('r')}
+				AND (${statementDate('r')} > ?4 OR r.id > ?7) ORDER BY ${statementDate('r')}, e.sequence`)
+			: bound(rowColumns + `WHERE r.account_id = ?1 AND ${statementDate('r')} <= ?2 AND ${liveRow('r')}
+				AND (?3 IS NULL OR ${statementDate('r')} >= ?3 OR e.posting_date > ?2) ORDER BY ${statementDate('r')}, e.sequence`),
 		// Rows dated through the previous reconciliation that it counted, replaced or withdrawn since.
 		bound(`
-			SELECT r.bank_date AS bankDate, r.description, r.amount, r.journal_entry_id AS journalEntryId,
+			SELECT r.bank_date AS bankDate, r.post_date AS postDate, r.description, r.amount, r.journal_entry_id AS journalEntryId,
 				r.journal_line_id AS journalLineId, l.line_number AS lineNumber, e.sequence, e.posting_date AS postingDate,
 				e.event_date AS eventDate, e.memo,
 				EXISTS (SELECT 1 FROM bank_import_duplicates WHERE source_key = r.source_key) AS duplicate
 			FROM bank_import_rows AS r JOIN journal_lines AS l ON l.id = r.journal_line_id JOIN journal_entries AS e ON e.id = r.journal_entry_id
-			WHERE ?4 IS NOT NULL AND r.account_id = ?1 AND r.bank_date <= ?4 AND ${liveThen('r')} AND NOT ${liveRow('r')}
-			ORDER BY r.bank_date, e.sequence
+			WHERE ?4 IS NOT NULL AND r.account_id = ?1 AND ${statementDate('r')} <= ?4 AND ${liveThen('r')} AND NOT ${liveRow('r')}
+			ORDER BY ${statementDate('r')}, e.sequence
 		`),
 		db.prepare(versionSql),
 	])
@@ -644,7 +660,7 @@ async function reviewOnce(
 	const changes: Change[] = []
 	const postedAfterPrevious: string[] = []
 	const rowWithoutLine = (row: RowRow, reason: RowWithoutLine['reason']): RowWithoutLine => ({
-		reason, bankDate: row.bankDate, description: row.description, amount: row.amount,
+		reason, bankDate: row.bankDate, ...(row.postDate ? { postDate: row.postDate } : {}), description: row.description, amount: row.amount,
 		journalEntryId: row.journalEntryId, journalLineId: row.journalLineId,
 		...(reason === 'journal_line_after_through_date' ? { lineDate: row.lineDate } : {}),
 	})
@@ -660,7 +676,7 @@ async function reviewOnce(
 			else if (!lines.has(row.journalLineId)) rowsWithoutLine.push(rowWithoutLine(row, 'journal_line_reconciled_before'))
 			else {
 				cleared.add(row.journalLineId)
-				if (row.bankDate <= previous.through) {
+				if (row.statementDate <= previous.through) {
 					changes.push({ change: 'row_added', bankDate: row.bankDate, description: row.description, amount: row.amount, journalEntryId: row.journalEntryId })
 				}
 			}
@@ -716,12 +732,14 @@ async function reviewOnce(
 		}
 		// A preview has only read rows and rows with an error.
 		if (!('postingDate' in row)) continue
-		if (!inPeriod(row.postingDate)) continue
+		// The file places a row by its post date when its mapping has one, as the bank does.
+		if (!inPeriod(row.postDate ?? row.postingDate)) continue
 		rowsInFilePeriod++
 		// A row whose entry was reversed is imported. The reconciliation shows it as a row with no journal line.
 		if (row.status === 'already_posted' || row.status === 'reversed_transaction') continue
 		const shown: RowNotImported = {
-			rowNumber: row.rowNumber, bankDate: row.postingDate, description: row.description, amount: row.amount,
+			rowNumber: row.rowNumber, bankDate: row.postingDate, ...(row.postDate ? { postDate: row.postDate } : {}),
+			description: row.description, amount: row.amount,
 			status: row.status, explains: row.amount,
 			...(row.journalEntryId ? { journalEntryId: row.journalEntryId } : {}),
 		}
@@ -894,7 +912,7 @@ async function reviewOnce(
 		const { results: nearby } = await db.prepare(`
 			SELECT l.id AS journalLineId, l.entry_id AS journalEntryId, e.sequence, CAST(l.amount AS TEXT) AS amount,
 				COALESCE(e.event_date, e.posting_date) AS date, e.memo,
-				(SELECT MIN(r.bank_date) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate
+				(SELECT MIN(${statementDate('r')}) FROM bank_import_rows AS r WHERE r.journal_line_id = l.id AND ${liveRow('r')}) AS statementRowDate
 			FROM journal_lines AS l JOIN journal_entries AS e ON e.id = l.entry_id
 			WHERE e.posted = 1 AND l.account_id = ?1 AND e.reverses_entry_id IS NULL
 				AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE reverses_entry_id = e.id AND posted = 1)

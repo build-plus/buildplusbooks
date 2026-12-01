@@ -746,3 +746,63 @@ test('A statement rule follows a row that links a reclass line back to the entry
 	assert.deepEqual([checkingRule.passed, checkingRule.actual.violations], [false, 1])
 	assert.deepEqual(checkingRule.actual.violatingRows[0].counterparts, [{ accountId: 'materials', amount: '10000' }])
 })
+
+test('A card statement reconciles by post date while each row posts on its transaction date', async (t) => {
+	const { owner } = await books(t)
+	await owner.call('configure_books', { accounts: [account('card', 'Business Card', 'liability', 'credit', { section: 'current' })] })
+	const csv = [
+		'Transaction Date,Post Date,Description,Amount',
+		'2025-10-26,2025-10-27,Lumber,50.00',
+		'2025-11-10,2025-11-11,Fuel,30.00',
+		'2025-11-26,2025-11-27,Hardware,20.00',
+		'2025-11-28,2025-11-29,Paint,10.00',
+	].join('\n') + '\n'
+	const byTransaction = { date: 'Transaction Date', description: 'Description', amount: { kind: 'signed', column: 'Amount', inflowsPositive: false } }
+	const withPostDate = { ...byTransaction, postDate: 'Post Date' }
+	const rows = (numbers, more = {}) => numbers.map((rowNumber) => ({ rowNumber, offsetAccountId: 'materials', ...more }))
+	const imported = async (mapping, numbers) => (await owner.call('import_bank_csv', { mode: 'post', csv, accountId: 'card', mapping, rows: rows(numbers) })).rows
+	const reconcile = (through, more = {}) => owner.call('reconcile_account', { accountId: 'card', through, ...more })
+
+	// Imported by transaction date alone, the charge of October 26 falls before the statement and the one of November 26 in it.
+	assert.deepEqual((await imported(byTransaction, [2, 3, 4, 5])).map(({ status }) => status), ['posted', 'posted', 'posted', 'posted'])
+	await owner.call('record_statement_balance', { accountId: 'card', statementDate: '2025-11-26', closingBalance: '-8000', periodStart: '2025-10-27', openingBalance: '0' })
+	const before = await reconcile('2025-11-26')
+	assert.equal(before.status, 'not_reconciled')
+	assert.deepEqual([before.differenceExplained.openingDifference, before.differenceExplained.statementRowsMissing], ['5000', '-3000'])
+
+	// A preview with the post date column marks the rows that take it. A post records it on rows 2 to 4.
+	const preview = await owner.call('import_bank_csv', { mode: 'preview', csv, accountId: 'card', mapping: withPostDate })
+	assert.deepEqual(preview.rows.map(({ status, postDate, postDateToRecord }) => [status, postDate, postDateToRecord ?? false]), [
+		['already_posted', '2025-10-27', true], ['already_posted', '2025-11-11', true],
+		['already_posted', '2025-11-27', true], ['already_posted', '2025-11-29', true],
+	])
+	const recorded = await imported(withPostDate, [2, 3, 4])
+	assert.deepEqual(recorded.map(({ status, postDate }) => [status, postDate]), [
+		['post_date_recorded', '2025-10-27'], ['post_date_recorded', '2025-11-11'], ['post_date_recorded', '2025-11-27'],
+	])
+	assert.deepEqual((await imported(withPostDate, [2])).map(({ status }) => status), ['already_posted'])
+	const hardware = await owner.call('get_journal_entry', { entryId: recorded[2].journalEntryId })
+	assert.deepEqual([hardware.postingDate, hardware.statementRows[0].bankDate, hardware.statementRows[0].postDate], ['2025-11-26', '2025-11-26', '2025-11-27'])
+
+	// The charge of November 26 waits as an outstanding line, and the statement reconciles.
+	const november = await reconcile('2025-11-26', { complete: true })
+	assert.equal(november.status, 'reconciled', JSON.stringify(november.exceptions))
+	assert.deepEqual([november.ledgerBalance, november.statementBalance, november.differenceExplained.openingDifference], ['-10000', '-8000', '0'])
+	assert.deepEqual(november.outstandingJournalLines.map(({ amount, postingDate, statementRowDate }) => [amount, postingDate, statementRowDate]),
+		[['-2000', '2025-11-26', '2025-11-27']])
+	// The next statement clears it. Paint has no post date and counts by its transaction date.
+	await owner.call('record_statement_balance', { accountId: 'card', statementDate: '2025-12-26', closingBalance: '-11000', periodStart: '2025-11-27', openingBalance: '-8000' })
+	const december = await reconcile('2025-12-26', { complete: true })
+	assert.equal(december.status, 'reconciled', JSON.stringify(december.exceptions))
+	assert.deepEqual(december.outstandingJournalLines, [])
+
+	// A completed reconciliation covers the paint row, so its post date waits for a reopen.
+	const covered = await imported(withPostDate, [5])
+	assert.equal(covered[0].status, 'needs_review')
+	assert.match(covered[0].error, /completed reconciliation of the account covers this statement row/)
+	// A post date before the transaction date is a row error.
+	const early = await owner.call('import_bank_csv', {
+		mode: 'preview', accountId: 'card', mapping: withPostDate, csv: 'Transaction Date,Post Date,Description,Amount\n2025-12-02,2025-12-01,Tape,4.00\n',
+	})
+	assert.equal(early.rows[0].error, 'The post date comes before the transaction date.')
+})

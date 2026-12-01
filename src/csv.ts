@@ -17,6 +17,11 @@ export const statementMappingSchema = z.object({
 	date: label,
 	description: label,
 	transactionId: label.optional(),
+	/**
+	 * The column of the date the bank posted each row, such as Post Date on a card export, when `date` maps the
+	 * transaction date. Each row posts on its transaction date, and a reconciliation places it by the post date.
+	 */
+	postDate: label.optional(),
 	dateFormat: z.enum(['iso', 'mdy', 'dmy']).optional(),
 	amount: z.discriminatedUnion('kind', [
 		z.object({ kind: z.literal('signed'), column: label, inflowsPositive: z.boolean().optional() }),
@@ -95,6 +100,7 @@ interface ImportedRow {
 	journal_entry_id: string
 	journal_line_id: string
 	supersedes_source_key: string | null
+	post_date: string | null
 	is_reversed: 0 | 1
 	/** A duplicate record withdraws this row. It repeats the row of this Journal Entry. */
 	is_duplicate: 0 | 1
@@ -115,6 +121,8 @@ type Candidate = {
 type ValidRow = {
 	rowNumber: number
 	postingDate: string
+	/** The post date of the row when the mapping has one and the row gives it. */
+	postDate: string | null
 	description: string
 	amount: string
 	sourceKey: string
@@ -281,7 +289,7 @@ function saveStatementRow(
 		INSERT INTO bank_import_rows (
 			source_key, account_id, bank_date, description, amount, file_fingerprint, row_number,
 			bank_identity, row_fingerprint, occurrence, journal_entry_id, journal_line_id,
-			supersedes_source_key, linked_by
+			supersedes_source_key, linked_by, post_date
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			CASE WHEN ? AND EXISTS (
 				SELECT 1 FROM unmatched_statement_lines
@@ -289,11 +297,30 @@ function saveStatementRow(
 					AND journal_entry_id != ?
 			) THEN NULL ELSE
 				COALESCE(?, (SELECT id FROM journal_lines WHERE entry_id = ? AND line_number = 1))
-			END, ?, ?)
+			END, ?, ?, ?)
 	`).bind(row.sourceKey, accountId, row.postingDate, row.description, row.amount, fingerprint, row.rowNumber,
 		row.bankIdentity, row.rowFingerprint, row.occurrence, entryId,
 		enforceMatchReview ? 1 : 0, accountId, row.amount, addDays(row.postingDate, -7), addDays(row.postingDate, 7), entryId,
-		lineId, entryId, prior?.source_key ?? null, currentActor().id)
+		lineId, entryId, prior?.source_key ?? null, currentActor().id, row.postDate)
+}
+
+/**
+ * Records the post date of a live statement row imported with none. False
+ * when a later row replaced it or a duplicate record withdrew it. The
+ * database refuses it while a completed reconciliation covers the row.
+ */
+async function recordPostDate(db: D1Database, sourceKey: string, postDate: string) {
+	try {
+		const result = await db.prepare(`
+			UPDATE bank_import_rows SET post_date = ?1, post_date_recorded_by = ?2
+			WHERE source_key = ?3 AND post_date IS NULL
+				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ?3)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates WHERE source_key = ?3)
+		`).bind(postDate, currentActor().id, sourceKey).run()
+		return result.meta.changes === 1
+	} catch (error) {
+		return databaseError(db, error)
+	}
 }
 
 /**
@@ -318,6 +345,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 	const dateColumn = column(mapping.date)
 	const descriptionColumn = column(mapping.description)
 	const transactionColumn = mapping.transactionId ? column(mapping.transactionId) : undefined
+	const postDateColumn = mapping.postDate ? column(mapping.postDate) : undefined
 	const amountColumns: { kind: 'signed'; signed: number; sign: bigint } | { kind: 'separate'; moneyIn: number; moneyOut: number } = mapping.amount.kind === 'signed'
 		? { kind: 'signed', signed: column(mapping.amount.column), sign: mapping.amount.inflowsPositive === false ? -1n : 1n }
 		: { kind: 'separate', moneyIn: column(mapping.amount.moneyIn), moneyOut: column(mapping.amount.moneyOut) }
@@ -328,6 +356,10 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 		try {
 			if (record.length !== names.length) throw new LedgerError('The column count differs from the header.')
 			const date = parseStatementDate(record[dateColumn], mapping.dateFormat)
+			// A row with no post date yet, such as a pending charge, has none.
+			const postText = postDateColumn === undefined ? '' : record[postDateColumn].trim()
+			const postDate = postText ? parseStatementDate(postText, mapping.dateFormat) : null
+			if (postDate && postDate < date) throw new LedgerError('The post date comes before the transaction date.')
 			const description = record[descriptionColumn].trim().slice(0, 300)
 			const amount = amountColumns.kind === 'signed'
 				? minorUnits(record[amountColumns.signed], books.currencyScale) * amountColumns.sign
@@ -341,7 +373,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 				hashStatementText(JSON.stringify(columnOrder.map(({ name, index }) => [name, record[index].trim()]))),
 			])
 			return {
-				rowNumber, postingDate: date, description, amount: String(amount), sourceKey, bankIdentity,
+				rowNumber, postingDate: date, postDate, description, amount: String(amount), sourceKey, bankIdentity,
 				rowFingerprint, occurrence: 1, status: 'ready', candidates: [],
 			}
 		} catch (error) {
@@ -366,7 +398,12 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 		if ('error' in row) return row
 		const { sourceKey, bankIdentity, previous, ...visible } = row
 		const scenarioRules = rulesOf(row)
-		return { ...visible, hasBankId: Boolean(bankIdentity), ...(scenarioRules.length ? { scenarioRules } : {}) }
+		// A post of this row records the post date of the file on the row imported with none.
+		const postDateToRecord = row.status === 'already_posted' && row.postDate && previous && !previous.is_duplicate && !previous.post_date
+		return {
+			...visible, hasBankId: Boolean(bankIdentity), ...(scenarioRules.length ? { scenarioRules } : {}),
+			...(postDateToRecord ? { postDateToRecord: true } : {}),
+		}
 	}) }
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
@@ -384,6 +421,18 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			if (!row) throw new LedgerError('The selected row is not in this CSV.')
 			if ('error' in row) throw new LedgerError(row.error)
 			if (row.status === 'already_posted') {
+				// A row imported with no post date takes the post date of the file, once.
+				const stored = row.previous
+				if (row.postDate && stored && !stored.is_duplicate && stored.post_date !== row.postDate) {
+					if (stored.post_date) {
+						throw new LedgerError(`The Books have the post date ${stored.post_date} for this row, and the file has ${row.postDate}. A post date is recorded once.`)
+					}
+					if (!await recordPostDate(db, stored.source_key, row.postDate)) {
+						throw new LedgerError('A later row replaced this row, or it is recorded as a duplicate, so it takes no post date. Preview the file again.')
+					}
+					outcomes.push({ rowNumber: row.rowNumber, status: 'post_date_recorded', journalEntryId: row.journalEntryId, postDate: row.postDate })
+					continue
+				}
 				outcomes.push({ rowNumber: row.rowNumber, status: 'already_posted', journalEntryId: row.journalEntryId })
 				continue
 			}
