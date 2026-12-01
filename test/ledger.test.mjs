@@ -345,14 +345,14 @@ async function scenarioRulebook(t) {
 
 	await t.test('A failed scenario stops a close, and an accepted close records it', async () => {
 		const review = (await agent.call('get_close_status', { periodEnd: '2026-01-31' })).review
-		assert.deepEqual(review.checks.at(-1), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		assert.deepEqual(review.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
 		assert.equal(review.checksPass, false)
 		await refuse(agent, 'Close January while a scenario fails', 'close_period', { periodEnd: '2026-01-31' }, /These checks failed: scenarios_pass/)
 		const count = async () => (await database((db) => db.prepare("SELECT COUNT(*) AS runs FROM accounting_scenario_runs WHERE started_by = 'close'").get())).runs
 		// A close that is refused, and a review of a close, record no run.
 		assert.equal(await count(), 0)
 		const closed = await agent.call('close_period', { periodEnd: '2026-01-31', acceptFailedChecks: true, note: 'The owner moves the February transfer next week' })
-		assert.deepEqual(closed.checks.at(-1), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		assert.deepEqual(closed.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
 		// Each scenario keeps the run of the close.
 		assert.deepEqual(await database((db) => db.prepare(`
 			SELECT scenario_id AS scenario, revision, ran_by AS ranBy, passed, ran_at = (SELECT closed_at FROM period_closes) AS atClose
@@ -372,7 +372,7 @@ async function scenarioRulebook(t) {
 		assert.equal(moved.sequence > 0, true)
 		await run('After the reclass of the later transfer', [true, true, true])
 		const february = await agent.call('close_period', { periodEnd: '2026-02-28' })
-		assert.deepEqual(february.checks.at(-1), { check: 'scenarios_pass', passed: true, count: 0, amount: '0', scenarioIds: [] })
+		assert.deepEqual(february.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: true, count: 0, amount: '0', scenarioIds: [] })
 		assert.equal(await count(), 4)
 	})
 
@@ -499,8 +499,9 @@ async function scenarioRulebook(t) {
 
 		// No GET of the page wrote a row in any table.
 		assert.deepEqual(await tableCounts(), counted)
-		assert.deepEqual({ ...counted, journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0 },
-			{ ...before, journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0 })
+		// The post of March added its entry, its statement row, the run of the rule, and the document of its CSV.
+		const posted = { journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0, documents: 0, document_links: 0 }
+		assert.deepEqual({ ...counted, ...posted }, { ...before, ...posted })
 	})
 
 	await t.test('The database keeps each revision and each run of a scenario without the Worker', async () => {
@@ -929,6 +930,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			['journal_balances', true], ['draft_invoices', true], ['draft_bills', true],
 			['receivables_match_invoices', true], ['payables_match_bills', true], ['bank_accounts_reconciled', true],
 			['scenarios_pass', true],
+			// A Worker with a bucket also compares the stored files of the period with the bucket, as a review check.
+			...(documentsByDefault ? [['documents_verified', true]] : []),
 		])
 		assert.deepEqual(close.december.snapshot, {
 			currency: 'USD', periodStart: null, periodEnd: '2025-12-31', entryCount: 2, periodEntryCount: 2,
@@ -1513,8 +1516,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const recoded = await accountant.call('recode_journal_entry', change)
 		assert.deepEqual(recoded.lines.map((line) => line.coding), [{ project: 'Office' }, { phase: 'Design', project: 'Studio' }])
 		// Only the coding changes. The entry, its lines, and its amounts stay.
+		// get_journal_entry also lists the stored documents of the entry.
+		const { documents: _documents, ...read } = fee
 		assert.deepEqual({ ...recoded, lines: recoded.lines.map(({ coding: _, ...rest }) => rest), codingChanges: [] },
-			{ ...fee, lines: fee.lines.map(({ coding: _, ...rest }) => rest) })
+			{ ...read, lines: fee.lines.map(({ coding: _, ...rest }) => rest) })
 		assert.deepEqual(
 			recoded.codingChanges.map(({ lineId, dimensionId, previousValue, value, changedBy }) => [lineId, dimensionId, previousValue, value, changedBy]).sort(),
 			[
@@ -1532,7 +1537,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		// A close also fixes the coding of its entries.
 		assert.ok(cost.postingDate <= (await call('get_books_config')).closedThrough)
 		await refused('recode_journal_entry', recode([{ lineId: cost.lines[0].id, coding: { project: 'Studio' } }], cost.id), /closed period/)
-		assert.deepEqual(await call('get_journal_entry', { entryId: fee.id }), recoded)
+		assert.deepEqual(await call('get_journal_entry', { entryId: fee.id }), { ...recoded, documents: [] })
 
 		// The reversal of the cost is in the open period. By default its change also goes to the closed original.
 		const reversed = await call('get_journal_entry', { entryId: reversal.id })

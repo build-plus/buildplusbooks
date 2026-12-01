@@ -148,7 +148,7 @@ Entry 8. 2026-02-04. Bank CSV row 3. Posted by Owner token of the deployment.
 
 ## Close a period
 
-A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end, each custom scenario of the Books passes. The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
+A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end, each custom scenario of the Books passes, the stored files of the records of the period are in the bucket as they were stored (a review check, which does not stop a close). The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
 
 December closes first. A draft Invoice dated January 25 holds the January close. January closes after the draft moves to February. Then the closed period refuses each action below.
 

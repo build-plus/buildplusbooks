@@ -72,6 +72,7 @@ const checkNames = {
 	payables_match_bills: 'the payable lines with no Bill net to zero',
 	bank_accounts_reconciled: 'each account marked to reconcile has a current reconciliation through the period end',
 	scenarios_pass: 'each custom scenario of the Books passes',
+	documents_verified: 'the stored files of the records of the period are in the bucket as they were stored (a review check, which does not stop a close)',
 }
 
 const scenarioCheckKinds = {
@@ -285,6 +286,8 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		await writeFile(document, content)
 		return
 	}
+	// The document is of a Worker with a bucket for documents. A Worker without one runs a close with one check less.
+	if (process.env.LEDGER_TEST_NO_DOCUMENTS) return
 	assert.equal(
 		await readFile(document, 'utf8'),
 		content,
