@@ -346,3 +346,19 @@ test('The database checks the balance due and the customer credit in the posting
 	assert.equal(rest.invoice.settlement, 'settled')
 	await post('2026-03-16', [line('cash', '100'), line('sales', '-100')])
 })
+
+test('The customer credit account changes only when no customer holds a credit in it', async (t) => {
+	const { owner, key, contact, invoice } = await books(t)
+	const customer = await contact('Jay')
+	const work = { description: 'Work', revenueAccountId: 'sales', unitPrice: '10000' }
+	const first = await invoice(customer, 'INV-40', '2026-03-01', [work])
+	await owner.call('record_invoice_payment', { invoiceId: first.id, postingDate: '2026-03-05', idempotencyKey: key(), amount: '13000', accountId: 'cash' })
+	await owner.refused('configure_books', { customerCreditAccountId: 'deferred-revenue' }, /Customers hold credits/)
+	await owner.refused('configure_books', { customerCreditAccountId: null }, /Customers hold credits/)
+	// Other settings still save, and the credit stays where the tools read it.
+	await owner.call('configure_books', { name: 'Review Books 2' })
+	const second = await invoice(customer, 'INV-41', '2026-03-10', [work])
+	await owner.call('apply_customer_credit', { invoiceId: second.id, postingDate: '2026-03-11', idempotencyKey: key(), amount: '3000' })
+	const config = await owner.call('configure_books', { customerCreditAccountId: 'deferred-revenue' })
+	assert.equal(config.books.customerCreditAccountId, 'deferred-revenue')
+})

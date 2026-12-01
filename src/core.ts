@@ -332,6 +332,7 @@ const knownDatabaseErrors = [
   ["account_reconcile_start_used", "A reconciliation starts from the reconcileFrom and reconcileOpeningBalance of this account. Reopen it before you change them.", 409],
   ["account_reconcile_start_invalid", "Give reconcileFrom with reconcileOpeningBalance.", 400],
   ["reconciliation_actor_invalid", "Your access cannot record a statement balance or complete a reconciliation.", 403],
+  ["customer_credit_account_in_use", "Customers hold credits in the customer credit account. Apply or refund each credit before you change the account. get_receivables_aging lists them.", 409],
   ["books_account_class", "Use an Asset account for receivables and Liability accounts for tax payable, payables, and customer credits.", 400],
   ["journal_actor_invalid", "Your access cannot post to the Journal.", 403],
   ["change_actor_invalid", "Your access cannot make this change.", 403],

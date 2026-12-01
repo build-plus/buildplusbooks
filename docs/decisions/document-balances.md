@@ -20,7 +20,9 @@ computed: open, partial, or settled.
 
 The part of a customer payment above the balance due goes to the customer
 credit account of the Books, on a line that names the Contact. The credit of
-a customer is the sum of those lines.
+a customer is the sum of those lines. The Books change their customer credit
+account only when no customer holds a credit in it, so a credit never stays
+in an account that no tool reads.
 
 Cash-basis reports read the same lines: each payment counts a share of the
 lines of its document.
