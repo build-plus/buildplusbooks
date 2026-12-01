@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash, createHmac } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -12,10 +12,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { checkScenarioDocument } from './accounting-scenarios.mjs'
 import { beanCheck, beanCheckCommand, beancountLedger } from './beancount.mjs'
+import { acceptInvite, Authenticator, cookieOf, enrollSession, ownerSession, passkeySignIn, personSession, postJson } from './webauthn.mjs'
 import { configWithoutDocuments, documentsByDefault } from './worker.mjs'
 
 const agentToken = 'test-only-agent-58c9a91059d44c16'
-const viewToken = 'test-only-view-4dff69c35e914010'
 const taxKey = Buffer.alloc(32, 51).toString('base64')
 const wrangler = './node_modules/.bin/wrangler'
 const localEnv = { ...process.env, WRANGLER_SEND_METRICS: 'false' }
@@ -44,7 +44,8 @@ async function startWorker(t, { withTaxKey = true, script } = {}) {
 		'dev', ...(script ? [script] : []), ...config, '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
-		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
+		// A test run keeps each email of the Books in the test_mail table.
+		'--var', 'LEDGER_TEST_MAIL:1',
 		...(withTaxKey ? ['--var', 'LEDGER_TAX_KEY:' + taxKey] : []),
 	], { env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] })
 	let logs = ''
@@ -278,9 +279,7 @@ async function scenarioRulebook(t) {
 		rulebook.references.push([wrongEntryId, 'of Entry ' + original.sequence], [original.source.id, 'row 4'])
 		await run('After the reclass', [true, true, true])
 		// The browser shows the link on the first entry.
-		const cookie = (await fetch(url + '/ledger/login', {
-			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: viewToken }),
-		})).headers.get('set-cookie').split(';')[0]
+		const { cookie } = await personSession(url, owner.call, { name: 'Reader of the entry' })
 		const read = async (entryId) => (await fetch(url + '/ledger/api/entries/' + entryId, { headers: { Cookie: cookie } })).json()
 		assert.deepEqual((await read(wrongEntryId)).reclassedBy, [{ id: moved.id, sequence: moved.sequence, postingDate: '2026-01-31' }])
 		assert.deepEqual((await read(moved.id)).document, { kind: 'reclass', id: wrongEntryId, label: String(original.sequence) })
@@ -407,16 +406,15 @@ async function scenarioRulebook(t) {
 		const signedOut = await fetch(url + '/ledger/scenarios?bundled=1')
 		assert.equal(signedOut.status, 200)
 		const form = await signedOut.text()
-		assert.match(form, /name="next" value="\/ledger\/scenarios\?bundled=1"/)
+		assert.match(form, /data-next="\/ledger\/scenarios\?bundled=1"/)
 		assert.equal(form.includes(scenario.title), false)
 		assert.equal((await (await fetch(url + '/ledger/scenarios.md')).text()).includes(scenario.title), false)
-		// The outside accountant signs in with the token of a viewer grant.
-		const login = await fetch(url + '/ledger/login', {
-			redirect: 'manual', method: 'POST', headers: { Origin: url },
-			body: new URLSearchParams({ token: grants.viewer.token, next: '/ledger/scenarios?bundled=1' }),
-		})
-		assert.deepEqual([login.status, login.headers.get('location')], [303, '/ledger/scenarios?bundled=1'])
-		const cookie = login.headers.get('set-cookie').split(';')[0]
+		// The outside accountant has a viewer grant with a token. The token opens the browser once, to
+		// register a passkey. The passkey then signs in to the grant and opens the page that was asked for.
+		const outside = await enrollSession(url, grants.viewer.token, { name: 'Outside accountant' })
+		const login = await passkeySignIn(url, outside.authenticator, { next: '/ledger/scenarios?bundled=1' })
+		assert.equal(login.next, '/ledger/scenarios?bundled=1')
+		const cookie = login.cookie
 		const get = (path) => fetch(url + path, { headers: { Cookie: cookie } })
 		const tableCounts = () => database((db) => Object.fromEntries(
 			db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name").all()
@@ -478,7 +476,7 @@ async function scenarioRulebook(t) {
 			assert.equal(one.includes(text), true, text)
 		}
 		assert.equal((await get('/ledger/scenarios?scenario=no-such-scenario')).status, 404)
-		// A request with another method is refused, and the view token reads the page too.
+		// A request with another method is refused.
 		assert.equal((await fetch(url + '/ledger/scenarios', { method: 'POST', headers: { Cookie: cookie, Origin: url } })).status, 405)
 
 		// A failed rule lists its rows on the page and in the file. The page reads the Books at each request.
@@ -621,8 +619,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 
 	await t.test('Only the agent token opens the tools', async () => {
 		assert.equal((await fetch(url + '/mcp', { method: 'POST' })).status, 401)
-		const viewer = await fetch(url + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer ' + viewToken } })
-		assert.equal(viewer.status, 401)
+		const wrong = await fetch(url + '/mcp', { method: 'POST', headers: { Authorization: 'Bearer not-the-owner-token' } })
+		assert.equal(wrong.status, 401)
 		await client.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
 			requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
 		}))
@@ -1729,7 +1727,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(fingerprint(), before)
 	})
 
-	await t.test('The read-only browser shows the same Journal', async () => {
+	await t.test('The browser shows the same Journal to a person who signs in', async () => {
 		const home = await fetch(url, { redirect: 'manual' })
 		assert.equal(home.status, 303)
 		assert.equal(home.headers.get('location'), '/ledger')
@@ -1737,27 +1735,36 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(skill.status, 200)
 		assert.match(skill.headers.get('content-type'), /^text\/markdown/)
 		assert.equal(await skill.text(), await readFile(new URL('../.agents/skills/build-plus-books/SKILL.md', import.meta.url), 'utf8'))
-		assert.match(await (await fetch(url + '/ledger')).text(), /Enter the view token/)
-		const wrong = await fetch(url + '/ledger/login', {
-			method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: agentToken }),
+		// Before a person signs in to the Books, the sign-in page is the setup page of the owner token.
+		const first = await fetch(url + '/ledger', { redirect: 'manual' })
+		assert.deepEqual([first.status, first.headers.get('location')], [303, '/ledger/setup'])
+		assert.match(await (await fetch(url + '/ledger/setup')).text(), /Set up the owner account/)
+		// Sam Okafor has a viewer grant with a token from before sign-in with a passkey. The token opens
+		// the browser once, to register a passkey. After that it opens the browser no more.
+		const enroll = (token, ip) => fetch(url + '/ledger/enroll', {
+			method: 'POST', redirect: 'manual', headers: { Origin: url, 'CF-Connecting-IP': ip }, body: new URLSearchParams({ token }),
 		})
-		assert.equal(wrong.status, 401)
-		const login = await fetch(url + '/ledger/login', {
-			redirect: 'manual',
-			method: 'POST',
-			headers: { Origin: url },
-			body: new URLSearchParams({ token: viewToken }),
-		})
-		assert.equal(login.status, 303)
-		const cookie = login.headers.get('set-cookie').split(';')[0]
+		const sam = await enrollSession(url, access.viewer.token, { name: 'Sam Okafor' })
+		const cookie = sam.cookie
+		// The token of a grant with a person, of an agent, of a revoked grant, and the owner token open nothing here.
+		for (const token of [access.viewer.token, access.bookkeeper.token, agentToken, 'bpb_' + '0'.repeat(64)]) {
+			const refusedToken = await enroll(token, '203.0.113.30')
+			assert.equal(refusedToken.status, 401)
+			assert.match(await refusedToken.text(), /This token does not open the browser/)
+		}
+		// The sign-in page offers a passkey and loads one script from this origin.
+		const signInPage = await fetch(url + '/ledger/invoices/inv-1?q=a')
+		assert.match(signInPage.headers.get('content-security-policy'), /^default-src 'none'; script-src 'self'; connect-src 'self';/)
+		const signInHtml = await signInPage.text()
+		assert.match(signInHtml, /Sign in with a passkey/)
+		assert.match(signInHtml, /data-next="\/ledger\/invoices\/inv-1\?q=a"/)
+		assert.match(signInHtml, /<script type="module" src="\/ledger\/assets\/auth\.js">/)
+		assert.equal((await fetch(url + '/ledger/assets/auth.js')).status, 200)
 		// Sign-in opens the page that was asked for, on this origin only.
-		const signIn = (next) => fetch(url + '/ledger/login', {
-			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: viewToken, next }),
-		})
-		assert.match(await (await fetch(url + '/ledger/invoices/inv-1?q=a')).text(), /name="next" value="\/ledger\/invoices\/inv-1\?q=a"/)
-		assert.equal((await signIn('/ledger/invoices/inv-1?q=a')).headers.get('location'), '/ledger/invoices/inv-1?q=a')
-		assert.equal((await signIn('//example.com/ledger')).headers.get('location'), '/ledger')
-		assert.equal((await signIn('/ledger/../admin')).headers.get('location'), '/ledger')
+		const signIn = async (next) => (await passkeySignIn(url, sam.authenticator, { next })).next
+		assert.equal(await signIn('/ledger/invoices/inv-1?q=a'), '/ledger/invoices/inv-1?q=a')
+		assert.equal(await signIn('//example.com/ledger'), '/ledger')
+		assert.equal(await signIn('/ledger/../admin'), '/ledger')
 		// A malformed escape in an API path is a bad request, and an error is not cached.
 		const malformed = await fetch(url + '/ledger/api/invoices/%E0%A4%A', { headers: { Cookie: cookie } })
 		assert.deepEqual([malformed.status, malformed.headers.get('cache-control')], [400, 'no-store'])
@@ -1780,7 +1787,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const config = await read('config')
 		assert.equal(config.books.name, 'Reference Books')
 		assert.equal(config.closedThrough, '2026-01-31')
-		assert.equal(config.viewer, null)
+		// The session runs as the grant of the person.
+		assert.deepEqual([config.viewer, config.role], ['Sam Okafor', 'viewer'])
 		assert.ok(config.accounts.some(({ name }) => name === 'Checking'))
 		// The rows of an account view carry the amounts on the account and its balance after each entry.
 		const cash = await read('entries?account=cash')
@@ -1793,11 +1801,11 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal(summary.count, cash.rows.length)
 		assert.equal(summary.closingBalance, cashLedger.closingBalance)
 		// A page and its cursor give each entry once, newest first.
-		const first = await read('entries?limit=5')
-		const second = await read('entries?limit=5&cursor=' + encodeURIComponent(first.nextCursor))
-		assert.equal(new Set([...first.rows, ...second.rows].map(({ id }) => id)).size, 10)
-		assert.ok(first.rows[4].postingDate >= second.rows[0].postingDate)
-		assert.equal((await fetch(url + '/ledger/api/entries?account=cash&cursor=' + encodeURIComponent(first.nextCursor), { headers: { Cookie: cookie } })).status, 400)
+		const firstPage = await read('entries?limit=5')
+		const second = await read('entries?limit=5&cursor=' + encodeURIComponent(firstPage.nextCursor))
+		assert.equal(new Set([...firstPage.rows, ...second.rows].map(({ id }) => id)).size, 10)
+		assert.ok(firstPage.rows[4].postingDate >= second.rows[0].postingDate)
+		assert.equal((await fetch(url + '/ledger/api/entries?account=cash&cursor=' + encodeURIComponent(firstPage.nextCursor), { headers: { Cookie: cookie } })).status, 400)
 		assert.ok((await read('entries?q=' + encodeURIComponent('Receipt, invoice 1'))).rows.some(({ id }) => id === postedReceipt.journalEntryId))
 		const entry = await read('entries/' + postedReceipt.journalEntryId)
 		assert.equal(entry.postedBy.name, 'Owner token of the deployment')
@@ -1815,134 +1823,342 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.ok((await read('changes?entityType=books&limit=2')).changes.every(({ entityType }) => entityType === 'books'))
 		assert.equal((await fetch(url + '/ledger/api/changes?entityType=journal', { headers: { Cookie: cookie } })).status, 400)
 		assert.ok(Array.isArray((await read('bills')).rows))
-		// The token of a grant also opens the read-only Ledger. A revoked token does not.
-		const tokenLogin = (token) => fetch(url + '/ledger/login', {
-			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token }),
-		})
-		const viewerLogin = await tokenLogin(access.viewer.token)
-		assert.equal(viewerLogin.status, 303)
-		const viewerConfig = await fetch(url + '/ledger/api/config', { headers: { Cookie: viewerLogin.headers.get('set-cookie').split(';')[0] } })
-		assert.equal((await viewerConfig.json()).viewer, 'Sam Okafor')
-		// The one write of the browser: an accountant changes the coding of posted entries. It runs as the grant.
+		// A viewer reads their own sign-in and not the access of the Books.
+		assert.equal((await read('account')).person.name, 'Sam Okafor')
+		assert.equal((await fetch(url + '/ledger/api/access', { headers: { Cookie: cookie } })).status, 403)
+
+		// A write of the browser runs as the grant of the person: an accountant changes the coding of posted entries.
 		const settings = (session, body, headers = {}) => fetch(url + '/ledger/api/settings', {
 			method: 'POST', body: JSON.stringify(body),
 			headers: { Origin: url, 'Content-Type': 'application/json', Cookie: session, ...headers },
 		})
-		const viewerCookie = viewerLogin.headers.get('set-cookie').split(';')[0]
 		assert.equal((await settings(cookie, { postedCoding: 'fixed' })).status, 403)
-		assert.equal((await settings(viewerCookie, { postedCoding: 'fixed' })).status, 403)
 		assert.equal((await settings('', { postedCoding: 'fixed' })).status, 401)
-		const settingsGrant = await call('grant_access', { name: 'Browser accountant', kind: 'person', role: 'accountant' })
-		const accountantCookie = (await tokenLogin(settingsGrant.token)).headers.get('set-cookie').split(';')[0]
+		const browserAccountant = await personSession(url, call, { name: 'Browser accountant', role: 'accountant' })
+		const accountantCookie = browserAccountant.cookie
+		// A POST needs the Origin of the Worker. With no Origin, the browser must say that the request is from this origin.
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { Origin: 'https://example.com' })).status, 403)
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { Origin: '' })).status, 403)
+		const noOrigin = (headers) => fetch(url + '/ledger/api/settings', {
+			method: 'POST', body: JSON.stringify({ postedCoding: 'fixed', name: 'Renamed Books' }),
+			headers: { 'Content-Type': 'application/json', Cookie: accountantCookie, ...headers },
+		})
+		assert.equal((await noOrigin({})).status, 403)
+		assert.equal((await noOrigin({ 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+		assert.equal((await noOrigin({ 'Sec-Fetch-Site': 'same-origin' })).status, 400)
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' }, { 'Content-Type': 'text/plain' })).status, 415)
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed', name: 'Renamed Books' })).status, 400)
 		const before = (await call('get_books_config')).books.postedCoding
 		const saved = await settings(accountantCookie, { postedCoding: 'any_period' })
 		assert.equal(saved.status, 200)
 		assert.deepEqual([(await saved.json()).books.postedCoding, (await call('get_books_config')).books.postedCoding], ['any_period', 'any_period'])
-		const [change] = (await viewer.call('list_changes', { entityType: 'books', grantId: settingsGrant.grant.id })).changes
+		const [change] = (await viewer.call('list_changes', { entityType: 'books', grantId: browserAccountant.grant.id })).changes
 		assert.deepEqual([change.before, change.after], [{ postedCoding: before }, { postedCoding: 'any_period' }])
 		assert.equal((await settings(accountantCookie, { postedCoding: before })).status, 200)
-		await call('revoke_access', { grantId: settingsGrant.grant.id, reason: 'The browser settings test ended' })
+		// A revoke ends the sessions of the grant, and the passkey of the person opens nothing.
+		await call('revoke_access', { grantId: browserAccountant.grant.id, reason: 'The browser settings test ended' })
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' })).status, 401)
-		assert.equal((await tokenLogin(access.bookkeeper.token)).status, 401)
-		// The browser writes nothing but the coding setting above.
+		const options = await (await postJson(url, '/ledger/auth/passkey/options', {}, { headers: { 'CF-Connecting-IP': '203.0.113.31' } })).json()
+		const closed = await postJson(url, '/ledger/auth/passkey/verify', { response: browserAccountant.authenticator.authenticate(options) }, { headers: { 'CF-Connecting-IP': '203.0.113.31' } })
+		assert.equal(closed.status, 401)
+		// The browser has no other write on these paths.
 		for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
-			assert.equal((await fetch(url + '/ledger', { method, headers: { Cookie: cookie } })).status, 405)
-			assert.equal((await fetch(url + '/ledger/api/entries', { method, headers: { Cookie: cookie } })).status, 405)
+			assert.equal((await fetch(url + '/ledger', { method, headers: { Cookie: cookie, Origin: url } })).status, 405)
+			assert.equal((await fetch(url + '/ledger/api/entries', { method, headers: { Cookie: cookie, Origin: url } })).status, 405)
 		}
+		// The tools take a bearer token and no cookie.
 		assert.equal((await fetch(url + '/mcp', { method: 'POST', headers: { Cookie: cookie } })).status, 401)
 	})
 
-	await t.test('A browser session ends at sign-out, and sign-in stops after repeated failures', async () => {
-		const signIn = (token, ip, origin = url) => fetch(url + '/ledger/login', {
-			redirect: 'manual', method: 'POST', body: new URLSearchParams({ token }),
-			headers: { Origin: origin, ...(ip ? { 'CF-Connecting-IP': ip } : {}) },
-		})
-		const opens = async (cookie) => (await fetch(url + '/ledger/api/config', { headers: { Cookie: cookie } })).status === 200
-		const login = await signIn(viewToken)
-		assert.equal(login.status, 303)
-		// The cookie holds a random token. Lax keeps the session on a link from another site into the Ledger.
-		const setCookie = login.headers.get('set-cookie')
-		assert.match(setCookie, /^ledger_view=[a-f0-9]{64}; Path=\/ledger; HttpOnly; SameSite=Lax; Max-Age=43200$/)
-		const cookie = setCookie.split(';')[0]
-		const sessionTokens = [cookie.split('=')[1]]
-		assert.equal(await opens(cookie), true)
-		// A page of another site cannot sign out.
-		const foreign = await fetch(url + '/ledger/logout', { redirect: 'manual', method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.com' } })
-		assert.equal(foreign.status, 403)
-		assert.equal(await opens(cookie), true)
-		// Sign-out ends the session in the database. A copy of the cookie no longer opens the Ledger.
-		const logout = await fetch(url + '/ledger/logout', { redirect: 'manual', method: 'POST', headers: { Cookie: cookie, Origin: url } })
-		assert.equal(logout.status, 303)
-		assert.match(logout.headers.get('set-cookie'), /^ledger_view=; .*Max-Age=0/)
-		assert.equal((await fetch(url + '/ledger/api/config', { headers: { Cookie: cookie } })).status, 401)
-		assert.match(await (await fetch(url + '/ledger', { headers: { Cookie: cookie } })).text(), /Enter the view token/)
-		// A signed cookie of the earlier stateless sessions opens nothing.
-		const stateless = 'ledger_view=view-token.' + (Math.floor(Date.now() / 1000) + 3600) + '.' + 'a'.repeat(64)
-		assert.equal(await opens(stateless), false)
-		// A session of a grant ends when the grant is revoked.
-		const grant = await call('grant_access', { name: 'Browser session viewer', kind: 'person', role: 'viewer' })
-		const grantCookie = (await signIn(grant.token)).headers.get('set-cookie').split(';')[0]
-		sessionTokens.push(grantCookie.split('=')[1])
-		assert.equal(await opens(grantCookie), true)
-		await call('revoke_access', { grantId: grant.grant.id, reason: 'The browser session test ended' })
-		assert.equal(await opens(grantCookie), false)
-
+	await t.test('A person signs in with a passkey, and an owner invites the others', async () => {
 		const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
 		t.after(() => database.close())
 		const hash = (value) => createHash('sha256').update(value).digest('hex')
-		const mac = (secret, token) => createHmac('sha256', secret).update('session:' + token).digest('hex')
-		assert.ok(database.prepare('SELECT ended_at FROM browser_sessions WHERE token_hash = ?').get(hash(sessionTokens[0])).ended_at)
-		assert.throws(() => database.prepare('UPDATE browser_sessions SET ended_at = NULL WHERE token_hash = ?').run(hash(sessionTokens[0])), /browser_session_fixed/)
-		// A session of the view token ends when the view token or the owner token changes.
-		const insert = database.prepare(`
-			INSERT INTO browser_sessions (token_hash, grant_id, secret_mac, created_at, expires_at) VALUES (?, NULL, ?, ?, ?)
-		`)
-		const now = new Date()
-		const later = new Date(now.getTime() + 3600_000).toISOString()
-		for (const [token, secret, expected] of [
-			['1'.repeat(64), agentToken + '\n' + viewToken, true],
-			['2'.repeat(64), agentToken + '\n' + 'an-earlier-view-token', false],
-			['3'.repeat(64), 'an-earlier-owner-token\n' + viewToken, false],
-		]) {
-			insert.run(hash(token), mac(secret, token), now.toISOString(), later)
-			assert.equal(await opens('ledger_view=' + token), expected, secret)
-		}
+		const opens = async (cookie) => (await fetch(url + '/ledger/api/config', { headers: { Cookie: cookie } })).status === 200
+		const secrets = []
+		const setup = (token, name, ip = '203.0.113.40') => fetch(url + '/ledger/setup', {
+			method: 'POST', redirect: 'manual', headers: { Origin: url, 'CF-Connecting-IP': ip }, body: new URLSearchParams({ token, name }),
+		})
 
-		// Ten failures from one client in 15 minutes stop its sign-in, even with a correct token.
-		const ip = '203.0.113.7'
-		for (let attempt = 1; attempt <= 10; attempt++) {
-			assert.equal((await signIn('wrong-token-' + attempt, ip)).status, 401, 'attempt ' + attempt)
+		// The owner sets up their account with the owner token, and registers a passkey.
+		const wrongToken = await setup('not-the-owner-token', 'Olivia Owner')
+		assert.equal(wrongToken.status, 401)
+		assert.match(await wrongToken.text(), /The owner token is incorrect/)
+		const olivia = await ownerSession(url, agentToken, { name: 'Olivia Owner', email: 'olivia@example.com' })
+		// The cookie holds a random token. Lax keeps the session on a link from another site into the Ledger.
+		assert.match(olivia.setCookie, /^ledger_session=[a-f0-9]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=604800$/)
+		secrets.push(olivia.cookie.split('=')[1])
+		const ownerGrants = () => call('list_access').then(({ grants }) => grants.filter(({ role, revokedAt, id }) => role === 'owner' && !revokedAt && id !== 'root'))
+		const [ownerGrant] = await ownerGrants()
+		assert.deepEqual([ownerGrant.name, ownerGrant.kind, ownerGrant.grantedByName, ownerGrant.personName, ownerGrant.personEmail],
+			['Olivia Owner', 'person', 'Owner token of the deployment', 'Olivia Owner', 'olivia@example.com'])
+		// A second setup makes no second owner. With the name of the owner, the owner token is the way back in:
+		// it registers one more passkey for the same person.
+		const second = await setup(agentToken, 'Someone Else')
+		assert.equal(second.status, 409)
+		assert.match(await second.text(), /An owner already signs in to these Books/)
+		const recovery = await setup(agentToken, 'olivia owner')
+		assert.equal(recovery.status, 303)
+		const spare = await acceptInvite(url, url + recovery.headers.get('location'), { name: 'Ignored' })
+		assert.equal((await ownerGrants()).length, 1)
+		const account = async (cookie) => (await fetch(url + '/ledger/api/account', { headers: { Cookie: cookie } })).json()
+		const ownerAccount = await account(spare.cookie)
+		assert.deepEqual([ownerAccount.person.name, ownerAccount.passkeys.length, ownerAccount.grant.id, ownerAccount.passkeyCheck], ['Olivia Owner', 2, ownerGrant.id, true])
+
+		// A sign-in passes once, on this origin and this host, with a counter that does not go down.
+		const attempt = async (sign, ip = '203.0.113.41') => {
+			const headers = { 'CF-Connecting-IP': ip }
+			const options = await (await postJson(url, '/ledger/auth/passkey/options', {}, { headers })).json()
+			const response = sign(options)
+			return { response, result: await postJson(url, '/ledger/auth/passkey/verify', { response }, { headers }) }
 		}
-		const limited = await signIn('wrong-token-11', ip)
+		const good = await attempt((options) => olivia.authenticator.authenticate(options, { counter: 50 }))
+		assert.equal(good.result.status, 200)
+		secrets.push(cookieOf(good.result).split('=')[1])
+		const replay = await postJson(url, '/ledger/auth/passkey/verify', { response: good.response }, { headers: { 'CF-Connecting-IP': '203.0.113.41' } })
+		assert.equal(replay.status, 401)
+		assert.equal((await attempt((options) => olivia.authenticator.authenticate(options, { origin: 'https://example.com' }))).result.status, 401)
+		assert.equal((await attempt((options) => olivia.authenticator.authenticate(options, { rpId: 'example.com' }))).result.status, 401)
+		assert.equal((await attempt((options) => olivia.authenticator.authenticate(options, { counter: 10 }))).result.status, 401)
+		const stranger = new Authenticator(url)
+		stranger.register({ challenge: 'none', user: { id: 'none' } })
+		const unknown = await attempt((options) => stranger.authenticate(options))
+		assert.equal(unknown.result.status, 401)
+		assert.equal((await unknown.result.json()).error, 'This passkey does not open these Books.')
+		assert.equal((await attempt((options) => olivia.authenticator.authenticate(options, { counter: 51 }))).result.status, 200)
+
+		// The owner invites a person in the browser. The invite runs as the grant of the owner, not as the owner token.
+		const invite = (cookie, body) => postJson(url, '/ledger/api/access/invite', body, { cookie })
+		const invitedResponse = await invite(olivia.cookie, { name: 'Ines Invited', role: 'bookkeeper', email: 'Ines@Example.com' })
+		assert.equal(invitedResponse.status, 200)
+		const invited = await invitedResponse.json()
+		assert.deepEqual([invited.grant.role, invited.grant.grantedByName, invited.grant.personId, invited.emailed], ['bookkeeper', 'Olivia Owner', null, true])
+		assert.match(invited.invite.link, new RegExp('^' + url + '/ledger/invite/[a-f0-9]{64}$'))
+		secrets.push(invited.invite.link.split('/').at(-1))
+		// The Books send the link to the address of the invite.
+		const mail = (address) => database.prepare('SELECT subject, body FROM test_mail WHERE recipient = ? ORDER BY id').all(address)
+		assert.equal(mail('ines@example.com')[0].body.includes(invited.invite.link), true)
+		const listed = await call('list_access')
+		assert.deepEqual(listed.invites.map(({ grantId, name, role, email }) => [grantId, name, role, email]), [[invited.grant.id, 'Ines Invited', 'bookkeeper', 'ines@example.com']])
+		// A bookkeeper and a viewer do not invite, and the tool needs an owner.
+		await viewer.refused('invite_person', { name: 'Friend', role: 'owner' }, /needs the role owner/)
+		// The link shows a page with one script. The person confirms their name and registers a passkey.
+		const invitePage = await fetch(invited.invite.link)
+		assert.equal(invitePage.status, 200)
+		assert.match(await invitePage.text(), /Join these Books[\s\S]*role bookkeeper[\s\S]*value="Ines Invited"/)
+		// A passkey needs user verification.
+		const code = invited.invite.link.split('/').at(-1)
+		const weak = new Authenticator(url)
+		const weakOptions = await (await postJson(url, '/ledger/auth/invite/options', { code, name: 'Ines Invited' })).json()
+		assert.equal(weakOptions.authenticatorSelection.userVerification, 'required')
+		assert.equal((await postJson(url, '/ledger/auth/invite/verify', { code, name: 'Ines Invited', response: weak.register(weakOptions, { userVerified: false }) })).status, 400)
+		const ines = await acceptInvite(url, invited.invite.link, { name: 'Ines Invited' })
+		const inesConfig = await (await fetch(url + '/ledger/api/config', { headers: { Cookie: ines.cookie } })).json()
+		assert.deepEqual([inesConfig.viewer, inesConfig.role], ['Ines Invited', 'bookkeeper'])
+		assert.equal((await account(ines.cookie)).person.email, 'ines@example.com')
+		assert.equal((await call('list_access')).invites.length, 0)
+		// An invite opens once.
+		assert.equal((await fetch(invited.invite.link)).status, 404)
+		assert.equal((await postJson(url, '/ledger/auth/invite/options', { code, name: 'Ines Invited' }, { headers: { 'CF-Connecting-IP': '203.0.113.42' } })).status, 404)
+		// An invite ends after its time, and at a revoke of its grant.
+		const expiredCode = 'e'.repeat(64)
+		const expiring = await call('invite_person', { name: 'Late Reader', role: 'viewer' })
+		database.prepare(`
+			INSERT INTO verifications (id, type, target, code_hash, grant_id, created_at, created_by, expires_at)
+			VALUES ('expired-invite', 'invite', ?, ?, ?, '2026-01-01T00:00:00.000Z', 'root', '2026-01-08T00:00:00.000Z')
+		`).run('grant:' + expiring.grant.id, hash(expiredCode), expiring.grant.id)
+		assert.equal((await fetch(url + '/ledger/invite/' + expiredCode)).status, 404)
+		assert.equal((await fetch(expiring.invite.link)).status, 200)
+		await call('revoke_access', { grantId: expiring.grant.id, reason: 'The invite went to the wrong person' })
+		assert.equal((await fetch(expiring.invite.link)).status, 404)
+		assert.equal((await call('list_access')).invites.length, 0)
+
+		// A role change is a revoke and a new grant for the same person, with no new invite.
+		assert.match(await refused('invite_person', { name: 'Ines Invited', role: 'viewer', personId: inesConfig.viewer }, /does not exist/), /person/)
+		const inesPerson = (await call('list_access')).grants.find(({ id }) => id === invited.grant.id).personId
+		await refused('invite_person', { name: 'Ines Invited', role: 'viewer', personId: inesPerson }, /has a grant with access/)
+		await call('revoke_access', { grantId: invited.grant.id, reason: 'Ines moves to the role viewer' })
+		assert.equal(await opens(ines.cookie), false)
+		const regrant = await call('invite_person', { name: 'Ines Invited', role: 'viewer', personId: inesPerson })
+		assert.deepEqual([regrant.invite, regrant.grant.personId, regrant.grant.role], [null, inesPerson, 'viewer'])
+		const inesAgain = await passkeySignIn(url, ines.authenticator)
+		assert.equal((await (await fetch(url + '/ledger/api/config', { headers: { Cookie: inesAgain.cookie } })).json()).role, 'viewer')
+		assert.equal((await invite(inesAgain.cookie, { name: 'Friend', role: 'owner' })).status, 403)
+
+		// A page of another site cannot sign out, and a request with no Origin is not from a page of the Worker.
+		const logout = (cookie, headers) => fetch(url + '/ledger/logout', { redirect: 'manual', method: 'POST', headers: { Cookie: cookie, ...headers } })
+		assert.equal((await logout(inesAgain.cookie, { Origin: 'https://example.com' })).status, 403)
+		assert.equal((await logout(inesAgain.cookie, {})).status, 403)
+		assert.equal(await opens(inesAgain.cookie), true)
+		// Sign-out ends the session in the database. A copy of the cookie no longer opens the Ledger.
+		const signedOut = await logout(inesAgain.cookie, { Origin: url })
+		assert.equal(signedOut.status, 303)
+		assert.match(signedOut.headers.get('set-cookie'), /^ledger_session=; .*Max-Age=0/)
+		assert.equal(await opens(inesAgain.cookie), false)
+		assert.match(await (await fetch(url + '/ledger', { headers: { Cookie: inesAgain.cookie } })).text(), /Sign in with a passkey/)
+		secrets.push(inesAgain.cookie.split('=')[1])
+		assert.ok(database.prepare('SELECT ended_at FROM browser_sessions WHERE token_hash = ?').get(hash(inesAgain.cookie.split('=')[1])).ended_at)
+		// A cookie of the earlier sign-in with a pasted token opens nothing.
+		assert.equal(await opens('ledger_view=' + 'a'.repeat(64)), false)
+
+		// A session ends 7 days after sign-in and 12 hours after its last request.
+		const ago = (seconds) => new Date(Date.now() - seconds * 1000).toISOString()
+		const session = database.prepare(`
+			INSERT INTO browser_sessions (token_hash, grant_id, person_id, created_at, expires_at, last_seen_at, passkey_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		`)
+		const stored = (token, { created = 60, expiresIn = 3600, seen = 30, passkey = created }) => {
+			session.run(hash(token), ownerGrant.id, ownerAccount.person.id, ago(created), ago(-expiresIn), ago(seen), passkey === null ? null : ago(passkey))
+			return 'ledger_session=' + token
+		}
+		assert.equal(await opens(stored('1'.repeat(64), {})), true)
+		assert.equal(await opens(stored('2'.repeat(64), { created: 8 * 86400, expiresIn: -60, seen: 30 })), false)
+		assert.equal(await opens(stored('3'.repeat(64), { created: 14 * 3600, seen: 13 * 3600 })), false)
+		const quiet = stored('4'.repeat(64), { created: 14 * 3600, seen: 11 * 3600 })
+		assert.equal(await opens(quiet), true)
+		// The request moved the time of the last request forward.
+		assert.ok(database.prepare('SELECT last_seen_at FROM browser_sessions WHERE token_hash = ?').get(hash('4'.repeat(64))).last_seen_at > ago(120))
+		// A change of access needs a passkey check in the last 10 minutes. The check gives a new session.
+		const stale = await invite(quiet, { name: 'Friend', role: 'viewer' })
+		assert.deepEqual([stale.status, await stale.json()], [403, { error: 'Confirm with your passkey to continue.', reauth: true }])
+		const checked = await passkeySignIn(url, olivia.authenticator, { cookie: quiet })
+		assert.equal(await opens(quiet), false)
+		const friend = await invite(checked.cookie, { name: 'Friend', role: 'viewer' })
+		assert.equal(friend.status, 200)
+		// The owner revokes in the browser, with a reason.
+		const friendGrant = (await friend.json()).grant
+		assert.equal((await postJson(url, '/ledger/api/access/revoke', { grantId: friendGrant.id }, { cookie: checked.cookie })).status, 400)
+		const revoked = await (await postJson(url, '/ledger/api/access/revoke', { grantId: friendGrant.id, reason: 'The invite was a test' }, { cookie: checked.cookie })).json()
+		assert.deepEqual([revoked.revokedByName, revoked.revokeReason], ['Olivia Owner', 'The invite was a test'])
+		const accessView = await (await fetch(url + '/ledger/api/access', { headers: { Cookie: checked.cookie } })).json()
+		assert.equal(accessView.current.id, ownerGrant.id)
+		assert.ok(accessView.grants.some(({ id, revokedAt }) => id === friendGrant.id && revokedAt))
+
+		// The person manages their passkeys: one more, another name, and a removal. The last passkey stays.
+		const write = (path, body, cookie = checked.cookie) => postJson(url, '/ledger/api/account/' + path, body, { cookie })
+		const third = new Authenticator(url)
+		const added = await write('passkeys', { response: third.register(await (await write('passkeys/options')).json()), name: 'Office laptop' })
+		assert.equal(added.status, 200)
+		const passkeys = (await added.json()).passkeys
+		assert.deepEqual(passkeys.map(({ name }) => name).slice(2), ['Office laptop'])
+		assert.equal((await (await write('passkeys/rename', { id: passkeys[2].id, name: 'Old laptop' })).json()).passkeys[2].name, 'Old laptop')
+		assert.equal((await write('passkeys/rename', { id: 'no-such-passkey', name: 'Mine' })).status, 404)
+		assert.equal((await (await write('passkeys/remove', { id: passkeys[2].id })).json()).passkeys.length, 2)
+		// A removed passkey signs no one in.
+		assert.equal((await attempt((options) => third.authenticate(options))).result.status, 401)
+		const sam = await (async () => {
+			const person = await personSession(url, call, { name: 'One Passkey' })
+			const mine = (await account(person.cookie)).passkeys
+			const last = await write('passkeys/remove', { id: mine[0].id }, person.cookie)
+			assert.deepEqual([last.status, (await last.json()).error], [409, 'This is your only passkey. Add another passkey first, then remove this one.'])
+			return person
+		})()
+		// A passkey of another person is not theirs to remove.
+		assert.equal((await write('passkeys/remove', { id: passkeys[0].id }, sam.cookie)).status, 404)
+
+		// A person holds 10 sessions. One more ends the oldest.
+		const oldest = await passkeySignIn(url, sam.authenticator)
+		await postJson(url, '/ledger/api/account/sign-out-everywhere', {}, { cookie: sam.cookie })
+		assert.equal(await opens(oldest.cookie), false)
+		const kept = []
+		for (let count = 0; count < 11; count++) kept.push((await passkeySignIn(url, sam.authenticator)).cookie)
+		assert.deepEqual(await Promise.all([kept[0], kept[1], kept[10]].map(opens)), [false, true, true])
+		// Sign out everywhere ends each session of the person, and no session of another person.
+		assert.equal((await postJson(url, '/ledger/api/account/sign-out-everywhere', {}, { cookie: kept[10] })).status, 200)
+		assert.deepEqual(await Promise.all([kept[1], kept[10], checked.cookie].map(opens)), [false, false, true])
+
+		// A code by email signs a person in on a device with no passkey. The answer is the same for an unknown address.
+		const waitForMail = async (address, count) => {
+			for (let attempt = 0; attempt < 50 && mail(address).length < count; attempt++) await delay(100)
+			return mail(address)
+		}
+		const codeOf = (message) => message.body.match(/^([A-Z2-9]{4}-[A-Z2-9]{4})$/m)[1]
+		const ask = (email) => postJson(url, '/ledger/auth/code', { email })
+		const verify = (email, code, ip = '203.0.113.43') => postJson(url, '/ledger/auth/code/verify', { email, code }, { headers: { 'CF-Connecting-IP': ip } })
+		assert.match(await (await fetch(url + '/ledger')).text(), /Email me a code/)
+		const known = await ask('Olivia@example.com')
+		const stranger2 = await ask('nobody@example.com')
+		assert.deepEqual([known.status, await known.json()], [stranger2.status, await stranger2.json()])
+		const [firstMail] = await waitForMail('olivia@example.com', 1)
+		assert.equal(mail('nobody@example.com').length, 0)
+		secrets.push(codeOf(firstMail).replace('-', ''))
+		assert.equal((await verify('olivia@example.com', 'AAAA-AAAA')).status, 401)
+		const byCode = await verify('olivia@example.com', codeOf(firstMail).toLowerCase())
+		assert.equal(byCode.status, 200)
+		const codeCookie = cookieOf(byCode)
+		assert.equal((await account(codeCookie)).passkeyCheck, false)
+		// A session of a code changes no access, and can register a passkey for the new device in its first 10 minutes.
+		assert.equal((await invite(codeCookie, { name: 'Friend', role: 'viewer' })).status, 403)
+		assert.equal((await write('email', { email: 'other@example.com' }, codeCookie)).status, 403)
+		const newDevice = new Authenticator(url)
+		assert.equal((await write('passkeys', { response: newDevice.register(await (await write('passkeys/options', {}, codeCookie)).json()) }, codeCookie)).status, 200)
+		// A code works once, and 5 wrong tries end it.
+		assert.equal((await verify('olivia@example.com', codeOf(firstMail))).status, 401)
+		await ask('olivia@example.com')
+		const [, secondMail] = await waitForMail('olivia@example.com', 2)
+		for (let attempt = 0; attempt < 5; attempt++) assert.equal((await verify('olivia@example.com', 'BBBB-BBBB', '203.0.113.44')).status, 401)
+		assert.equal((await verify('olivia@example.com', codeOf(secondMail), '203.0.113.45')).status, 401)
+		// At most 5 codes go to one address in an hour.
+		for (let count = 3; count <= 5; count++) {
+			await ask('olivia@example.com')
+			assert.equal((await waitForMail('olivia@example.com', count)).length, count)
+		}
+		await ask('olivia@example.com')
+		await delay(500)
+		assert.equal(mail('olivia@example.com').length, 5)
+		// The person sets the address that takes their codes, with a passkey check. Two people do not share one.
+		assert.equal((await write('email', { email: 'ines@example.com' })).status, 409)
+		assert.equal((await write('email', { email: 'not an address' })).status, 400)
+		assert.equal((await (await write('email', { email: 'Olivia.Owner@Example.com' })).json()).person.email, 'olivia.owner@example.com')
+		assert.equal((await (await write('email', { email: null })).json()).person.email, null)
+
+		// Ten failures from one client in 15 minutes stop its sign-in, even with a correct proof.
+		const ip = '203.0.113.7'
+		for (let attemptNumber = 1; attemptNumber <= 10; attemptNumber++) {
+			assert.equal((await setup('wrong-token-' + attemptNumber, 'Olivia Owner', ip)).status, 401, 'attempt ' + attemptNumber)
+		}
+		const limited = await setup(agentToken, 'Olivia Owner', ip)
 		assert.equal(limited.status, 429)
 		const retryAfter = Number(limited.headers.get('retry-after'))
 		assert.ok(retryAfter > 0 && retryAfter <= 900, String(retryAfter))
 		assert.match(await limited.text(), /Too many sign-ins failed\. Try again in 1[45] minutes\./)
-		assert.equal((await signIn(viewToken, ip)).status, 429)
+		assert.equal((await postJson(url, '/ledger/auth/passkey/options', {}, { headers: { 'CF-Connecting-IP': ip } })).status, 429)
 		// A page of another site still cannot sign in, and another client still can.
-		assert.equal((await signIn(viewToken, ip, 'https://example.com')).status, 403)
-		const other = await signIn(viewToken, '198.51.100.4')
-		assert.equal(other.status, 303)
-		sessionTokens.push(other.headers.get('set-cookie').split(';')[0].split('=')[1])
+		assert.equal((await postJson(url, '/ledger/auth/passkey/options', {}, { origin: 'https://example.com', headers: { 'CF-Connecting-IP': ip } })).status, 403)
+		assert.equal(await opens((await passkeySignIn(url, olivia.authenticator, { ip: '198.51.100.4' })).cookie), true)
 		// Once the failures leave the window, the client can sign in again.
 		database.prepare("UPDATE browser_login_failures SET failed_at = '2000-01-01T00:00:00.000Z'").run()
-		assert.equal((await signIn(viewToken, ip)).status, 303)
+		assert.equal(await opens((await passkeySignIn(url, olivia.authenticator, { ip })).cookie), true)
 		assert.equal(database.prepare('SELECT COUNT(*) AS count FROM browser_login_failures').get().count, 0)
 
-		// The tables hold hashes only: no session token, no token of access, and no IP address.
-		const sessions = database.prepare('SELECT * FROM browser_sessions').all()
-		const failures = database.prepare('SELECT * FROM browser_login_failures').all()
-		assert.ok(sessions.length >= sessionTokens.length)
-		const stored = JSON.stringify([sessions, failures])
-		for (const secret of [...sessionTokens, viewToken, agentToken, grant.token, ip, '198.51.100.4', '127.0.0.1']) {
-			assert.equal(stored.includes(secret), false, secret)
+		// The tables hold hashes and public keys only: no session token, no invite code, no sign-in code,
+		// no token of access, and no IP address.
+		const rows = JSON.stringify(['browser_sessions', 'browser_login_failures', 'verifications', 'passkeys', 'people', 'person_grants']
+			.map((table) => database.prepare(`SELECT * FROM ${table}`).all()))
+		for (const secret of [...secrets, agentToken, ip, '198.51.100.4', '203.0.113.41', '127.0.0.1']) {
+			assert.equal(rows.includes(secret), false, secret)
 		}
-		for (const token of sessionTokens) assert.ok(sessions.some(({ token_hash }) => token_hash === hash(token)))
+		for (const token of secrets.slice(0, 2)) assert.ok(database.prepare('SELECT 1 FROM browser_sessions WHERE token_hash = ?').get(hash(token)))
+
+		// The database keeps these records without the Worker.
+		const fails = (sql, expected) => assert.throws(() => database.exec(sql), expected, sql)
+		fails(`UPDATE browser_sessions SET ended_at = NULL WHERE token_hash = '${hash(inesAgain.cookie.split('=')[1])}'`, /browser_session_fixed/)
+		fails(`UPDATE browser_sessions SET passkey_at = '2030-01-01T00:00:00.000Z' WHERE token_hash = '${hash('1'.repeat(64))}'`, /browser_session_fixed/)
+		fails(`INSERT INTO browser_sessions (token_hash, grant_id, person_id, created_at, expires_at, last_seen_at)
+			VALUES ('${'9'.repeat(64)}', 'root', '${ownerAccount.person.id}', '2026-01-01', '2026-01-02', '2026-01-01')`, /browser_session_invalid/)
+		fails("UPDATE people SET name = 'Someone Else'", /person_fixed/)
+		fails('DELETE FROM people', /person_fixed/)
+		fails('DELETE FROM person_grants', /person_grant_fixed/)
+		fails(`INSERT INTO person_grants (grant_id, person_id, linked_at, linked_by) VALUES ('root', '${ownerAccount.person.id}', '2026-01-01', 'root')`, /person_grant_invalid/)
+		fails(`INSERT INTO person_grants (grant_id, person_id, linked_at, linked_by) VALUES ('${access.bookkeeper.grant.id}', '${ownerAccount.person.id}', '2026-01-01', 'root')`, /person_grant_invalid/)
+		fails(`INSERT INTO person_grants (grant_id, person_id, linked_at, linked_by) VALUES ('${access.accountant.grant.id}', '${ownerAccount.person.id}', '2026-01-01', 'root')`, /person_has_grant/)
+		fails('DELETE FROM passkeys', /passkey_fixed/)
+		fails("UPDATE passkeys SET public_key = 'other'", /passkey_fixed/)
+		fails('UPDATE passkeys SET counter = counter - 1 WHERE counter > 0', /passkey_fixed/)
+		fails("UPDATE verifications SET used_at = NULL WHERE type = 'invite' AND used_at IS NOT NULL", /verification_used/)
+		fails("UPDATE verifications SET expires_at = '2099-01-01T00:00:00.000Z' WHERE id = 'expired-invite'", /verification_(?:used|fixed)/)
+		fails("DELETE FROM verifications WHERE type = 'invite'", /verification_fixed/)
 	})
+
 
 	let ledgerFile
 	await t.test('A bank reconciliation accounts for each difference and guards the close', async () => {

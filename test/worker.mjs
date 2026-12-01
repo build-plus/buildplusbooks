@@ -14,7 +14,6 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 // test/ledger.test.mjs does, for the tests of the exports.
 
 export const agentToken = 'test-only-agent-58c9a91059d44c16'
-export const viewToken = 'test-only-view-4dff69c35e914010'
 export const taxKey = Buffer.alloc(32, 51).toString('base64')
 const wrangler = './node_modules/.bin/wrangler'
 const localEnv = { ...process.env, WRANGLER_SEND_METRICS: 'false' }
@@ -67,7 +66,7 @@ export async function startWorker(t, { storage: given, ownerToken = agentToken, 
 		'dev', ...(script ? [script] : []), ...config, '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + ownerToken,
-		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
+		'--var', 'LEDGER_TEST_MAIL:1',
 		...(withTaxKey ? ['--var', 'LEDGER_TAX_KEY:' + taxKey] : []),
 	], { env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] })
 	let logs = ''

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { agentToken, bucketFiles, connect, databaseFile, startWorker, tamperBucket, viewToken } from './worker.mjs'
+import { personSession } from './webauthn.mjs'
+import { agentToken, bucketFiles, connect, databaseFile, startWorker, tamperBucket } from './worker.mjs'
 
 // Document storage: the files that the Books keep in the R2 bucket of the
 // Worker, and the signed URLs that upload and download them. Each test runs
@@ -743,14 +744,13 @@ test('verify_documents and the close show a file that was deleted or changed beh
 
 // --- The browser Ledger --------------------------------------------------------------
 
-test('The browser uploads, links, and downloads with the session of a grant, and the view token downloads nothing', { timeout: 180_000 }, async (t) => {
-	const { url, owner, grant, post } = await books(t)
-	const [viewer, bookkeeper] = [await grant('viewer'), await grant('bookkeeper')]
-	const session = async (token) => {
-		const login = await fetch(url + '/ledger/login', { redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token }) })
-		assert.equal(login.status, 303)
-		const cookie = login.headers.get('set-cookie').split(';')[0]
+test('The browser uploads, links, and downloads with the session of a person, as their grant', { timeout: 180_000 }, async (t) => {
+	const { url, owner, post } = await books(t)
+	// Each person signs in with a passkey, and the session works as their grant.
+	const session = async (name, role) => {
+		const { cookie, grant } = await personSession(url, owner.call, { name, role })
 		return {
+			grant,
 			get: (path) => fetch(url + '/ledger/api/' + path, { headers: { Cookie: cookie } }),
 			post: (path, body, headers = { Origin: url }) => fetch(url + '/ledger/api/' + path, {
 				method: 'POST', headers: { Cookie: cookie, ...headers, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body),
@@ -758,8 +758,8 @@ test('The browser uploads, links, and downloads with the session of a grant, and
 			page: (path) => fetch(url + path, { headers: { Cookie: cookie } }),
 		}
 	}
-	const [shared, reader, writer] = [await session(viewToken), await session(viewer.token), await session(bookkeeper.token)]
-	assert.deepEqual((await (await shared.get('config')).json()).documents, { stored: true, maxUploadBytes: 25 * 1024 * 1024 })
+	const [reader, writer] = [await session('Test viewer', 'viewer'), await session('Test bookkeeper', 'bookkeeper')]
+	assert.deepEqual((await (await reader.get('config')).json()).documents, { stored: true, maxUploadBytes: 25 * 1024 * 1024 })
 	assert.equal((await writer.page('/ledger/documents')).status, 200)
 	// The page of the app allows a request to this origin only, so the upload goes to the Worker.
 	assert.match((await writer.page('/ledger/documents')).headers.get('content-security-policy'), /connect-src 'self'/)
@@ -768,26 +768,28 @@ test('The browser uploads, links, and downloads with the session of a grant, and
 	const entry = await post('2026-03-05', [line('supplies', '4200'), line('cash', '-4200')], { memo: 'Paper' })
 	const receipt = fileOf('image/jpeg', 6000, 8)
 	const meta = { kind: 'receipt', fileName: 'paper.jpg', contentType: 'image/jpeg', size: receipt.length, sha256: sha256(receipt) }
-	assert.equal((await shared.post('uploads', meta)).status, 403)
 	assert.equal((await reader.post('uploads', meta)).status, 403)
-	// A write from another site, or with no Origin, is refused.
+	// A write from another site, or with no Origin, is refused. With no Origin, the browser must say that the page is of this origin.
 	assert.equal((await writer.post('uploads', meta, { Origin: 'https://example.com' })).status, 403)
 	assert.equal((await writer.post('uploads', meta, {})).status, 403)
+	assert.equal((await writer.post('uploads', meta, { 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+	// No session writes nothing.
+	assert.equal((await fetch(url + '/ledger/api/uploads', { method: 'POST', headers: { Origin: url, 'Content-Type': 'application/json' }, body: JSON.stringify(meta) })).status, 401)
 	assert.equal((await writer.post('uploads', { ...meta, contentType: 'text/html' })).status, 400)
 	const asked = await writer.post('uploads', meta)
 	assert.equal(asked.status, 200)
 	const ticket = await asked.json()
 	assert.equal(new URL(ticket.uploadUrl).origin, url)
 	// The uploads of each grant show to each reader of the page while they are on their way.
-	const inFlight = (await (await shared.get('uploads')).json()).uploads
+	const inFlight = (await (await reader.get('uploads')).json()).uploads
 	assert.deepEqual(inFlight.map(({ id, status, requestedBy }) => [id, status, requestedBy.name]), [[ticket.uploadId, 'waiting', 'Test bookkeeper']])
 	const sent = await put(ticket.uploadUrl, receipt)
 	assert.equal(sent.status, 201)
 	const { document } = await sent.json()
-	assert.equal(document.storedBy.id, bookkeeper.id)
+	assert.equal(document.storedBy.id, writer.grant.id)
 
 	// The receipt waits with no link, and the bookkeeper links it.
-	const waiting = await (await shared.get('documents?unlinked=1')).json()
+	const waiting = await (await reader.get('documents?unlinked=1')).json()
 	assert.deepEqual(waiting.documents.map(({ id }) => id), [document.id])
 	const link = { type: 'journal_entry', id: entry.id }
 	assert.equal((await reader.post(`documents/${document.id}/links`, link)).status, 403)
@@ -795,21 +797,20 @@ test('The browser uploads, links, and downloads with the session of a grant, and
 	const linked = await writer.post(`documents/${document.id}/links`, link)
 	assert.equal(linked.status, 200)
 	assert.deepEqual((await linked.json()).links.map(({ label }) => label), ['Entry ' + entry.sequence])
-	assert.deepEqual((await (await shared.get('documents?unlinked=1')).json()).documents, [])
-	// The entry shows its document, to the view token too.
-	const detail = await (await shared.get('entries/' + entry.id)).json()
+	assert.deepEqual((await (await reader.get('documents?unlinked=1')).json()).documents, [])
+	// The entry shows its document.
+	const detail = await (await reader.get('entries/' + entry.id)).json()
 	assert.deepEqual(detail.documents.map(({ id, fileName, link: ref }) => [id, fileName, ref.type]), [[document.id, 'paper.jpg', 'journal_entry']])
 
-	// A viewer gets a download URL with a POST. The view token gets none, and no page holds one.
-	assert.equal((await shared.post(`documents/${document.id}/download`)).status, 403)
+	// A viewer gets a download URL with a POST, and no page holds one.
 	assert.equal((await reader.post(`documents/${document.id}/download`, undefined, {})).status, 403)
 	const download = await reader.post(`documents/${document.id}/download`)
 	assert.equal(download.status, 200)
 	const { downloadUrl } = await download.json()
 	assert.ok(Buffer.from(await (await fetch(downloadUrl)).arrayBuffer()).equals(receipt))
 	assert.equal((await reader.post('documents/doc_none/download')).status, 404)
-	assert.equal(JSON.stringify(await (await shared.get('documents')).json()).includes('signature='), false)
+	assert.equal(JSON.stringify(await (await reader.get('documents')).json()).includes('signature='), false)
 	// The stored exports of the Exports page.
-	assert.deepEqual(await (await shared.get('stored-exports')).json(), { exports: [] })
+	assert.deepEqual(await (await reader.get('stored-exports')).json(), { exports: [] })
 	assert.equal((await owner.call('list_documents')).documents.length, 1)
 })

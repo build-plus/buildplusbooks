@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { crc32, inflateRawSync } from 'node:zlib'
 import { beanCheck, beanCheckCommand } from './beancount.mjs'
-import { agentToken, connect, databaseFile, startWorker, viewToken } from './worker.mjs'
+import { personSession } from './webauthn.mjs'
+import { agentToken, connect, databaseFile, startWorker } from './worker.mjs'
 
 // Each export is read back with a parser of its own here, not with the code
 // that wrote it, and each amount is compared with the live report of the
@@ -351,9 +352,9 @@ test('Each export matches the live reports, and the year-end package follows the
 		assert.match((await invalid.json()).error, /needs from and to/)
 		assert.equal((await fetch(url + '/exports/csv/ledger', { headers: { Authorization: 'Bearer ' + viewer.token } })).status, 400)
 		assert.equal((await fetch(url + '/exports/csv/%E0', { headers: { Authorization: 'Bearer ' + viewer.token } })).status, 400)
-		// The browser downloads with its session. The view token reads as a viewer.
+		// The browser downloads with the session of a person, with the role of their grant.
 		assert.equal((await fetch(url + '/ledger/api/exports/csv/trial-balance?asOf=' + yearEnd)).status, 401)
-		const cookie = await browserSession(url, viewToken)
+		const { cookie } = await personSession(url, owner.call, { name: 'Vera Viewer' })
 		const browser = await fetch(url + '/ledger/api/exports/csv/trial-balance?asOf=' + yearEnd, { headers: { Cookie: cookie } })
 		assert.equal(browser.status, 200)
 		checkTrialBalance(parseCsv(await textOf(browser)), live.trial)
@@ -462,14 +463,14 @@ test('Each export matches the live reports, and the year-end package follows the
 		assert.deepEqual(lower.map(({ name }) => name), ['Ada Contractor', 'Small Supplier'])
 		assert.equal('tax_id' in lower[0], false)
 
-		// A viewer, a bookkeeper, and the view token in the browser get no tax ID, not even its last four characters.
-		const cookie = await browserSession(url, viewToken)
+		// A viewer, a bookkeeper, and a viewer in the browser get no tax ID, not even its last four characters.
+		const { cookie } = await personSession(url, owner.call, { name: 'Tax viewer' })
 		for (const [who, headers] of [
 			['viewer', { Authorization: 'Bearer ' + viewer.token }],
 			['bookkeeper', { Authorization: 'Bearer ' + bookkeeper.token }],
-			['view token', { Cookie: cookie }],
+			['browser viewer', { Cookie: cookie }],
 		]) {
-			const response = who === 'view token'
+			const response = who === 'browser viewer'
 				? await fetch(url + '/ledger/api/exports/year-end?fiscalYear=2026&threshold=60000', { headers })
 				: await fetch(url + '/exports/year-end?fiscalYear=2026&threshold=60000', { headers })
 			assert.equal(response.status, 200, who)
@@ -510,14 +511,6 @@ test('Each export matches the live reports, and the year-end package follows the
 		assert.equal(beanCheck(command, closed.get('year-end-2025/journal.beancount')), '')
 	})
 })
-
-async function browserSession(url, token) {
-	const login = await fetch(url + '/ledger/login', {
-		redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token }),
-	})
-	assert.equal(login.status, 303)
-	return login.headers.get('set-cookie').split(';')[0]
-}
 
 // A ledger of 50,000 lines, written straight to the local D1 database through the same posting
 // triggers as the Worker. The exports stream it in pages and still agree with the reports.
