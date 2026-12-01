@@ -517,3 +517,36 @@ test('Control accounts, close overrides, and dual control limit what one grant d
 	assert.deepEqual(february.checks.filter(({ passed }) => !passed).map(({ check }) => check), ['draft_invoices'])
 	assert.equal(february.checks.find(({ check }) => check === 'manual_entries_reviewed').passed, true)
 })
+
+test('A bank row posted to an offset account names its Contact for the P&L by Contact', async (t) => {
+	const { owner, post, contact } = await books(t)
+	await post('2025-12-31', [line('cash', '100000'), line('capital', '-100000')])
+	const supplier = await contact('Ridge Lumber')
+	const csv = 'Date,Details,Amount,Id\n2026-04-03,Ridge Lumber,-450.00,r-1\n2026-04-04,Ridge Lumber,-90.00,r-2\n2026-04-05,Hardware,-20.00,r-3\n'
+	const mapping = { date: 'Date', description: 'Details', transactionId: 'Id', amount: { kind: 'signed', column: 'Amount' } }
+	const statement = async (row) => (await owner.call('import_bank_csv', { mode: 'post', csv, accountId: 'cash', mapping, rows: [row] })).rows[0]
+
+	// A card or bank charge for job materials shows under its supplier. A row with no Contact stays Unassigned.
+	const charge = await statement({ rowNumber: 2, offsetAccountId: 'materials', contactId: supplier })
+	assert.equal(charge.status, 'posted')
+	assert.equal((await owner.call('get_journal_entry', { entryId: charge.journalEntryId })).contactId, supplier)
+	assert.equal((await statement({ rowNumber: 4, offsetAccountId: 'materials' })).status, 'posted')
+	const april = await owner.call('get_profit_and_loss', { from: '2026-04-01', to: '2026-04-30', groupBy: 'contact' })
+	assert.deepEqual(april.contacts.map(({ contactId, contactName, expenses }) => [contactId, contactName, expenses]), [
+		[supplier, 'Ridge Lumber', '45000'],
+		[null, 'Unassigned', '2000'],
+	])
+	// The same row again posts nothing.
+	assert.equal((await statement({ rowNumber: 2, offsetAccountId: 'materials', contactId: supplier })).status, 'already_posted')
+
+	// A Bill or a matched entry gives the Contact, and an unknown Contact is refused.
+	const draft = await owner.call('save_bill', { contactId: supplier, number: 'RL-7', billDate: '2026-04-01', lines: [{ description: 'Studs', unitPrice: '9000', accountId: 'materials' }] })
+	const bill = await owner.call('approve_bill', { billId: draft.id })
+	const withBill = await statement({ rowNumber: 3, billId: bill.id, contactId: supplier })
+	assert.deepEqual([withBill.status, withBill.error], ['needs_review', 'A row with an Invoice or a Bill takes the Contact of the document. Leave out contactId.'])
+	const matched = await statement({ rowNumber: 3, matchJournalLineId: 'any-line', contactId: supplier })
+	assert.match(matched.error, /keeps the Contact of the Journal Entry that it matches/)
+	const unknown = await statement({ rowNumber: 3, offsetAccountId: 'materials', contactId: 'no-such-contact' })
+	assert.deepEqual([unknown.status, unknown.error], ['needs_review', 'Contact does not exist'])
+	assert.equal((await statement({ rowNumber: 3, billId: bill.id })).status, 'posted')
+})

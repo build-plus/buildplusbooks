@@ -11,6 +11,7 @@
 - The sidebar lists Documents, Exports, Scenarios, and Settings apart from the records. Settings, Documents, and Exports show one part at a time in tabs, and each tab has an address, such as `/ledger/settings/access`.
 - A long page, such as Settings, no longer scrolls the window past the sidebar.
 - The **Deploy to Cloudflare** button is retired. Deploy from a clone with `npm run deploy:book`. `package.json` no longer lists `cloudflare.bindings`.
+- A bank CSV row posted to an offset account can name its Contact in `contactId`, so card and bank charges show under their supplier in the P&L grouped by Contact.
 
 ### Upgrade from 0.4.0
 

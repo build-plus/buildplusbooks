@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntry, postJournalEntrySchema, replaceJournalEntry } from './core'
 import { currentActor, hasRole } from './actor'
 import { getBillPayable } from './bills'
-import { getInvoiceReceivable } from './documents'
+import { findPrivateContact, getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
@@ -33,6 +33,8 @@ export const importBankCsvSchema = z.object({
 		offsetAccountId: label.optional(),
 		invoiceId: label.optional(),
 		billId: label.optional(),
+		/** The Contact of a row posted to an offset account. An Invoice or a Bill gives its own Contact. */
+		contactId: label.optional(),
 		coding: z.record(label, label).optional(),
 		postingDate: z.iso.date().optional(),
 		acceptPossibleDuplicate: z.boolean().optional(),
@@ -407,6 +409,9 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 				if (selection.invoiceId || selection.billId || selection.offsetAccountId || previous) {
 					throw new LedgerError('Choose an existing Journal Line or a new posting.')
 				}
+				if (selection.contactId) {
+					throw new LedgerError('A matched row keeps the Contact of the Journal Entry that it matches. Leave out contactId.')
+				}
 				const match = row.candidates.find((candidate) =>
 					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
 				if (!match) throw new LedgerError('Preview again and choose a current match.')
@@ -428,6 +433,10 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			if ([selection.invoiceId, selection.billId, selection.offsetAccountId].filter(Boolean).length > 1) {
 				throw new LedgerError('Choose one of an Invoice, a Bill, or an offset account.')
 			}
+			if (selection.contactId && (selection.invoiceId || selection.billId)) {
+				throw new LedgerError('A row with an Invoice or a Bill takes the Contact of the document. Leave out contactId.')
+			}
+			if (selection.contactId) await findPrivateContact(db, selection.contactId)
 
 			const amount = BigInt(row.amount)
 			if (selection.invoiceId && amount < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
@@ -473,7 +482,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 				memo: row.description,
 				idempotencyKey: 'bank-csv:' + row.sourceKey,
 				source: { type: 'bank_csv', id: row.sourceKey },
-				contactId: receipt?.contactId ?? payment?.contactId,
+				contactId: receipt?.contactId ?? payment?.contactId ?? selection.contactId,
 				lines: [
 					{ accountId: input.accountId, amount: row.amount, coding: selection.coding },
 					{ accountId: offsetAccountId, amount: String(excess - amount), coding: selection.coding, source: document },

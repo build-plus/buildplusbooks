@@ -235,7 +235,7 @@ them.
 | Parameters | Result |
 | --- | --- |
 | `groupBy: "dimension"`, `dimensionId` | A column for each value of the dimension and an Uncoded column for lines with no value. |
-| `groupBy: "contact"` | A row in `contacts` for each Contact of the entries and an Unassigned row for entries with no Contact. Read revenue by customer and expenses by supplier from these rows. Invoices, Bills, and their payments and credits name their Contact. Give `contactId` to `post_journal_entry` for other entries. |
+| `groupBy: "contact"` | A row in `contacts` for each Contact of the entries and an Unassigned row for entries with no Contact. Read revenue by customer and expenses by supplier from these rows. Invoices, Bills, and their payments and credits name their Contact. Give `contactId` to `post_journal_entry`, or to a bank CSV row posted to an offset account, for other entries. |
 | `compareWith: [{from,to}, …]`, `difference` | A column for the `from`–`to` period and one for each compared period. `difference` adds, for each compared period, the `from`–`to` period minus that period. |
 | `coding: {dimension: [values]}` | Only the lines with one of the values in each named dimension. `null` in the list selects lines with no value. Combines with each view. |
 | `codingAsOf` | The coding as it was at a time instead of the current coding. A date means the end of that day in the time zone of the Books. |
@@ -436,7 +436,7 @@ options file. Use one action per row.
 
 | Action | Row fields |
 | --- | --- |
-| Post a new transaction | `rowNumber` and one of `offsetAccountId`, `invoiceId`, or `billId` |
+| Post a new transaction | `rowNumber` and one of `offsetAccountId`, `invoiceId`, or `billId`. With `offsetAccountId`, add `contactId` to name the customer or supplier. |
 | Link the other side of a transfer | `rowNumber` and the suggested `matchJournalLineId` |
 | Correct a changed bank ID | `rowNumber`, the current `replaceJournalEntryId`, and the intended account, Invoice, or Bill |
 
