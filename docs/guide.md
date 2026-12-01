@@ -317,8 +317,19 @@ credit it to `moneyOut`.
 
 Use ISO dates by default.
 Set `dateFormat` in the mapping to `mdy` or `dmy` for month-first or day-first
-dates. A file holds at most 1,000 transactions and 150,000 characters. One tool call posts at most five rows. The CLI sends the
-rows in groups of five.
+dates. One tool call reads at most 1,000 transactions and 150,000 characters
+of CSV, and posts at most five rows. The CLI sends the rows in groups of five.
+
+The CLI splits a larger file into parts. Each part has the header line and
+the exact text of its rows. Identical rows stay in one part, so each row has
+the same occurrence number as in the whole file. Rows with the same bank ID,
+and rows with the same date, amount, and description, also stay together.
+The split is the same on each run, so a run again posts nothing twice. Row
+numbers in the options and the output are rows of the whole file. For a split
+file, the output lists `chunks`, each with its `fingerprint`, `firstRow`, and
+`lastRow`, in place of `fingerprint`. If rows that stay together do not fit in
+one part, the CLI stops. Download a shorter period. Without the CLI, send
+files within the limits.
 
 ```json
 {
@@ -407,7 +418,13 @@ the whole difference. Reconcile each statement after you import its rows.
    `npm run reconcile -- statement.csv options.json`, where the options file
    has `accountId`, `through` (the statement date), and the `mapping` of the
    import. The CLI calls `reconcile_account` with the file as
-   `statementFile`, and the file stays out of the chat. Without a file, call
+   `statementFile`, and the file stays out of the chat. For a file too large
+   for one call, the CLI sends only the rows dated in the statement period:
+   after the previous reconciliation, or from the `periodStart` of the first
+   statement, through `through`. `statementFile.rowsSent` gives the dates and
+   the count. Row numbers in the result are rows of the whole file. If the
+   rows of the period are still too many, reconcile through an earlier
+   statement date first. Without a file, call
    `reconcile_account({accountId, through})`. It writes nothing. It returns
    `ledgerBalance`, `statementBalance`, and `difference` (the statement
    balance less the ledger balance), and `differenceExplained`, whose parts
