@@ -86,3 +86,30 @@ the changes of each record.
 
 The log records writes, not reads. It is not hash-chained or signed: an
 operator with direct access to the D1 database can drop the triggers.
+
+## Seals of the Journal
+
+The triggers stop a change to a posted entry through the Worker and through
+plain SQL. They do not stop a person with direct access to the D1 database
+who drops a trigger first. A seal makes that change visible.
+`seal_journal` stores a SHA-256 hash of the entries posted after the latest
+seal, in the order of their entry numbers, chained to the hash of the seal
+before. `verify_journal` computes each seal again and names each run that
+differs: a changed, removed, or added entry gives another hash.
+[Seals](../../src/seal.ts)
+[Seal table](../../migrations/0013_journal_seals.sql)
+
+A seal holds what is fixed at a posting: the number, ID, dates, memo, source,
+Contact, and reversal link of the entry, its grant and time, and each line
+with its account, amount, and source. Coding is not in it, since coding can
+change and each change has its own record.
+
+The database keeps a seal as it keeps a posted entry, with triggers. A person
+who rewrites an entry and its seal needs a copy of the hash to go unnoticed
+too, so the owner keeps the hash outside the Books: the result of
+`seal_journal`, and `journalSeal` in the manifest of each year-end package.
+An agent seals after each period close and before a year-end package.
+
+A seal is evidence, not prevention. It does not cover the entries after the
+latest seal, the change log, the close records, or the documents. It is not
+signed: it shows that the Journal changed, not who changed it.

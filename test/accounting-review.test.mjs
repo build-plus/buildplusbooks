@@ -362,3 +362,44 @@ test('The customer credit account changes only when no customer holds a credit i
 	const config = await owner.call('configure_books', { customerCreditAccountId: 'deferred-revenue' })
 	assert.equal(config.books.customerCreditAccountId, 'deferred-revenue')
 })
+
+test('A seal shows a change to a posted entry that went around the Worker', async (t) => {
+	const { storage, owner, post } = await books(t)
+	assert.deepEqual(await owner.call('seal_journal', {}), { sealed: false, seal: null, sealedThrough: 0, lastEntryNumber: 0, unsealedEntries: 0 })
+	await post('2026-01-05', [line('cash', '100000'), line('capital', '-100000')])
+	const sale = await post('2026-01-10', [line('cash', '5000'), line('sales', '-5000')], { memo: 'Cash sale' })
+	const first = await owner.call('seal_journal', { note: 'January' })
+	assert.deepEqual([first.sealed, first.seal.fromSequence, first.seal.throughSequence, first.unsealedEntries], [true, 1, 2, 0])
+	assert.match(first.seal.hash, /^[0-9a-f]{64}$/)
+	// A second call with nothing new writes nothing.
+	assert.deepEqual([(await owner.call('seal_journal', {})).sealed, (await owner.call('verify_journal')).seals], [false, 1])
+	await post('2026-02-01', [line('rent', '2000'), line('cash', '-2000')])
+	assert.equal((await owner.call('verify_journal')).unsealedEntries, 1)
+	const second = await owner.call('seal_journal', {})
+	assert.deepEqual([second.seal.fromSequence, second.seal.throughSequence, second.seal.previousHash], [3, 3, first.seal.hash])
+	// A change of coding leaves the seal, since coding is not part of it.
+	const fine = await owner.call('verify_journal')
+	assert.deepEqual([fine.verified, fine.seals, fine.sealedThrough, fine.failures], [true, 2, 3, []])
+	const { manifest } = await owner.call('export_year_end_package', { fiscalYear: 2026, threshold: '0' })
+	assert.deepEqual([manifest.journalSeal.sealedThrough, manifest.journalSeal.hash], [3, second.seal.hash])
+
+	// The database keeps a seal as it is.
+	const { DatabaseSync } = await import('node:sqlite')
+	const { databaseFile } = await import('./worker.mjs')
+	const database = new DatabaseSync(await databaseFile(storage), { timeout: 10_000 })
+	t.after(() => database.close())
+	assert.throws(() => database.exec("UPDATE journal_seals SET hash = hash"), /journal_seal_fixed/)
+	assert.throws(() => database.exec('DELETE FROM journal_seals'), /journal_seal_fixed/)
+	assert.throws(() => database.exec(`INSERT INTO journal_seals (from_sequence, through_sequence, previous_hash, hash, sealed_at, sealed_by)
+		VALUES (5, 5, NULL, '${'0'.repeat(64)}', '2026-03-01T00:00:00.000Z', 'root')`), /journal_seal_not_latest/)
+	// A person with direct access drops a trigger and changes the amount of the sale. The Journal still balances.
+	database.exec(`
+		DROP TRIGGER journal_line_keep_update;
+		UPDATE journal_lines SET amount = amount * 2 WHERE entry_id = '${sale.id}';
+	`)
+	assert.equal((await owner.call('get_profit_and_loss', { from: '2026-01-01', to: '2026-01-31' })).revenue, '10000')
+	const changed = await owner.call('verify_journal')
+	assert.equal(changed.verified, false)
+	assert.deepEqual(changed.failures.map(({ fromSequence, throughSequence, reason }) => [fromSequence, throughSequence, reason]),
+		[[1, 2, 'An entry of the run differs from the entry that was sealed.']])
+})

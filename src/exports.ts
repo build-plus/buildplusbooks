@@ -20,6 +20,7 @@ import {
 } from './core'
 import { contactDetails, decryptTaxIdentifier, type TaxKeys } from './documents'
 import { getReceivablesAging } from './receivables'
+import { latestSeal } from './seal'
 import { CountingSink, type ExportSink, type FileWriter } from './zip'
 
 /**
@@ -887,6 +888,7 @@ export async function yearEndPackage(
 	const count = await lineCount(db, from, to, through)
 	checkSize(count.lines, `Fiscal year ${input.fiscalYear}`)
 	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold) })
+	const seal = await latestSeal(db)
 	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
 	const today = dayIn(books.timeZone)
 	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
@@ -1025,6 +1027,8 @@ export async function yearEndPackage(
 		generatedAt,
 		generatedBy: { name: context.actor.name, role: context.actor.role },
 		throughEntryNumber: through,
+		// The latest seal of the Journal. A copy of its hash outside the Books shows a later change of a sealed entry.
+		journalSeal: seal && { sealedThrough: seal.throughSequence, hash: seal.hash, sealedAt: seal.sealedAt },
 		basis,
 		amounts: `CSV files use decimals with ${scale} places. This manifest and close-status.json use integer strings in minor units.`,
 		contactsPaid: {
@@ -1082,6 +1086,7 @@ function readme(manifest: {
 	books: { name: string; currency: string }; fiscalYear: { year: number; from: string; to: string; ended: boolean; closed: boolean; closedThrough: string | null }
 	generatedAt: string; generatedBy: { name: string; role: string }; throughEntryNumber: number
 	contactsPaid: { threshold: string; contacts: number; taxIds: string }; checks: Check[]
+	journalSeal: { sealedThrough: number; hash: string } | null
 }, files: { name: string; description: string }[], money: (amount: string) => string) {
 	const { books, fiscalYear } = manifest
 	const status = fiscalYear.closed
@@ -1119,6 +1124,9 @@ function readme(manifest: {
 		manifest.contactsPaid.taxIds === 'included'
 			? '- contacts-paid.csv holds full tax identification numbers. Keep this package as private as a tax return.'
 			: '- Tax identification numbers are left out. An owner or an accountant gets them in the package.',
+		manifest.journalSeal
+			? `- The Journal is sealed through entry ${manifest.journalSeal.sealedThrough} with the hash ${manifest.journalSeal.hash}. verify_journal compares the entries with it.`
+			: '- The Journal has no seal. seal_journal stores a hash of the entries, so a later change shows.',
 		'- journal.beancount checks with bean-check (https://beancount.github.io). Its balance assertions are the reports in this package.',
 		'',
 	].join('\r\n')

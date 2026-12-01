@@ -180,6 +180,9 @@ with its key. Their last four characters still show.
   `reopen_reconciliation`, `list_reconciliations`. See
   [Reconcile a bank account](#reconcile-a-bank-account).
 - Close: `get_close_status`, `close_period`, `reopen_period`.
+- Seals: `seal_journal` stores a hash of the entries posted after the latest
+  seal, and `verify_journal` checks each seal against the entries. See
+  [Seals of the Journal](./decisions/access-and-attribution.md#seals-of-the-journal).
 - Changes: `list_changes` reads who changed a Contact, an Invoice, a Bill, the
   settings and chart, or a scenario, when, and the old and new values. Filter
   by record, grant, and UTC dates. `get_contact`, `get_invoice`, and

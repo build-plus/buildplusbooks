@@ -114,7 +114,8 @@ version.
 public pages.
 
 - **Auditable.** The ledger database is auditable. Every entry and every
-  change records who made it and when. A change to a Contact, a draft, or the
+  change records who made it and when. A seal of the Journal shows a later
+  change to a posted entry. A change to a Contact, a draft, or the
   settings also records what changed.
 - **Shareable.** Your staff and your accountant each get their own access,
   with a role that fits.
