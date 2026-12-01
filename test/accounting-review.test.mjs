@@ -695,3 +695,54 @@ test('configure_books removes an account that nothing uses and refuses one in us
 		db.close()
 	}
 })
+
+test('A statement rule follows a row that links a reclass line back to the entry that the reclass corrects', async (t) => {
+	const { owner, key, post } = await books(t)
+	await owner.call('configure_books', { accounts: [account('savings', 'Savings', 'asset', 'debit')] })
+	await post('2025-12-31', [line('cash', '500000'), line('capital', '-500000')])
+	const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+	const statement = async (accountId, csv, row) => (await owner.call('import_bank_csv', { mode: 'post', csv, accountId, mapping, rows: [row] })).rows[0]
+	const matchOf = async (accountId, csv) => (await owner.call('import_bank_csv', { mode: 'preview', csv, accountId, mapping })).rows[0]
+		.candidates.find(({ kind }) => kind === 'match').journalLineId
+
+	// A transfer to savings first posts to Materials, and a reclass as a whole moves it to Savings.
+	const checkingCsv = 'Date,Details,Amount\n2026-03-02,Transfer to Savings,-100.00\n'
+	const wrong = await statement('cash', checkingCsv, { rowNumber: 2, offsetAccountId: 'materials' })
+	await post('2026-03-03', [line('materials', '-10000'), line('savings', '10000')], { source: { type: 'reclass', id: wrong.journalEntryId } })
+	// The savings statement matches the Savings line of the reclass.
+	const savingsCsv = 'Date,Details,Amount\n2026-03-03,Transfer from Checking,100.00\n'
+	assert.equal((await statement('savings', savingsCsv, { rowNumber: 2, matchJournalLineId: await matchOf('savings', savingsCsv) })).status, 'matched')
+
+	// The other side of each row is the net of the first entry and its reclass.
+	const rule = (accountId, allowedAccountIds) => ({ kind: 'statement_rule', accountId, match: { descriptionIncludes: ['Transfer'] }, allowedAccountIds, minRows: 1 })
+	await owner.call('upsert_accounting_scenario', {
+		id: 'transfers', title: 'Transfers between checking and savings', expectedRevision: 0,
+		checks: [rule('savings', ['cash']), rule('cash', ['savings'])],
+	})
+	const run = async () => (await owner.call('run_accounting_scenario', { id: 'transfers' })).results
+	assert.deepEqual((await run()).map(({ passed, actual }) => [passed, actual.rows, actual.violations]), [[true, 1, 0], [true, 1, 0]])
+
+	// A reclass that names the first entry on its lines only, with a line of another cost.
+	const secondCsv = 'Date,Details,Amount\n2026-03-09,Transfer to Savings,-40.00\n'
+	// The rule of checking allows only Savings, so the owner accepts the mismatch until the reclass.
+	const second = await statement('cash', secondCsv, { rowNumber: 2, offsetAccountId: 'materials', acceptScenarioMismatch: 'transfers' })
+	assert.equal(second.status, 'posted')
+	const moved = { type: 'reclass', id: second.journalEntryId }
+	await owner.call('post_journal_entry', {
+		postingDate: '2026-03-10', idempotencyKey: key(), lines: [
+			{ ...line('materials', '-4000'), source: moved }, { ...line('savings', '4000'), source: moved },
+			line('rent', '700'), line('materials', '-700'),
+		],
+	})
+	const secondSavings = 'Date,Details,Amount\n2026-03-10,Transfer from Checking,40.00\n'
+	assert.equal((await statement('savings', secondSavings, { rowNumber: 2, matchJournalLineId: await matchOf('savings', secondSavings) })).status, 'matched')
+	assert.deepEqual((await run()).map(({ passed, actual }) => [passed, actual.rows, actual.violations]), [[true, 2, 0], [true, 2, 0]])
+
+	// A reversal of the first reclass takes its checking row back to Materials, and the savings row of the reclass leaves the rule.
+	const [firstReclass] = (await owner.call('get_journal_entry', { entryId: wrong.journalEntryId })).reclassedBy
+	await owner.call('reverse_journal_entry', { entryId: firstReclass.id, postingDate: '2026-03-31', idempotencyKey: key() })
+	const [savingsRule, checkingRule] = await run()
+	assert.deepEqual([savingsRule.passed, savingsRule.actual.rows], [true, 1])
+	assert.deepEqual([checkingRule.passed, checkingRule.actual.violations], [false, 1])
+	assert.deepEqual(checkingRule.actual.violatingRows[0].counterparts, [{ accountId: 'materials', amount: '10000' }])
+})

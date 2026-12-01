@@ -1022,7 +1022,10 @@ statement row linked to a line of `accountId` whose description has one of
 `match.descriptionIncludes`. The match ignores the case of the letters A to
 Z and uses no patterns. `match.from` and `match.to` limit the bank dates. The
 other side of a row is each other line of its Journal Entry, plus the lines of
-each entry that names that entry with the source `reclass`. Each account with
+each entry that names that entry with the source `reclass`. A row that
+links a line of such a corrective entry, such as the savings side of a
+transfer that a reclass moved to the savings account, reads the entry that it
+corrects and each of its corrections the same way. Each account with
 a net amount must be in `allowedAccountIds`. The rule covers rows that are
 imported later, so it fails on the day an import sends a matching row to
 another account. A failed rule lists each row that breaks it, at most 50, with

@@ -246,7 +246,11 @@ export function ruleCovers({ match }: StatementRule, row: { bankDate: string; de
 /**
  * The statement rows of the rule and the ones that break it. A row counts
  * while its entry stands: a row that a later row replaced, a row recorded as
- * a duplicate, and a row whose entry is reversed are out. The other side of a
+ * a duplicate, and a row whose entry is reversed are out. A row that links a
+ * line of a reclass, such as the second bank account of a transfer that a
+ * reclass moved there, starts at the entry that the reclass corrects, so its
+ * other side is the net of that entry and its corrections, as for a row of
+ * the entry itself. The other side of a
  * row is each other line of its entry, plus the lines of each entry that
  * names that entry with the source `reclass`, and of the reversal of such an
  * entry. An entry that names it only on lines adds those lines and no other,
@@ -267,11 +271,28 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
 					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)
 		),
+		-- The entry that a row corrects when the row links a line of a reclass: the line names it, and so on back
+		-- through each entry that is a reclass as a whole. A row of an entry that corrects nothing starts at that entry.
+		origin(row_id, entry_id) AS (
+			SELECT matched.id, COALESCE((
+				SELECT corrected.id FROM journal_lines AS line JOIN journal_entries AS corrected
+					ON corrected.id = line.source_id AND corrected.posted = 1
+				WHERE line.id = matched.journal_line_id AND line.source_type = 'reclass'
+			), matched.journal_entry_id) FROM matched
+			UNION
+			SELECT origin.row_id, corrected.id FROM origin
+			JOIN journal_entries AS entry ON entry.id = origin.entry_id AND entry.source_type = 'reclass'
+			JOIN journal_entries AS corrected ON corrected.id = entry.source_id AND corrected.posted = 1
+		),
 		-- named is null for an entry whose each line counts, and the corrected entry for one that names it only on lines.
 		-- D1 keeps no planner statistics. CROSS JOIN looks up each step from the chain by the source index, and the
 		-- unary + keeps the planner off the unique index of reverses_entry_id, where IS NULL matches almost every entry.
 		chain(row_id, entry_id, named) AS (
-			SELECT id, journal_entry_id, NULL FROM matched
+			SELECT row_id, entry_id, NULL FROM origin AS start WHERE NOT EXISTS (
+				SELECT 1 FROM journal_entries AS entry JOIN journal_entries AS corrected
+					ON corrected.id = entry.source_id AND corrected.posted = 1
+				WHERE entry.id = start.entry_id AND entry.source_type = 'reclass'
+			)
 			UNION
 			SELECT chain.row_id, reclass.id, NULL FROM chain CROSS JOIN journal_entries AS reclass
 				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
