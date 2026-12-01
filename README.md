@@ -134,8 +134,8 @@ public pages.
 
 ## Roadmap
 
-- **Document storage and extraction.** Keep source files beside the entries
-  they support.
+- **Document extraction.** Extract structured details from stored receipts,
+  bills, and statement PDFs. (Document storage in R2 is already built.)
 - **Partner integrations.** Banking feeds and document processing.
 - **Extensions.** Public or private. Your agent writes one once and runs it
   many times.

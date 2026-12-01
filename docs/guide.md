@@ -176,13 +176,13 @@ copy.
 
 ## Agent tools
 
-- Access: `get_my_access`, `list_access`, `grant_access`, `revoke_access`.
+- Access: `get_my_access`, `list_access`, `invite_person`, `change_role`, `grant_access`, `revoke_access`.
 - Settings: `get_books_config({view: "summary"})` for settings and close
   status. The default full view also gives the chart and coding.
   `configure_books` sets up and updates the Books.
-- Journal: `post_journal_entry`, `reverse_journal_entry`, `recode_journal_entry`, `list_journal_entries`,
+- Journal: `post_journal_entry`, `reverse_journal_entry`, `review_journal_entries`, `recode_journal_entry`, `list_journal_entries`,
   `get_journal_entry`.
-- Contacts: `save_contact`, `get_contact`, `list_contacts`. A Contact is a customer or a
+- Contacts: `save_contact`, `get_contact`, `list_contacts`, `reencrypt_tax_ids`. A Contact is a customer or a
   supplier. A save replaces the contact details. The Worker encrypts a tax
   registration number and shows its last four characters. No tool returns the
   full number. The year-end package holds it for an owner or an accountant.
@@ -276,9 +276,10 @@ entries, dates, or amounts that a report includes.
 The plain P&L, and each period of `compareWith`, gives the steps of a
 multi-step statement from the section of each account: `operatingRevenue`,
 `costOfSales`, `grossProfit`, `operatingExpenses`, `operatingIncome`,
-`otherIncome`, and `otherExpenses`. The Balance Sheet gives `cash`,
-`currentAssets`, `noncurrentAssets`, `currentLiabilities`, and
-`noncurrentLiabilities`. Each account row shows its `section`.
+`otherIncome`, and `otherExpenses`. The Balance Sheet, and each date of
+`compareWith`, gives `cash`, `currentAssets`, `noncurrentAssets`,
+`currentLiabilities`, and `noncurrentLiabilities`. Each account row shows its
+`section`.
 
 `get_cash_flow` is the statement of cash flows of a date range by the
 indirect method, on the accrual basis. It starts from the net profit, lists
@@ -733,13 +734,17 @@ the Journal. The download address from the tool names the basis of its
 manifest.
 
 `threshold` is in minor units: `"200000"` lists Contacts paid 2,000.00 or
-more. A payment is a credit to an Asset account on an entry that names the
-Contact, such as a Bill payment or an expense paid from the bank. The issue
-or approval of an Invoice or a Bill, and the receivable accounts, are not
-payments. A card payment credits a Liability, so it is left out, as card
-payments are reported on Form 1099-K. Money back from the Contact shows in
-its own column and does not lower the amount paid. Review each Contact
-before you file.
+more. A payment is a credit to a cash account (`section: "cash"`, or any
+non-receivable debit-normal Asset account if the chart has no cash section) on
+an entry that names the Contact, such as a Bill payment or an expense paid from
+the bank. The issue or approval of an Invoice or a Bill, receivable accounts,
+reversal entries, and entries reversed within the same fiscal year are
+excluded. A card payment credits a Liability, so it is left out, as card
+payments are reported on Form 1099-K. Money back from the Contact shows in its
+own column and does not lower the amount paid. For non-calendar fiscal years
+(`fiscalYearStartMonth` other than `1`), `manifest.json` and `README.txt` warn
+that `contacts-paid.csv` covers the fiscal year while Form 1099 reporting under
+IRC §6041 is strictly calendar-year. Review each Contact before you file.
 
 For an owner or an accountant, `contacts-paid.csv` holds the full tax
 identification number of each Contact, decrypted as the file is written, and
@@ -818,8 +823,10 @@ The test exports 50,000 lines in each run. On a laptop with local D1, the
 Journal CSV of 50,000 lines takes about 0.5 seconds and the package about 1
 second. At 250,000 lines they take about 3.5 and 6 seconds, and the package
 is a 5.6 MB zip of 48 MB of text. The Workers Paid plan allows 30 seconds of
-CPU time by default. The Workers Free plan allows 10 ms of CPU time and 50
-D1 queries per request, so only small exports finish there.
+CPU time by default. The Workers Free plan allows 10 ms of CPU time and 50 D1
+queries per request, so routine imports and small exports (including cash-basis
+year-end packages) fit within the query limit, while larger exports need the
+Workers Paid plan for CPU time and streaming pages.
 [Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
 [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
 
@@ -1198,16 +1205,16 @@ an owner, has the people and agents of the Books. See
 [Sign in to the browser](#sign-in-to-the-browser).
 
 The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
-browser session, and downloads exports from `/ledger/api/exports`. Its writes
-are `POST /ledger/api/settings`, which takes only `postedCoding` and a session
-of a grant with the role accountant or owner, the sign-in and access routes
-under `/ledger/api/account` and `/ledger/api/access`, and the routes of the
-Documents page: a POST under `/ledger/api/uploads` and
+browser session, and downloads exports from `/ledger/api/exports`. Its writes are `POST /ledger/api/settings` (`postedCoding`, accountant or
+owner), `POST /ledger/api/mail` and `POST /ledger/api/mail/test` (owner),
+the sign-in and access routes under `/ledger/api/account` and
+`/ledger/api/access`, `POST /ledger/api/scenario-checks` (viewer or higher),
+and the routes of the Documents page: a POST under `/ledger/api/uploads` and
 `/ledger/api/documents` asks for an upload, a download URL, or a link. Each
 write takes a JSON body and runs as the grant of the session. The file of an
 upload goes to the signed URL, not to these routes. The page CSP allows scripts
-from the Worker only, and connections to the Worker and to the GitHub API for
-the version notice.
+from the Worker only, and connections to the Worker, to the GitHub API for
+the version notice, and to `buildplusbooks.com` for feedback.
 
 ## Sign in to the browser
 

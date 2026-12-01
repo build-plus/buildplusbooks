@@ -56,10 +56,9 @@ the one before it, which still checks the URLs it signed.
 A signed URL works for anyone who holds it until it expires. That is the
 trade for a link that `curl` and a browser open with no header. An upload URL
 lasts 15 minutes and takes one upload. A download URL lasts 5 minutes and
-opens one document: the download must start in that time, not end. The view
-token gets no download URL, because a statement shows account numbers and a
-shared link should not. No row records each download URL: a URL can be
-passed on, so a row would say who asked, not who read.
+opens one document: the download must start in that time, not end. No row
+records each download URL: a URL can be passed on, so a row would say who
+asked, not who read.
 
 ## A file never passes through a tool call
 
@@ -126,8 +125,8 @@ The `DOCUMENTS` binding is optional in the code. Without it, imports,
 reconciliations, and exports work as before, and the document tools say that
 storage is off. So a deployment from before this decision keeps working
 until its owner adds the bucket, and an account where R2 is not turned on
-can still run the Books. `wrangler.jsonc` names the bucket, so the Deploy
-button makes it, and `deploy:book` makes `ledger-<slug>-documents`.
+can still run the Books. `wrangler.jsonc` names the bucket, and `deploy:book`
+makes `ledger-<slug>-documents`.
 
 ## Not here
 
