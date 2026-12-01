@@ -311,8 +311,12 @@ export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: E
 			}
 			const session = await sessionStatements(db, { grantId: invite.grantId, personId, passkey: false, replaces: sessionToken(request, url) })
 			try {
-				await db.batch([useVerification(db, row.id), useVerification(db, invite.id), ...await personStatements(db, invite, name), ...session.statements])
+				await db.batch([useVerification(db, row.id), useVerification(db, invite.id), ...await personStatements(db, invite, name, { requireEmail: true }), ...session.statements])
 			} catch (error) {
+				if (error instanceof LedgerError) return jsonError(error.message, error.status)
+				if (error instanceof Error && /UNIQUE constraint failed:.*people\.email/i.test(error.message)) {
+					return jsonError('This email address already belongs to another person of these Books. Register a passkey instead, or ask the owner for a new invite.', 409)
+				}
 				if (alreadyDone(error)) return jsonError('This invite link was already used. Sign in with a code by email.', 409)
 				throw error
 			}

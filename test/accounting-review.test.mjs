@@ -973,3 +973,62 @@ test('Statement of cash flows reclassifies asset disposal gains, losses, and der
 	assert.equal(cfApril.financing.total, '40000')
 	assert.equal(cfApril.netChange, '40000')
 })
+
+test('Expired invites remain visible and renewable, and email-only invite join rejects a taken email', async (t) => {
+	const { url, storage, owner } = await books(t)
+	// Insert an expired unopened invite directly into local D1.
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	const expiredGrantId = 'expired-grant-1'
+	try {
+		db.prepare(`INSERT INTO access_grants (id, kind, name, role, token_hash, granted_by, granted_at) VALUES (?, 'person', 'Expired Invite User', 'bookkeeper', '1111111111111111111111111111111111111111111111111111111111111111', 'root', '2020-01-01T00:00:00.000Z')`).run(expiredGrantId)
+		db.prepare(`INSERT INTO verifications (id, type, target, code_hash, grant_id, email, created_at, created_by, expires_at) VALUES ('expired-ver-1', 'invite', ?, '2222222222222222222222222222222222222222222222222222222222222222', ?, 'expired@example.com', '2020-01-01T00:00:00.000Z', 'root', '2020-01-08T00:00:00.000Z')`).run('grant:' + expiredGrantId, expiredGrantId)
+	} finally {
+		db.close()
+	}
+
+	const listed = await owner.call('list_access')
+	const expiredInvite = listed.invites.find((inv) => inv.grantId === expiredGrantId)
+	assert.ok(expiredInvite, 'Expired unopened invite should stay in list_access().invites')
+	assert.equal(expiredInvite.expired, true)
+	assert.equal(expiredInvite.email, 'expired@example.com')
+
+	// change_role succeeds atomically on the expired invite and issues a fresh link.
+	const replaced = await owner.call('change_role', { grantId: expiredGrantId, role: 'accountant' })
+	assert.equal(replaced.grant.role, 'accountant')
+	assert.ok(replaced.invite?.link)
+	const after = await owner.call('list_access')
+	assert.ok(after.grants.find((g) => g.id === expiredGrantId)?.revokedAt)
+	const freshInvite = after.invites.find((inv) => inv.grantId === replaced.grant.id)
+	assert.equal(freshInvite?.expired, false)
+
+	// Email-only join race: send invite code, then another person claims the same email before verify.
+	const joinCode = replaced.invite.link.split('/').pop()
+	const sendCode = await fetch(url + '/ledger/auth/invite/code', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', Origin: url },
+		body: JSON.stringify({ code: joinCode, name: 'Expired Invite User' }),
+	})
+	assert.equal(sendCode.status, 200)
+	const db2 = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	let codeText = ''
+	try {
+		const mail = db2.prepare("SELECT body FROM test_mail WHERE recipient = 'expired@example.com' ORDER BY id DESC LIMIT 1").get()
+		codeText = mail.body.match(/\b([A-Z2-9]{4}-[A-Z2-9]{4})\b/)?.[1] ?? ''
+		assert.ok(codeText, 'Expected 8-char email code in test_mail: ' + mail.body)
+		db2.prepare("INSERT INTO people (id, name, email, created_at, created_by) VALUES ('racer-person', 'Racer', 'expired@example.com', '2026-01-01T00:00:00.000Z', 'root')").run()
+	} finally {
+		db2.close()
+	}
+	const verify = await fetch(url + '/ledger/auth/invite/code/verify', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', Origin: url },
+		body: JSON.stringify({ code: joinCode, name: 'Expired Invite User', emailCode: codeText }),
+	})
+	assert.equal(verify.status, 404)
+	const db3 = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		assert.equal(db3.prepare('SELECT COUNT(*) AS n FROM people WHERE email IS NULL').get().n, 0)
+	} finally {
+		db3.close()
+	}
+})

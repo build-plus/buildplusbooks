@@ -386,8 +386,8 @@ export type AccessGrant = {
 	personEmail: string | null
 }
 
-/** An invite that no one has opened yet. */
-export type AccessInvite = { id: string; grantId: string; name: string; role: Role; email: string | null; createdAt: string; expiresAt: string }
+/** An invite that no one has opened yet (still open or expired). */
+export type AccessInvite = { id: string; grantId: string; name: string; role: Role; email: string | null; createdAt: string; expiresAt: string; expired: boolean }
 
 /** The access to the Books for an owner, from /ledger/api/access. */
 export type AccessView = {
@@ -398,7 +398,7 @@ export type AccessView = {
 }
 
 /** The result of an invite. The link shows once. */
-export type InviteResult = { grant: AccessGrant | null; invite: { link: string; expiresAt: string } | null; emailed: boolean }
+export type InviteResult = { grant: AccessGrant | null; invite: { link: string; expiresAt: string } | null; emailed: boolean; emailError?: string }
 
 export type MailProvider = 'cloudflare' | 'resend' | 'off'
 

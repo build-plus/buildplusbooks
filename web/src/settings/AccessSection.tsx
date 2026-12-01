@@ -26,6 +26,7 @@ export function AccessSection() {
 	const access = useQuery(accessQuery)
 	const [invited, setInvited] = useState<InviteResult | null>(null)
 	const [revoking, setRevoking] = useState<{ grant: AccessGrant; reason: string } | null>(null)
+	const [changingRole, setChangingRole] = useState<{ grant: AccessGrant; role: RoleValue } | null>(null)
 	const refresh = () => client.invalidateQueries({ queryKey: accessQuery.queryKey })
 	const invite = useMutation({
 		mutationFn: invitePerson,
@@ -43,6 +44,7 @@ export function AccessSection() {
 	})
 	const shown = (result: InviteResult) => {
 		setInvited(result)
+		setChangingRole(null)
 		void refresh()
 	}
 	const role = useMutation({ mutationFn: ({ grant, role: next }: { grant: AccessGrant; role: RoleValue }) => changeRole(grant.id, next), onSuccess: shown })
@@ -91,7 +93,7 @@ export function AccessSection() {
 												: grant.personId
 													? `Signs in${grant.personEmail ? ` · ${grant.personEmail}` : ''}`
 													: pending
-														? `Invite open until ${shortDate(pending.expiresAt.slice(0, 10))}${pending.email ? ` · ${pending.email}` : ''}`
+														? `${pending.expired ? 'Invite expired on' : 'Invite open until'} ${shortDate(pending.expiresAt.slice(0, 10))}${pending.email ? ` · ${pending.email}` : ''}`
 														: 'Has a token and no passkey yet'}
 											{` · Since ${shortDate(grant.grantedAt.slice(0, 10))}`}
 										</p>
@@ -99,9 +101,12 @@ export function AccessSection() {
 									{grant.kind === 'person' && (grant.personId || pending) && grant.id !== data.current.id ? (
 										<select
 											aria-label={`Role of ${grant.personName ?? grant.name}`}
-											value={grant.role}
+											value={changingRole?.grant.id === grant.id ? changingRole.role : grant.role}
 											disabled={busy}
-											onChange={(event) => role.mutate({ grant, role: event.target.value as RoleValue })}
+											onChange={(event) => {
+												const next = event.target.value as RoleValue
+												setChangingRole(next === grant.role ? null : { grant, role: next })
+											}}
 											className={inputClass}
 										>
 											{ROLES.map((item) => (
@@ -120,6 +125,20 @@ export function AccessSection() {
 										Revoke
 									</button>
 								</div>
+								{changingRole?.grant.id === grant.id ? (
+									<div className="mt-3 flex flex-wrap items-center gap-2 pl-7 text-[13px]">
+										<span className="text-muted-foreground">
+											Change {grant.personName ?? grant.name} from {grant.role} to <strong className="text-foreground font-medium">{changingRole.role}</strong>?{' '}
+											{grant.personId ? 'Their active sessions will end.' : 'Their earlier invite link will end.'}
+										</span>
+										<button type="button" className={primaryButton} disabled={busy} onClick={() => role.mutate(changingRole)}>
+											Confirm
+										</button>
+										<button type="button" className={secondaryButton} disabled={busy} onClick={() => setChangingRole(null)}>
+											Cancel
+										</button>
+									</div>
+								) : null}
 								{revoking?.grant.id === grant.id ? (
 									<form
 										className="mt-3 flex items-center gap-2 pl-7"
@@ -251,6 +270,7 @@ function Invited({ result }: { result: InviteResult }) {
 			<p className="font-medium">
 				Invite for {result.grant?.name}. {result.emailed ? 'The Books sent the link by email.' : 'Send this link to them.'} It shows once.
 			</p>
+			{result.emailError ? <p className="text-destructive mt-1 text-xs">Email was not sent: {result.emailError}</p> : null}
 			<div className="mt-2 flex items-center gap-2">
 				<input aria-label="Invite link" readOnly value={link} onFocus={(event) => event.target.select()} className={`${inputClass} flex-1 font-mono text-xs`} />
 				<button

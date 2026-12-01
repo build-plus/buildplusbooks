@@ -58,7 +58,9 @@ export const grantSelect = `
 `
 
 /** An invite that no one has opened yet. The link of an invite shows once, when it is made. */
-export type OpenInvite = { id: string; grantId: string; name: string; role: Actor['role']; email: string | null; createdAt: string; expiresAt: string }
+export type OpenInvite = {
+	id: string; grantId: string; name: string; role: Actor['role']; email: string | null; createdAt: string; expiresAt: string; expired: boolean
+}
 
 /** The actor of a token with access, or null. */
 export async function actorOfToken(db: D1Database, token: string): Promise<Actor | null> {
@@ -74,20 +76,26 @@ export async function actorOfGrant(db: D1Database, grantId: string): Promise<Act
 		.bind(grantId).first<Actor>()
 }
 
-/** Each grant and revoke of access to the Books, first grant first, with the person of each grant and the open invites. */
+/** Each grant and revoke of access to the Books, first grant first, with the person of each grant and the unopened invites. */
 export async function listAccess(db: D1Database) {
-	const [grants, invites] = await db.batch<GrantRow | OpenInvite>([
+	const now = new Date().toISOString()
+	const [grants, invites] = await db.batch<GrantRow | (Omit<OpenInvite, 'expired'> & { expired: number })>([
 		db.prepare(grantSelect + ' ORDER BY grant.granted_at, grant.id'),
 		db.prepare(`
 			SELECT invite.id, invite.grant_id AS grantId, held.name, held.role, invite.email,
-				invite.created_at AS createdAt, invite.expires_at AS expiresAt
+				invite.created_at AS createdAt, invite.expires_at AS expiresAt,
+				CASE WHEN invite.expires_at <= ?1 THEN 1 ELSE 0 END AS expired
 			FROM verifications AS invite
 			JOIN access_grants AS held ON held.id = invite.grant_id
-			WHERE invite.type = 'invite' AND invite.used_at IS NULL AND invite.expires_at > ?1 AND held.revoked_at IS NULL
+			WHERE invite.type = 'invite' AND invite.person_id IS NULL AND invite.used_at IS NULL AND held.revoked_at IS NULL
 			ORDER BY invite.created_at, invite.id
-		`).bind(new Date().toISOString()),
+		`).bind(now),
 	])
-	return { current: currentActor(), grants: grants!.results as GrantRow[], invites: invites!.results as OpenInvite[] }
+	return {
+		current: currentActor(),
+		grants: grants!.results as GrantRow[],
+		invites: (invites!.results as (Omit<OpenInvite, 'expired'> & { expired: number })[]).map((invite) => ({ ...invite, expired: Boolean(invite.expired) })),
+	}
 }
 
 /**

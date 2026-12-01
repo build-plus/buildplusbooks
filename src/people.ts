@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { actorOfToken, type GrantRow, grantSelect, revokeAccess, rootActor } from './access'
+import { actorOfToken, type GrantRow, grantSelect, rootActor } from './access'
 import { type Actor, currentActor, roles } from './actor'
 import { LedgerError } from './core'
 import { emailOf, type MailSender } from './mail'
@@ -89,6 +89,32 @@ export async function grantOfPerson(db: D1Database, personId: string) {
 	`).bind(personId).first<Actor>()
 }
 
+async function sendInviteEmail(
+	context: { origin: string; send: MailSender | null },
+	input: { name: string; role: Actor['role']; email: string | null; link: string },
+) {
+	if (!input.email || !context.send) return { emailed: false, emailError: undefined as string | undefined }
+	try {
+		await context.send({
+			to: input.email,
+			subject: 'Your invite to the Books',
+			text: [
+				`${input.name}, you are invited to the Books at ${context.origin} with the role ${input.role}.`,
+				'',
+				'Open this link to register a passkey and sign in. It works once, for 7 days:',
+				input.link,
+				'',
+				'If you did not expect this invite, ignore this message.',
+			].join('\n'),
+		})
+		return { emailed: true, emailError: undefined as string | undefined }
+	} catch (error) {
+		console.error('The invite email was not sent.', error)
+		const detail = error instanceof Error && error.message.trim() ? error.message.trim().slice(0, 200) : 'The mail provider refused the message.'
+		return { emailed: false, emailError: detail }
+	}
+}
+
 /**
  * Invites a person to the Books with a role. The result has the link, once.
  * With a sender and an email address, the Worker also sends the link. With
@@ -136,27 +162,13 @@ export async function invitePerson(
 		throw refused(error)
 	}
 	const link = context.origin + '/ledger/invite/' + invite.code
-	let emailed = false
-	if (email && context.send) {
-		try {
-			await context.send({
-				to: email,
-				subject: 'Your invite to the Books',
-				text: [
-					`${input.name}, you are invited to the Books at ${context.origin} with the role ${input.role}.`,
-					'',
-					'Open this link to register a passkey and sign in. It works once, for 7 days:',
-					link,
-					'',
-					'If you did not expect this invite, ignore this message.',
-				].join('\n'),
-			})
-			emailed = true
-		} catch (error) {
-			console.error('The invite email was not sent.', error)
-		}
+	const delivery = await sendInviteEmail(context, { name: input.name, role: input.role, email, link })
+	return {
+		grant: await read(),
+		invite: { link, expiresAt: invite.expiresAt },
+		emailed: delivery.emailed,
+		...(delivery.emailError ? { emailError: delivery.emailError } : {}),
 	}
-	return { grant: await read(), invite: { link, expiresAt: invite.expiresAt }, emailed }
 }
 
 export const changeRoleSchema = z.strictObject({ grantId: text, role: z.enum(roles) })
@@ -170,20 +182,57 @@ async function personGrant(db: D1Database, grantId: string) {
 	return grant
 }
 
-/** The open invite to a grant, or null. */
-function openInvite(db: D1Database, grantId: string) {
+/** The latest unopened invite to a grant (open or expired), or null. */
+function unopenedInvite(db: D1Database, grantId: string) {
 	return db.prepare(`
 		SELECT id, email FROM verifications
-		WHERE type = 'invite' AND grant_id = ?1 AND person_id IS NULL AND used_at IS NULL AND expires_at > ?2
+		WHERE type = 'invite' AND grant_id = ?1 AND person_id IS NULL AND used_at IS NULL
 		ORDER BY created_at DESC LIMIT 1
-	`).bind(grantId, new Date().toISOString()).first<{ id: string; email: string | null }>()
+	`).bind(grantId).first<{ id: string; email: string | null }>()
+}
+
+/** Atomically revokes an unopened invite grant and replaces it with a new grant and invite in one D1 batch. */
+async function replaceInviteGrant(
+	db: D1Database,
+	grant: GrantRow,
+	next: { role: Actor['role']; email: string | null; reason: string },
+	context: { origin: string; send: MailSender | null },
+) {
+	const actor = currentActor()
+	const now = new Date().toISOString()
+	const grantId = crypto.randomUUID()
+	const invite = await inviteStatement(db, { grantId, email: next.email, createdBy: actor.id, seconds: inviteSeconds })
+	try {
+		await db.batch([
+			db.prepare('UPDATE access_grants SET revoked_at = ?1, revoked_by = ?2, revoke_reason = ?3 WHERE id = ?4 AND revoked_at IS NULL')
+				.bind(now, actor.id, next.reason, grant.id),
+			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE grant_id = ?2 AND ended_at IS NULL').bind(now, grant.id),
+			db.prepare("UPDATE verifications SET used_at = ?1 WHERE grant_id = ?2 AND type = 'invite' AND used_at IS NULL").bind(now, grant.id),
+			await grantStatement(db, { id: grantId, name: grant.name, role: next.role, note: grant.note, grantedBy: actor.id }),
+			invite.statement,
+		])
+	} catch (error) {
+		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
+			throw new LedgerError('Only an owner with access changes access.', 403)
+		}
+		throw error
+	}
+	const link = context.origin + '/ledger/invite/' + invite.code
+	const delivery = await sendInviteEmail(context, { name: grant.name, role: next.role, email: next.email, link })
+	return {
+		grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(),
+		invite: { link, expiresAt: invite.expiresAt },
+		emailed: delivery.emailed,
+		...(delivery.emailError ? { emailError: delivery.emailError } : {}),
+	}
 }
 
 /**
  * Gives a person another role. The role of a grant is fixed, so the grant is
  * revoked and a new one is made in one batch. A person who signs in gets the
  * new grant at once and signs in again. A person who has not opened their
- * invite gets a new invite, and the result has its link once.
+ * invite (whether open or expired) gets a new invite, and the result has its
+ * link once.
  */
 export async function changeRole(
 	db: D1Database,
@@ -196,10 +245,9 @@ export async function changeRole(
 	if (grant.role === input.role) throw new LedgerError(`This person has the role ${input.role} already.`, 409)
 	const reason = `The role changed from ${grant.role} to ${input.role}.`
 	if (!grant.personId) {
-		const invite = await openInvite(db, grant.id)
+		const invite = await unopenedInvite(db, grant.id)
 		if (!invite) throw new LedgerError('This person has a token and no sign-in. Revoke the grant, then invite them with the new role.', 409)
-		await revokeAccess(db, { grantId: grant.id, reason })
-		return invitePerson(db, { name: grant.name, role: input.role, ...(invite.email ? { email: invite.email } : {}), ...(grant.note ? { note: grant.note } : {}) }, context)
+		return replaceInviteGrant(db, grant, { role: input.role, email: invite.email, reason }, context)
 	}
 	const now = new Date().toISOString()
 	const grantId = crypto.randomUUID()
@@ -213,6 +261,9 @@ export async function changeRole(
 				.bind(grantId, grant.personId, now, actor.id),
 		])
 	} catch (error) {
+		if (error instanceof Error && error.message.includes('person_has_grant')) {
+			throw new LedgerError('This person already received another grant concurrently. Reload access and try again.', 409)
+		}
 		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
 			throw new LedgerError('Only an owner with access changes a role.', 403)
 		}
@@ -223,17 +274,15 @@ export async function changeRole(
 
 /**
  * Makes a new invite for a person who has not opened theirs: the link was
- * lost, or it has expired. The earlier grant and its link end, and the
- * result has the new link once.
+ * lost, or it has expired. The earlier grant and its link end in the same
+ * batch, and the result has the new link once.
  */
 export async function renewInvite(db: D1Database, grantId: string, context: { origin: string; send: MailSender | null }) {
 	const grant = await personGrant(db, grantId)
 	if (grant.personId) throw new LedgerError('This person signs in already and needs no invite.', 409)
-	const invite = await db.prepare("SELECT email FROM verifications WHERE type = 'invite' AND grant_id = ?1 AND person_id IS NULL ORDER BY created_at DESC LIMIT 1")
-		.bind(grant.id).first<{ email: string | null }>()
+	const invite = await unopenedInvite(db, grant.id)
 	if (!invite) throw new LedgerError('This grant has a token and no invite. Revoke it, then invite the person.', 409)
-	await revokeAccess(db, { grantId: grant.id, reason: 'A new invite replaced this one.' })
-	return invitePerson(db, { name: grant.name, role: grant.role, ...(invite.email ? { email: invite.email } : {}), ...(grant.note ? { note: grant.note } : {}) }, context)
+	return replaceInviteGrant(db, grant, { role: grant.role, email: invite.email, reason: 'A new invite replaced this one.' }, context)
 }
 
 /**
@@ -318,9 +367,17 @@ export async function enrollWithToken(db: D1Database, token: string) {
  * invite registers names the person before the person exists. An email
  * address that another person has is left out.
  */
-export async function personStatements(db: D1Database, invite: Invite, name: string) {
+export async function personStatements(
+	db: D1Database,
+	invite: Invite,
+	name: string,
+	options: { requireEmail?: boolean } = {},
+) {
 	const now = new Date().toISOString()
 	const taken = invite.email && await db.prepare('SELECT 1 FROM people WHERE email = ?1').bind(invite.email).first()
+	if (options.requireEmail && (!invite.email || taken)) {
+		throw new LedgerError('This email address already belongs to another person of these Books. Register a passkey instead, or ask the owner for a new invite.', 409)
+	}
 	return [
 		db.prepare('INSERT INTO people (id, name, email, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)')
 			.bind(invite.id, name, taken ? null : invite.email, now, invite.createdBy),
