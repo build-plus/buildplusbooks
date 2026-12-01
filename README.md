@@ -103,8 +103,9 @@ The Books also tell you. The sidebar of the browser Ledger shows the running
 version and a quiet line when a newer release exists. The browser asks GitHub
 for the latest release, so the Worker never calls out. `get_books_config`
 returns the running version to your agent, and the agent skill tells the agent
-to tell you of a newer release. To update, run the deploy again from the new
-version.
+to tell you of a newer release. To update, read the version's entry in
+[CHANGELOG.md](./CHANGELOG.md), follow its migration steps, and run the deploy
+again from the new version.
 
 ## Features
 

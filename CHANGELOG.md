@@ -1,0 +1,78 @@
+# Changes
+
+## 0.3.0
+
+Breaking: the browser signs in with passkeys. `LEDGER_VIEW_TOKEN` is retired.
+Agents, the CLI, `/mcp`, and `/exports/` keep bearer tokens.
+
+### Added
+
+- Passkey sign-in, per person. Tools: `invite_person`. Pages: `/ledger/setup`,
+  `/ledger/enroll`. Optional email codes: `LEDGER_MAIL_FROM` + `RESEND_API_KEY`
+  or a `send_email` binding `EMAIL`.
+- Document storage in R2 (optional binding `DOCUMENTS`). Tools: `list_documents`,
+  `get_document`, `create_upload`, `get_upload`, `list_uploads`,
+  `link_document`, `list_stored_exports`, `get_stored_export`,
+  `verify_documents`, `hold_document`, `purge_document`. CLI: `npm run upload`.
+- Scenario guardrails: `statement_rule` checks, revisions and runs kept,
+  import refuses a row that breaks a rule (override: `acceptScenarioMismatch`),
+  page `/ledger/scenarios`.
+- Journal seal: `seal_journal`, `verify_journal`.
+- Reports: account sections, multi-step P&L, classified Balance Sheet, cash
+  flows, trial balance by fiscal year.
+- `write_off_invoice` (allowance for credit losses); Invoice Lines may credit a
+  contract liability.
+- `configure_books({ dualControl })` (owner only): a second grant reviews each
+  manual entry.
+- `LEDGER_TAX_KEY` (optional secret) encrypts tax IDs; `reencrypt_tax_ids`.
+- `get_books_config({ view: "summary" })`, `export_csv({ includeText: false })`,
+  `run_accounting_scenarios({ id })`.
+
+### Changed
+
+- Browser: the view token and grant tokens no longer sign in at `/ledger/login`.
+  Every `/ledger` POST must be same-origin.
+- Bookkeeper grants cannot post manual lines or unlinked statement rows to the
+  receivable, payable, or customer credit account (403).
+- `close_period` with failed checks requires `note`.
+- New close checks: `scenarios_pass` (blocks), `manual_entries_reviewed`
+  (with dual control, blocks), `documents_verified` (review only).
+  `get_close_status` adds `reviewChecksPass`.
+- Refused: mistyped posting years, reversing a reversal, and a credit,
+  write-off, or customer credit use dated before its document.
+- `import_bank_csv` post, `get_journal_entry`, `get_invoice`, `get_bill`, and
+  `list_reconciliations` return `documents`. `reclassedBy` includes entries
+  that name the entry with `reclass` on a line.
+
+### Migrate from 0.2.0
+
+1. Back up: `npm run backup -- --book <slug>`. Migrations 0008–0017 run on
+   deploy; they change no existing row.
+2. List the people who used the view token or a grant token in the browser.
+   Each needs an invite.
+3. Optional: set `LEDGER_TAX_KEY` now, then call `reencrypt_tax_ids` after
+   the deploy.
+4. Deploy: `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`.
+   It creates the R2 bucket `ledger-<slug>-documents`, or deploys without
+   one if R2 is off. `--no-documents` skips it.
+5. Open `<worker-url>/ledger/setup`, enter the owner token, and register a
+   passkey.
+6. Invite each person (`invite_person` or Settings > Access). People with a
+   grant token use `/ledger/enroll` instead.
+7. `npx wrangler secret delete LEDGER_VIEW_TOKEN`, and remove it from the
+   secrets file.
+8. Call `run_accounting_scenarios`. Fix each failing scenario before the next
+   close, because a failing scenario blocks it.
+
+Notes: browser sessions end at deploy. Scenario saves fail during the seconds
+between the migration and the new Worker going live; retry them. A move to
+another domain requires new passkeys. Details:
+[docs/guide.md#upgrade-from-sign-in-with-a-token](./docs/guide.md#upgrade-from-sign-in-with-a-token),
+[docs/guide.md#documents](./docs/guide.md#documents).
+
+### Known limits
+
+- `verify_journal` and the close scenario checks may exceed Workers free-plan
+  limits (10 ms CPU, 50 D1 queries) on large Books.
+- Email codes and bucket creation by deploy are tested locally only.
+- Copies of tax IDs on issued Invoices are not re-encrypted by `reencrypt_tax_ids`.
