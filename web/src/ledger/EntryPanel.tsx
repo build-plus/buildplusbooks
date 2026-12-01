@@ -93,7 +93,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 				<Facts facts={facts} />
 			</div>
 			<Section title="Journal Lines" aside={plural(entry.lines.length, 'line')}>
-				<table className="w-full table-fixed text-[13px]">
+				<table className="w-full table-fixed text-detail">
 					<thead>
 						<tr className="text-muted-foreground text-xs">
 							<th className="pb-1.5 text-left font-medium">Account</th>
@@ -108,7 +108,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 							const lineHref = documentHref(line.document)
 							const changes = changesOf(line.id)
 							return (
-								<tr key={line.id} className="border-t align-top">
+								<tr key={line.id} className="border-t-thin align-top">
 									<td className="py-2 pr-3">
 										<TextLink to={`/?${new URLSearchParams({ account: line.accountId, period: 'all', entry: entry.id })}`} className="font-medium no-underline hover:underline">
 											{line.accountName}
@@ -116,7 +116,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 										{coding.length ? (
 											<span className="mt-1 flex flex-wrap gap-1">
 												{coding.map(([dimension, value]) => (
-													<span key={dimension} className="bg-muted inline-flex max-w-full items-center gap-1 truncate rounded px-1.5 py-0.5 text-[11px]">
+													<span key={dimension} className="bg-muted inline-flex max-w-full items-center gap-1 truncate rounded-sm px-1.5 py-0.5 text-caption">
 														<span className="text-muted-foreground">{books.dimensionName(dimension)}</span>
 														{value}
 													</span>
@@ -140,7 +140,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 								</tr>
 							)
 						})}
-						<tr className="border-foreground border-t font-medium">
+						<tr className="border-foreground border-t-thin font-medium">
 							<td className="py-2">Total</td>
 							<td className="tabular py-2 text-right">{books.money(debit)}</td>
 							<td className="tabular py-2 text-right">{books.money(credit)}</td>
@@ -150,7 +150,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 			</Section>
 			{entry.statementRows.length ? (
 				<Section title="Bank statement" aside={plural(entry.statementRows.length, 'row')}>
-					<ul className="flex flex-col gap-3 text-[13px]">
+					<ul className="flex flex-col gap-3 text-detail">
 						{entry.statementRows.map((row) => (
 							<li key={`${row.fileFingerprint}:${row.rowNumber}`} className="flex items-start gap-4">
 								<div className="min-w-0 flex-1">

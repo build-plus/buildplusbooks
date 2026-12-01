@@ -107,9 +107,9 @@ export function DocumentList<Kind extends ListKind>({
 		<div className="flex min-h-0 flex-1 flex-col">
 			<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder} />
 			<div className="scroll-thin min-h-0 flex-1 overflow-auto [container-type:inline-size]">
-				<div role="table" aria-label={title} className="min-w-full text-[13px]">
+				<div role="table" aria-label={title} className="min-w-full text-detail">
 					<div role="rowgroup" className="bg-card sticky top-0 z-10">
-						<div role="row" className="list-row text-muted-foreground grid h-9 items-center border-b px-4 text-[12px] font-medium sm:px-6" style={{ ['--wide' as string]: wideTemplate, ['--narrow' as string]: narrowTemplate }}>
+						<div role="row" className="list-row text-muted-foreground grid h-9 items-center border-b-thin px-4 text-compact font-medium sm:px-6" style={{ ['--wide' as string]: wideTemplate, ['--narrow' as string]: narrowTemplate }}>
 							{columns.map((column) => (
 								<span key={column.id} role="columnheader" className={cn('truncate px-2 first:pl-0', column.align === 'end' && 'text-right', column.wide && 'list-wide')}>
 									{column.label}
@@ -142,8 +142,8 @@ export function DocumentList<Kind extends ListKind>({
 									to={`${path}/${encodeURIComponent(row.id)}${suffix}`}
 									replace={Boolean(id)}
 									className={cn(
-										'list-row grid h-11 items-center border-b px-4 outline-none sm:px-6',
-										selected ? 'bg-selection shadow-[inset_3px_0_0_0_var(--color-foreground)]' : 'hover:bg-muted/70 focus-visible:bg-muted',
+										'list-row grid h-11 items-center border-b-thin px-4 outline-none sm:px-6',
+										selected ? 'bg-selection shadow-selection' : 'hover:bg-muted/70 focus-visible:bg-muted',
 									)}
 									style={{ ['--wide' as string]: wideTemplate, ['--narrow' as string]: narrowTemplate }}
 								>
@@ -168,7 +168,7 @@ export function DocumentList<Kind extends ListKind>({
 				) : null}
 				<div ref={end} className="text-muted-foreground px-4 py-3 text-xs sm:px-6">
 					{isFetchNextPageError ? (
-						<button type="button" className="underline underline-offset-[3px]" onClick={() => void fetchNextPage()}>
+						<button type="button" className="underline underline-offset-link" onClick={() => void fetchNextPage()}>
 							Read more again
 						</button>
 					) : hasNextPage ? 'Reading more…' : rows.length ? plural(rows.length, noun[0], noun[1]) : null}

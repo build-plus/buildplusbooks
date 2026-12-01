@@ -22,7 +22,7 @@ const REPORTS: Report[] = [
 	{ id: 'payables-aging', label: 'Payables aging', dates: 'asOf' },
 ]
 
-const input = 'bg-card h-8 rounded-md border px-2.5 text-[13px] tabular-nums focus-visible:outline-2 focus-visible:outline-offset-1'
+const input = 'bg-card h-8 rounded-md border-thin px-2.5 text-detail tabular-nums'
 const label = 'text-muted-foreground flex flex-col gap-1 text-xs'
 
 /** The fiscal year that ends in `year`, as its first and last day. */
@@ -101,7 +101,7 @@ export function ExportsPage() {
 						<h2 id="package-title" className="text-base font-semibold">
 							Year-end package
 						</h2>
-						<p className="text-muted-foreground mt-1 text-[13px]">
+						<p className="text-muted-foreground mt-1 text-detail">
 							One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
 							above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
 							manifest lists each file and the checks it ran against the reports.
@@ -144,20 +144,20 @@ export function ExportsPage() {
 								Download zip
 							</button>
 						</form>
-						<p className="mt-3 text-[13px]">
+						<p className="mt-3 text-detail">
 							{closed
 								? `The Books are closed through ${longDate(books.closedThrough!)}, so the numbers of this year are final.`
 								: range.to < books.today
 									? `This year is not closed. Entries can still post on or before ${longDate(range.to)}. Close it first for final numbers.`
 									: 'This year has not ended. The package is a draft.'}
 						</p>
-						<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-[13px]">
+						<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-detail">
 							{withTaxIds ? null : <Lock className="size-3.5 shrink-0" />}
 							{withTaxIds
 								? `The list holds full tax identification numbers, because you have the role ${books.role}. Keep the zip as private as a tax return.`
 								: 'The list leaves out tax identification numbers. An accountant or an owner, signed in with the token of their access, gets them.'}
 						</p>
-						<p role="status" className="mt-2 min-h-5 text-[13px]">
+						<p role="status" className="mt-2 min-h-5 text-detail">
 							{status('year-end')}
 						</p>
 					</section>
@@ -166,7 +166,7 @@ export function ExportsPage() {
 						<h2 id="csv-title" className="text-base font-semibold">
 							Reports as CSV
 						</h2>
-						<p className="text-muted-foreground mt-1 text-[13px]">
+						<p className="text-muted-foreground mt-1 text-detail">
 							Amounts are plain decimals that a spreadsheet reads as numbers. They match the reports of the same dates.
 						</p>
 						<form
@@ -209,7 +209,7 @@ export function ExportsPage() {
 								Download CSV
 							</button>
 						</form>
-						<p role="status" className="mt-2 min-h-5 text-[13px]">
+						<p role="status" className="mt-2 min-h-5 text-detail">
 							{status('csv')}
 						</p>
 					</section>

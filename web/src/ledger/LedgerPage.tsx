@@ -247,7 +247,7 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 					aria-label={`Open entry ${row.sequence}`}
 					title="Open the details (Enter)"
 					onClick={onOpen}
-					className="text-muted-foreground hover:text-foreground hover:bg-card -mr-1.5 grid size-6 place-items-center rounded opacity-0 group-hover/row:opacity-100 group-aria-selected/row:opacity-100"
+					className="text-muted-foreground hover:text-foreground hover:bg-card -mr-1.5 grid size-6 place-items-center rounded-sm opacity-0 group-hover/row:opacity-100 group-aria-selected/row:opacity-100"
 				>
 					<Maximize2 className="size-3.5" />
 				</button>
@@ -271,9 +271,9 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 		if (accountId) return <span className="truncate">{otherAccounts(row, accountId).map(books.accountName).join(', ')}</span>
 		return (
 			<span className="truncate">
-				<span className="text-muted-foreground text-[11px]">Dr </span>
+				<span className="text-muted-foreground text-caption">Dr </span>
 				{row.debitAccounts.map(books.accountName).join(', ')}
-				<span className="text-muted-foreground text-[11px]"> Cr </span>
+				<span className="text-muted-foreground text-caption"> Cr </span>
 				{row.creditAccounts.map(books.accountName).join(', ')}
 			</span>
 		)
@@ -306,5 +306,5 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 }
 
 function Tag({ children }: { children: string }) {
-	return <span className="text-muted-foreground shrink-0 rounded border px-1 text-[10px] leading-4 font-medium uppercase">{children}</span>
+	return <span className="text-muted-foreground shrink-0 rounded-sm border-thin px-1 text-micro leading-4 font-medium uppercase">{children}</span>
 }

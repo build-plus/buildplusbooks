@@ -119,10 +119,10 @@ const APPLICATION_LABELS: Record<string, string> = {
 
 /** The entries of the Journal that a document posted: its own entry, each payment, credit, or write-off, and its void. */
 function InTheBooks({ books, journalEntryId, voidJournalEntryId, applications, posted }: { books: Books; journalEntryId: string | null; voidJournalEntryId: string | null; applications: Application[]; posted: string }) {
-	if (!journalEntryId) return <Section title="In the books"><p className="text-muted-foreground text-[13px]">Nothing posted yet. A draft posts nothing.</p></Section>
+	if (!journalEntryId) return <Section title="In the books"><p className="text-muted-foreground text-detail">Nothing posted yet. A draft posts nothing.</p></Section>
 	return (
 		<Section title="In the books" aside={plural(1 + applications.length + (voidJournalEntryId ? 1 : 0), 'entry', 'entries')}>
-			<ul className="divide-y rounded-md border text-[13px]">
+			<ul className="divide-y-thin rounded-md border-thin text-detail">
 				<li className="flex items-center gap-3 px-3 py-2">
 					<TextLink to={entryHref(journalEntryId)} className="flex-1">
 						{posted}
@@ -166,7 +166,7 @@ function History({ books, changes }: { books: Books; changes: RecordChange[] }) 
 	if (!changes.length) return null
 	return (
 		<Section title="History" aside={plural(changes.length, 'change')}>
-			<ul className="divide-y rounded-md border text-[13px]">
+			<ul className="divide-y-thin rounded-md border-thin text-detail">
 				{changes.map((change) => (
 					<li key={change.id} className="flex items-baseline gap-3 px-3 py-2">
 						<span className="min-w-0 flex-1 break-words">{changeLabel(change)}</span>
@@ -186,7 +186,7 @@ function Coding({ books, coding }: { books: Books; coding: Record<string, string
 	return (
 		<span className="mt-1 flex flex-wrap gap-1">
 			{entries.map(([dimension, value]) => (
-				<span key={dimension} className="bg-muted inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]">
+				<span key={dimension} className="bg-muted inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 text-caption">
 					<span className="text-muted-foreground">{books.dimensionName(dimension)}</span>
 					{value}
 				</span>
@@ -210,7 +210,7 @@ function InvoiceDetails({ invoice, books }: { invoice: InvoiceDetail; books: Boo
 				/>
 			</div>
 			<Section title="Lines" aside={plural(invoice.lines.length, 'line')}>
-				<table className="w-full table-fixed text-[13px]">
+				<table className="w-full table-fixed text-detail">
 					<thead>
 						<tr className="text-muted-foreground text-xs">
 							<th className="pb-1.5 text-left font-medium">Description</th>
@@ -220,7 +220,7 @@ function InvoiceDetails({ invoice, books }: { invoice: InvoiceDetail; books: Boo
 					</thead>
 					<tbody>
 						{invoice.lines.map((line) => (
-							<tr key={line.id} className="border-t align-top">
+							<tr key={line.id} className="border-t-thin align-top">
 								<td className="py-2 pr-3">
 									<span className="block break-words">{line.description}</span>
 									<span className="text-muted-foreground block text-xs">
@@ -234,7 +234,7 @@ function InvoiceDetails({ invoice, books }: { invoice: InvoiceDetail; books: Boo
 						))}
 					</tbody>
 				</table>
-				<dl className="tabular mt-2 ml-auto grid w-64 grid-cols-[1fr_auto] gap-x-6 gap-y-1 border-t pt-2 text-[13px]">
+				<dl className="tabular mt-2 ml-auto grid w-64 grid-cols-[1fr_auto] gap-x-6 gap-y-1 border-t-thin pt-2 text-detail">
 					<dt className="text-muted-foreground">Subtotal</dt>
 					<dd className="text-right">{books.money(invoice.subtotal)}</dd>
 					<dt className="text-muted-foreground">Tax</dt>
@@ -270,7 +270,7 @@ function BillDetails({ bill, books }: { bill: BillDetail; books: Books }) {
 				/>
 			</div>
 			<Section title="Lines" aside={plural(bill.lines.length, 'line')}>
-				<table className="w-full table-fixed text-[13px]">
+				<table className="w-full table-fixed text-detail">
 					<thead>
 						<tr className="text-muted-foreground text-xs">
 							<th className="pb-1.5 text-left font-medium">Description</th>
@@ -279,7 +279,7 @@ function BillDetails({ bill, books }: { bill: BillDetail; books: Books }) {
 					</thead>
 					<tbody>
 						{bill.lines.map((line) => (
-							<tr key={line.id} className="border-t align-top">
+							<tr key={line.id} className="border-t-thin align-top">
 								<td className="py-2 pr-3">
 									<span className="block break-words">{line.description}</span>
 									<span className="text-muted-foreground block text-xs">
@@ -290,7 +290,7 @@ function BillDetails({ bill, books }: { bill: BillDetail; books: Books }) {
 								<td className="tabular py-2 text-right">{books.money(line.amount)}</td>
 							</tr>
 						))}
-						<tr className="border-foreground border-t font-medium">
+						<tr className="border-foreground border-t-thin font-medium">
 							<td className="py-2">Total</td>
 							<td className="tabular py-2 text-right">{books.money(bill.total)}</td>
 						</tr>
@@ -311,7 +311,7 @@ function ContactDetails({ contact, books }: { contact: ContactDetail; books: Boo
 		: null
 	const facts: [string, ReactNode][] = [
 		...(contact.businessName ? ([['Business', contact.businessName]] as [string, ReactNode][]) : []),
-		...(contact.email ? ([['Email', <a key="email" href={`mailto:${contact.email}`} className="underline underline-offset-[3px]">{contact.email}</a>]] as [string, ReactNode][]) : []),
+		...(contact.email ? ([['Email', <a key="email" href={`mailto:${contact.email}`} className="underline underline-offset-link">{contact.email}</a>]] as [string, ReactNode][]) : []),
 		...(contact.phone ? ([['Phone', contact.phone]] as [string, ReactNode][]) : []),
 		...(address ? ([['Billing address', address]] as [string, ReactNode][]) : []),
 		...(contact.maskedTaxId ? ([['Tax number', <span key="tax" className="font-mono">{contact.maskedTaxId}</span>]] as [string, ReactNode][]) : []),
@@ -345,7 +345,7 @@ function DocumentLinks({ title, books, count, rows }: { title: string; books: Bo
 	if (!rows.length) return null
 	return (
 		<Section title={title} aside={rows.length < count ? `Latest ${rows.length} of ${count}` : String(count)}>
-			<ul className="divide-y rounded-md border text-[13px]">
+			<ul className="divide-y-thin rounded-md border-thin text-detail">
 				{rows.map((row) => (
 					<li key={row.id} className="flex items-center gap-3 px-3 py-2">
 						<TextLink to={row.href} className="min-w-0 flex-1 truncate font-medium">

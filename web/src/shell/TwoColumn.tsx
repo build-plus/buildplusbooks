@@ -73,7 +73,7 @@ export function TwoColumn({
 				<>
 					<Separator
 						aria-label="Resize the details"
-						className="bg-border hover:bg-foreground focus-visible:bg-foreground data-[separator=active]:bg-foreground relative z-10 w-px outline-none after:absolute after:inset-y-0 after:-inset-x-1"
+						className="bg-border hover:bg-foreground focus-visible:bg-foreground data-[separator=active]:bg-foreground relative z-10 w-(--books-border-width) outline-none after:absolute after:inset-y-0 after:-inset-x-1"
 					/>
 					<Panel id={ids.detail} defaultSize="40" minSize="25" maxSize="65" className="bg-card flex min-h-0 min-w-0 flex-col">
 						{detail}
