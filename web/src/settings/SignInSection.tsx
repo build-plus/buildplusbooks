@@ -3,7 +3,7 @@ import { KeyRound } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { accountQuery, addPasskey, type AccountView, removePasskey, renamePasskey, saveEmail, signOutEverywhere } from '../lib/api'
 import { useBooks } from '../lib/books'
-import { plural, timestamp } from '../lib/format'
+import { cn, plural, timestamp } from '../lib/format'
 import { secondaryButton } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'
 
@@ -47,13 +47,21 @@ export function SignInSection() {
 				/>
 			</div>
 			<p className="text-muted-foreground mt-1 text-[13px]">
-				{data ? `${data.person.name} signs in with a passkey, and works with the role ${data.grant.role}.` : 'You sign in with a passkey.'} A passkey works on this address of
-				the Books only. Add one on each device you use.
+				{data
+					? `${data.person.name} signs in with ${data.passkeys.length ? 'a passkey' : 'a code by email'}, and works with the role ${data.grant.role}.`
+					: 'You sign in with a passkey, or with a code by email.'}{' '}
+				A passkey works on this address of the Books only. Add one on each device you use.
 			</p>
 			{account.isError ? <p className="text-destructive mt-3 text-[13px]">{account.error.message}</p> : null}
 			{data ? (
 				<>
-					<ul className="mt-4 flex flex-col overflow-hidden rounded-lg border">
+					{data.passkeys.length === 0 ? (
+						<p className="bg-muted mt-4 rounded-lg border px-4 py-3 text-[13px]">
+							You have no passkey yet. A passkey signs you in with no email, and a change of the access to the Books needs one. You can add one in the first 10 minutes after
+							you sign in with a code.
+						</p>
+					) : null}
+					<ul className={cn('mt-4 flex-col overflow-hidden rounded-lg border', data.passkeys.length ? 'flex' : 'hidden')}>
 						{data.passkeys.map((passkey) => (
 							<li key={passkey.id} className="flex items-center gap-3 border-b px-4 py-3 last:border-b-0">
 								<KeyRound className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />

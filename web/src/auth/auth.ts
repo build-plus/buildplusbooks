@@ -114,6 +114,30 @@ function invite(page: HTMLElement) {
 			window.location.assign(result.next)
 		})
 	})
+	// The invite has an email address and the Books send email: a code to it joins with no passkey.
+	const emailJoin = document.querySelector<HTMLButtonElement>('#email-join')
+	const codeForm = document.querySelector<HTMLFormElement>('#join-code-form')
+	const nameOf = () => (form ? new FormData(form).get('name')?.toString() ?? '' : '')
+	emailJoin?.addEventListener('click', () => {
+		if (form && !form.reportValidity()) return
+		void busy(emailJoin, async () => {
+			const sent = await post<{ to: string }>('/ledger/auth/invite/code', { code, name: nameOf() })
+			if (codeForm) {
+				codeForm.hidden = false
+				codeForm.querySelector('input')?.focus()
+			}
+			emailJoin.textContent = 'Send the code again'
+			show(`A code is on its way to ${sent.to}. It works for 10 minutes.`)
+		})
+	})
+	codeForm?.addEventListener('submit', (event) => {
+		event.preventDefault()
+		const emailCode = new FormData(codeForm).get('code')?.toString() ?? ''
+		void busy(codeForm.querySelector('button'), async () => {
+			const result = await post<{ next: string }>('/ledger/auth/invite/code/verify', { code, name: nameOf(), emailCode })
+			window.location.assign(result.next)
+		})
+	})
 }
 
 if (main?.dataset.auth === 'login') login(main)

@@ -81,7 +81,7 @@ export function AccessSection() {
 											{grant.kind === 'agent'
 												? 'Agent with a token'
 												: grant.personId
-													? `Signs in with a passkey${grant.personEmail ? ` · ${grant.personEmail}` : ''}`
+													? `Signs in${grant.personEmail ? ` · ${grant.personEmail}` : ''}`
 													: pending
 														? `Invite open until ${shortDate(pending.expiresAt.slice(0, 10))}${pending.email ? ` · ${pending.email}` : ''}`
 														: 'Has a token and no passkey yet'}

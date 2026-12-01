@@ -2113,6 +2113,58 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		await ask('olivia@example.com')
 		await delay(500)
 		assert.equal(mail('olivia@example.com').length, 5)
+		// A new person joins with a code to the address of the invite, and registers no passkey.
+		const mailed = await call('invite_person', { name: 'Emil Mailer', role: 'owner', email: 'emil@example.com' })
+		const joinCode = mailed.invite.link.split('/').at(-1)
+		assert.match(await (await fetch(mailed.invite.link)).text(), /Email a code to e•••@example\.com/)
+		const join = (path, body) => postJson(url, '/ledger/auth/invite/' + path, { code: joinCode, name: 'Emil Mailer', ...body }, { headers: { 'CF-Connecting-IP': '203.0.113.46' } })
+		assert.deepEqual(await (await join('code')).json(), { sent: true, to: 'e•••@example.com' })
+		// The first email is the invite link, and the second is the code.
+		const joinMail = (await waitForMail('emil@example.com', 2)).at(-1)
+		assert.equal(joinMail.subject, 'Your code to join the Books')
+		assert.equal((await join('code/verify', { emailCode: 'CCCC-CCCC' })).status, 401)
+		const joined = await join('code/verify', { emailCode: codeOf(joinMail) })
+		assert.equal(joined.status, 200)
+		const emil = cookieOf(joined)
+		const emilAccount = await account(emil)
+		assert.deepEqual([emilAccount.person.name, emilAccount.person.email, emilAccount.passkeys.length, emilAccount.grant.role, emilAccount.passkeyCheck],
+			['Emil Mailer', 'emil@example.com', 0, 'owner', false])
+		// The invite opened once, and its code works once.
+		assert.equal((await fetch(mailed.invite.link)).status, 404)
+		assert.equal((await join('code/verify', { emailCode: codeOf(joinMail) })).status, 404)
+		// An owner with no passkey works in the Books and changes no access: that needs a passkey.
+		assert.equal(await opens(emil), true)
+		const noPasskey = await invite(emil, { name: 'Friend', role: 'viewer' })
+		assert.deepEqual([noPasskey.status, await noPasskey.json()], [403, { error: 'This change needs a passkey. Add a passkey under Sign-in, sign in with it, and try again.' }])
+		// They add a passkey in the first 10 minutes of the session, sign in with it, and change the access.
+		const emilKey = new Authenticator(url)
+		assert.equal((await write('passkeys', { response: emilKey.register(await (await write('passkeys/options', {}, emil)).json()) }, emil)).status, 200)
+		const emilSigned = await passkeySignIn(url, emilKey)
+		assert.equal((await invite(emilSigned.cookie, { name: 'Friend of Emil', role: 'viewer' })).status, 200)
+		// Later sign-ins of a person with no passkey are codes to the same address.
+		const lone = await call('invite_person', { name: 'Lone Reader', role: 'viewer', email: 'lone@example.com' })
+		const loneCode = lone.invite.link.split('/').at(-1)
+		await postJson(url, '/ledger/auth/invite/code', { code: loneCode, name: 'Lone Reader' })
+		const loneJoined = await postJson(url, '/ledger/auth/invite/code/verify', { code: loneCode, name: 'Lone Reader', emailCode: codeOf((await waitForMail('lone@example.com', 2)).at(-1)) })
+		assert.equal(loneJoined.status, 200)
+		await ask('lone@example.com')
+		const loneAgain = await verify('lone@example.com', codeOf((await waitForMail('lone@example.com', 3)).at(-1)), '203.0.113.47')
+		assert.equal(loneAgain.status, 200)
+		assert.equal((await account(cookieOf(loneAgain))).person.name, 'Lone Reader')
+		// A session of a code that is older than 10 minutes adds no passkey: the person signs in again first.
+		const lonePerson = (await account(cookieOf(loneAgain))).person.id
+		const oldCode = 'ledger_session=' + '5'.repeat(64)
+		session.run(hash('5'.repeat(64)), lone.grant.id, lonePerson, ago(3600), ago(-3600), ago(30), null)
+		const tooLate = await write('passkeys/options', {}, oldCode)
+		assert.deepEqual([tooLate.status, (await tooLate.json()).reauth], [403, undefined])
+		// An invite with no address, and one whose address a person already has, need a passkey.
+		const plain = await call('invite_person', { name: 'No Address', role: 'viewer' })
+		assert.equal((await (await fetch(plain.invite.link)).text()).includes('Email a code'), false)
+		assert.equal((await postJson(url, '/ledger/auth/invite/code', { code: plain.invite.link.split('/').at(-1), name: 'No Address' })).status, 404)
+		const taken = await call('invite_person', { name: 'Second Emil', role: 'viewer', email: 'emil@example.com' })
+		assert.equal((await (await fetch(taken.invite.link)).text()).includes('Email a code'), false)
+		assert.equal((await postJson(url, '/ledger/auth/invite/code', { code: taken.invite.link.split('/').at(-1), name: 'Second Emil' })).status, 404)
+
 		// The person sets the address that takes their codes, with a passkey check. Two people do not share one.
 		assert.equal((await write('email', { email: 'ines@example.com' })).status, 409)
 		assert.equal((await write('email', { email: 'not an address' })).status, 400)

@@ -139,8 +139,12 @@ export function renderEnroll({ error }: { error?: string } = {}) {
 	</main>` })
 }
 
-/** The page of an invite link: the person confirms their name and registers a passkey. */
-export function renderInvite({ code, name, role, returning }: { code: string; name: string; role: string; returning: boolean }) {
+/** The page of an invite link: the person confirms their name and registers a passkey, or joins with a code by email when the invite allows it. */
+export function renderInvite({ code, name, role, returning, emailTo = null }: {
+	code: string; name: string; role: string; returning: boolean
+	/** The address of the invite with its name hidden, when the person can join with a code by email in place of a passkey. */
+	emailTo?: string | null
+}) {
 	return renderDocument({ title: 'Register a passkey', styles: loginCss, body: `
 	<main data-auth="invite" data-code="${escapeHtml(code)}">
 		${mark}
@@ -155,6 +159,14 @@ export function renderInvite({ code, name, role, returning }: { code: string; na
 			<input id="name" name="name" autocomplete="name" maxlength="200" value="${escapeHtml(name)}" required${returning ? ' readonly' : ''}>
 			<button type="submit">Create a passkey</button>
 		</form>
+		${emailTo ? `<p class="or">or</p>
+		<button id="email-join" type="button" class="secondary">Email a code to ${escapeHtml(emailTo)}</button>
+		<form id="join-code-form" hidden>
+			<label for="join-code">Code from the email</label>
+			<input id="join-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required>
+			<button type="submit">Join with the code</button>
+		</form>
+		<p class="help">With a code, you sign in by email each time. A passkey is faster and safer, and you can add one later in Settings. A change of the access to the Books needs a passkey.</p>` : ''}
 	</main>
 	${script}` })
 }
