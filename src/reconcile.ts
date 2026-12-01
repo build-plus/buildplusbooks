@@ -162,13 +162,18 @@ export const unreconciledAccounts = (day: string) => `
 	)
 `
 
-/** A text that changes when a posting, a statement row, a duplicate record, a statement balance, or a reconciliation is added. */
+/**
+ * A text that changes when a posting, a statement row, a duplicate record, a
+ * statement balance, a reconciliation, or the post date of a row is added.
+ */
 const versionSql = `
 	SELECT (SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1)
 		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_import_rows)
 		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_import_duplicates)
 		|| '/' || (SELECT COALESCE(MAX(id), 0) FROM bank_statement_balances)
-		|| '/' || (SELECT COUNT(*) || ':' || COUNT(reopened_at) FROM bank_reconciliations) AS version
+		|| '/' || (SELECT COUNT(*) || ':' || COUNT(reopened_at) FROM bank_reconciliations)
+		-- A post date recorded on a statement row can move it to another statement.
+		|| '/' || (SELECT COUNT(post_date_recorded_by) FROM bank_import_rows) AS version
 `
 
 type Account = {
@@ -393,6 +398,8 @@ type Totals = {
 	lastSequence: number
 	lastRowId: number
 	lastDuplicateId: number
+	/** The rows of the account that took a post date after their import. */
+	postDatesRecorded: number
 	rowsBefore: string
 	rowsInPeriod: string
 	openingLines: string
@@ -606,6 +613,7 @@ async function reviewOnce(
 				(SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1) AS lastSequence,
 				(SELECT COALESCE(MAX(id), 0) FROM bank_import_rows) AS lastRowId,
 				(SELECT COALESCE(MAX(id), 0) FROM bank_import_duplicates) AS lastDuplicateId,
+				(SELECT COUNT(post_date_recorded_by) FROM bank_import_rows WHERE account_id = ?1) AS postDatesRecorded,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
 					WHERE r.account_id = ?1 AND ?3 IS NOT NULL AND ${statementDate('r')} < ?3 AND ${liveRow('r')}) AS rowsBefore,
 				(SELECT CAST(COALESCE(SUM(CAST(r.amount AS INTEGER)), 0) AS TEXT) FROM bank_import_rows AS r
@@ -994,7 +1002,7 @@ async function reviewOnce(
 		laterReconciliations: later.map(({ through: day, id }) => ({ through: day, id })),
 		journal: {
 			lineCount: totals.lineCount, rowCount: totals.rowCount, lastSequence: totals.lastSequence,
-			lastRowId: totals.lastRowId, lastDuplicateId: totals.lastDuplicateId,
+			lastRowId: totals.lastRowId, lastDuplicateId: totals.lastDuplicateId, postDatesRecorded: totals.postDatesRecorded,
 			version: version(firstVersion),
 			/** The latest active reconciliation of the account at the review. The completion needs it to stay the latest. */
 			latestId: active[0]?.id ?? null,
@@ -1079,16 +1087,18 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 				SELECT id FROM bank_reconciliations WHERE account_id = ?2 AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
 			) IS ?17 AND EXISTS (
 				SELECT 1 FROM accounts WHERE id = ?2 AND reconcile_from IS ?18 AND reconcile_opening_balance IS CAST(?19 AS INTEGER)
-			)
+			-- No statement row of the account took a post date after the review, which can move a row it counted.
+			) AND (SELECT COUNT(post_date_recorded_by) FROM bank_import_rows WHERE account_id = ?2) IS ?20
 		`).bind(
 			id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
 			journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
 			JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
 			JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
 			journal.latestId, report.account.reconcileFrom ?? null, report.account.reconcileOpeningBalance ?? null,
+			journal.postDatesRecorded,
 		).run()
 		if (!inserted.meta.changes) {
-			throw new LedgerError('A reconciliation of this account was reopened or completed, or its reconcileFrom changed, during this one. Run it again.', 409)
+			throw new LedgerError('A reconciliation of this account was reopened or completed, its reconcileFrom changed, or a statement row of it took a post date during this one. Run it again.', 409)
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
