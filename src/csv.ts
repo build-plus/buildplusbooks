@@ -6,7 +6,7 @@ import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
-import { putStatementCsv, recordStatementCsv } from './storage'
+import { checkStatementSources, linkStatement, putStatementCsv, recordStatementCsv, requireBucket } from './storage'
 
 const label = z.string().trim().min(1).max(128)
 const scenarioRef = z.string().min(1).max(64)
@@ -31,6 +31,8 @@ export const statementMappingSchema = z.object({
 export const importBankCsvSchema = z.object({
 	mode: z.enum(['preview', 'post']),
 	csv: statementCsvSchema,
+	sourceDocumentIds: z.array(z.string().regex(/^doc_[0-9a-f]{24}$/)).max(5).optional()
+		.describe('Original statement CSV or PDF document IDs returned by create_upload. On post, link them to the imported CSV.'),
 	accountId: label,
 	mapping: statementMappingSchema,
 	rows: z.array(z.object({
@@ -332,10 +334,8 @@ async function recordPostDate(db: D1Database, sourceKey: string, postDate: strin
 }
 
 /**
- * Previews a statement CSV or applies reviewed rows. A post keeps the CSV as
- * a document when the Worker has a bucket: the file goes to the bucket before
- * the first row links to the Journal, and its record links to the
- * fingerprint of the file. A preview stores nothing.
+ * Previews a statement CSV or applies reviewed rows. Before a post changes a row,
+ * keep the CSV and link the original documents to its fingerprint. Preview stores nothing.
  */
 export async function importBankCsv(db: D1Database, input: ImportInput, bucket?: R2Bucket) {
 	const { books, accounts } = await getBooksConfig(db)
@@ -422,11 +422,12 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 		? new Set((await db.prepare('SELECT id FROM contacts WHERE id IN (SELECT value FROM json_each(?))')
 			.bind(JSON.stringify(contactIds)).all<{ id: string }>()).results.map(({ id }) => id))
 		: new Set<string>()
-	// The file goes to the bucket once, before the first row of this call links to the Journal.
-	let kept: ReturnType<typeof putStatementCsv> | undefined
-	const keepFile = async () => {
-		if (bucket) await (kept ??= putStatementCsv(db, bucket, input.csv))
-	}
+	const store = requireBucket(bucket)
+	const sources = [...new Set(input.sourceDocumentIds)]
+	await checkStatementSources(db, store, sources)
+	let kept: Promise<string> | undefined
+	const keepFile = () => kept ??= putStatementCsv(db, store, input.csv)
+		.then(file => recordStatementCsv(db, file, { type: 'statement_file', id: fingerprint }, books, sources))
 	// The scenarios with a rule for a row that this call linked to the Journal. Each one runs after the rows.
 	const touched = new Set<string>()
 	for (const selection of input.rows ?? []) {
@@ -441,6 +442,9 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 					throw new LedgerError(`The Books have the post date ${stored.post_date} for this row, and the file has ${row.postDate}. A post date is recorded once.`)
 				}
 				if (row.postDate && row.postDateTarget) {
+					const documentId = await keepFile()
+					const link = { type: 'statement_row', id: row.postDateTarget.source_key } as const
+					await db.batch([...new Set([documentId, ...sources])].map(id => linkStatement(db, id, link)))
 					if (!await recordPostDate(db, row.postDateTarget.source_key, row.postDate)) {
 						throw new LedgerError('A later row replaced this row, or it is recorded as a duplicate, so it takes no post date. Preview the file again.')
 					}
@@ -581,9 +585,8 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 	}
 	// The scenarios of the rows that posted run against the Books, and each run is recorded.
 	const scenarioRuns = touched.size ? (await runAccountingScenarios(db, 'import', [...touched])).scenarios : []
-	// The record of the file, once a row of this call links to the Journal.
-	const linked = outcomes.some(({ status }) => !['needs_review', 'already_posted'].includes(status))
-	const documentId = kept && linked ? await recordStatementCsv(db, await kept, { type: 'statement_file', id: fingerprint }, books) : null
+	const documentId = kept && outcomes.some(({ status }) => !['needs_review', 'already_posted'].includes(status))
+		? await kept : null
 	return {
 		currency: books.currency, fingerprint, rows: outcomes, ...(scenarioRuns.length ? { scenarioRuns } : {}),
 		...(documentId ? { document: { id: documentId } } : {}),

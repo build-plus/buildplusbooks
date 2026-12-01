@@ -53,8 +53,9 @@ npm run deploy:book -- --book my-books --account YOUR_CLOUDFLARE_ACCOUNT_ID --se
 
 The command applies the D1 migrations, makes the R2 bucket that keeps the
 [documents](./docs/guide.md#documents) of the Books, deploys the Worker, and
-prints the Worker URL. When R2 is not turned on for the account, it deploys
-with no bucket and the Books store no file. It also writes `.books/my-books.json`. Keep that file. To update,
+prints the Worker URL. Enable R2 for the Cloudflare account before
+deploying so the Books can retain statement imports. The command writes
+`.books/my-books.json`. Keep that file. To update,
 run the same command again. It reuses the same D1 database. Add `--email`
 once to give the Worker the binding that Cloudflare sends email through; then
 choose the sender in **Settings** > **Email**. Before a deploy

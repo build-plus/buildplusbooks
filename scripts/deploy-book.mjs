@@ -42,26 +42,19 @@ function findDatabase(name, env) {
 	return matches[0]?.uuid
 }
 
-/**
- * Makes the R2 bucket of the documents if it is missing. The result is false
- * when the Cloudflare account has no R2: the Books then deploy with no bucket
- * and store no file, and a later run adds it.
- */
+/** Makes the R2 bucket of the documents if it is missing. */
 function ensureBucket(bucket, env) {
-	if (runWrangler(['r2', 'bucket', 'info', bucket], env, true).status === 0) return true
+	if (runWrangler(['r2', 'bucket', 'info', bucket], env, true).status === 0) return
 	const created = runWrangler(['r2', 'bucket', 'create', bucket], env, true)
-	if (created.status === 0) return true
+	if (created.status === 0) return
 	const output = `${created.stdout}\n${created.stderr}`
 	// The bucket exists and `info` could not read it, for example in another jurisdiction.
-	if (/\[code:\s*10004\]|already exists/i.test(output)) return true
+	if (/\[code:\s*10004\]|already exists/i.test(output)) return
 	// 10042: R2 is not turned on for the account. Cloudflare may ask for a payment method first, even for the free tier.
 	if (/\[code:\s*10042\]|enable R2|purchase R2/i.test(output)) {
-		console.warn(`R2 is not turned on for this Cloudflare account, so these Books deploy with no bucket and store no file.
-Turn on R2 in the Cloudflare dashboard (it has a free tier), and run this command again to add the bucket ${bucket}.`)
-		return false
+		throw new Error(`Turn on R2 in the selected Cloudflare account, then run this command again to add the bucket ${bucket}. Posting statement imports requires this bucket.`)
 	}
 	requireSuccess(created, `Creating the R2 bucket ${bucket}`)
-	return true
 }
 
 function requireNewWorker(name, env) {
@@ -213,7 +206,8 @@ function main() {
 	}
 	if (!binding.database_id) saveDatabaseId(path, config, remoteId)
 	// The bucket of the documents. Books deployed before document storage get it on the next run.
-	if (!config.r2_buckets && !values['no-documents'] && ensureBucket(bucketName, env)) {
+	if (!config.r2_buckets && !values['no-documents']) {
+		ensureBucket(bucketName, env)
 		config.r2_buckets = [{ binding: 'DOCUMENTS', bucket_name: bucketName }]
 		writeConfig(path, config)
 	}

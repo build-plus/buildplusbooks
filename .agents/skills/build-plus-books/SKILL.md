@@ -62,6 +62,12 @@ Only an owner does this, on the request of the owner of the Books. Give the lowe
 ## Import a bank CSV
 
 Use `npm run import:bank -- file.csv options.json` from a local checkout.
+Posting requires document storage. If you extract a statement PDF or
+transform a bank CSV, upload the original first with `npm run upload`
+or `create_upload` and its signed PUT. Pass the returned document ID in
+`sourceDocumentIds` in the options file or the MCP import post. For a
+PDF that supports a manual entry, upload it first and link it to the
+entry with `link_document`.
 The CLI sends the file to the Books. Keep the CSV and token out of chat.
 Use the importer for posting, matching, and corrections so Books can track
 source rows and protect against duplicates.
@@ -128,7 +134,7 @@ Reconcile each statement after you import its rows, and reconcile each account m
 
 ## Store and find documents
 
-Read `documents.stored` in `get_books_config`. When it is false, the Books keep no file and each document tool says that storage is off: tell the owner that `npm run deploy:book` adds the bucket.
+Read `documents.stored` in `get_books_config`. When it is false, the Books keep no file, each document tool says that storage is off, and an `import_bank_csv` post is refused (a preview still works): tell the owner to turn on R2 for the Cloudflare account and run `npm run deploy:book` again to add the bucket.
 
 - The Books keep the statement CSV of each import post and of each completed reconciliation by themselves. Do not upload those again.
 - To store a receipt, the PDF of a statement, or a source file such as the Bill of a supplier, use `npm run upload -- <file> --kind receipt|statement_pdf|statement_csv|source [--link <type>:<id>]` from a local checkout. A file never goes through a tool call. Without the checkout, call `create_upload` with the kind, the file name, the content type, the size, and the SHA-256, and send the file with `curl -T <file> "<uploadUrl>"`. The URL takes that one file once in the next 15 minutes. Read `get_upload` when the result is unclear: after `failed` or `expired`, ask for a new URL.

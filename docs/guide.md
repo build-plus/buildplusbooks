@@ -392,6 +392,22 @@ or two amount columns. A normalized file can use `Date,Description,Amount`.
 Map a stable Transaction ID when available. Keep the original columns in
 a transformed file so Books can identify the full row.
 
+Posting a statement requires the `DOCUMENTS` R2 binding. The CLI stores
+the original CSV bytes under their SHA-256 before posting a batch. The
+Worker keeps the text of a direct MCP import before applying its rows.
+The entry's documents include the sources of its statement rows. A
+preview does not store a file.
+
+For a PDF statement, upload the PDF first with
+`npm run upload -- statement.pdf --kind statement_pdf` or
+`create_upload` followed by a PUT to its signed URL. Extract and review
+the rows, then pass the original PDF's returned ID in
+`sourceDocumentIds` in the CLI options or the `import_bank_csv` post.
+If you transform a bank CSV outside the importer, upload its original
+and pass its ID the same way. The Books link the original to the
+import. Use `get_journal_entry` and `get_document` to trace and download
+the evidence.
+
 Amounts use debit-positive signs. A card charge credits the card liability.
 A card payment debits it. For a signed export that shows charges as positive,
 set `inflowsPositive` to `false`. For separate debit and credit columns,
@@ -426,11 +442,9 @@ file, the output lists `chunks`, each with its `fingerprint`, `firstRow`, and
 one part, the CLI stops. Download a shorter period. Without the CLI, send
 files within the limits.
 
-With [document storage](#documents), a post keeps the CSV text that it read
-as a document linked to the fingerprint of the file, and the result gives
-its ID in `document`. For a file that went in parts, the CLI also uploads the
-whole file once and links it to the fingerprint of each part. A preview
-stores nothing.
+The result gives the stored CSV ID in `document`. In CLI output this is
+the original file. In a direct MCP post it is the CSV text the Worker
+received.
 
 ```json
 {
@@ -842,12 +856,10 @@ has no public address.
 [Document storage decision](./decisions/document-storage.md)
 
 `get_books_config` shows `documents.stored`. A Worker with no `DOCUMENTS`
-bucket stores no file: imports, reconciliations, and exports work as before,
-and each document tool says that storage is off. `npm run deploy:book` makes
-the bucket `ledger-<slug>-documents` and adds it to `.books/<slug>.json`. R2
-has a free tier, and Cloudflare may ask for a payment method to turn it on.
-When R2 is off for the account, the command says so and deploys with no
-bucket. Run it again after you turn R2 on.
+bucket can preview statements and run exports. Posting a statement
+requires storage. Enable R2 in your Cloudflare account and run
+`npm run deploy:book` to create `ledger-<slug>-documents` and bind it to
+your Worker.
 
 ### What is stored
 
@@ -855,7 +867,7 @@ bucket. Run it again after you turn R2 on.
 | --- | --- | --- |
 | The CSV text of an `import_bank_csv` post | The Worker, in the same call | The fingerprint of the file |
 | The `statementFile` of a `reconcile_account` that completes | The Worker | The reconciliation |
-| A whole statement CSV that the CLI sent in parts | `npm run import:bank` | The fingerprint of each part |
+| The original statement CSV, before any part posts | `npm run import:bank` | The fingerprint of each part that posts |
 | A statement PDF, a receipt, a source file | An upload | The record that the upload or `link_document` names, or nothing yet |
 | An export of a closed period | The Worker, at its first download | The stored export |
 

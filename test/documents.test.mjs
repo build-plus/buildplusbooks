@@ -182,17 +182,16 @@ test('A reconciliation that completes keeps its statement file', { timeout: 120_
 	assert.equal((await owner.call('list_documents')).documents.length, 2)
 })
 
-test('Books with no bucket import and export as before, and the document tools say that storage is off', { timeout: 120_000 }, async (t) => {
+test('Books without a bucket can preview and export, and refuse to post a statement', { timeout: 120_000 }, async (t) => {
 	const { url, storage, owner } = await books(t, { documents: false })
 	assert.deepEqual((await owner.call('get_books_config')).documents, { stored: false })
-	const posted = await owner.call('import_bank_csv', {
-		mode: 'post', csv: statement, accountId: 'cash', mapping, rows: [{ rowNumber: 2, offsetAccountId: 'sales' }],
-	})
-	assert.equal(posted.rows[0].status, 'posted')
-	assert.equal(posted.document, undefined)
+	const input = { csv: statement, accountId: 'cash', mapping }
+	assert.equal((await owner.call('import_bank_csv', { ...input, mode: 'preview' })).rows[0].status, 'ready')
+	await owner.refused('import_bank_csv', {
+		...input, mode: 'post', rows: [{ rowNumber: 2, offsetAccountId: 'sales' }],
+	}, /Document storage is off/)
+	assert.deepEqual((await owner.call('list_journal_entries')).entries, [])
 	assert.deepEqual(await bucketFiles(storage), [])
-	const entry = await owner.call('get_journal_entry', { entryId: posted.rows[0].journalEntryId })
-	assert.deepEqual(entry.documents, [])
 	await owner.refused('list_documents', {}, /Document storage is off/)
 	await owner.refused('get_document', { documentId: 'doc_000000000000000000000000' }, /Document storage is off/)
 	const exported = await fetch(url + '/exports/csv/trial-balance?asOf=2026-03-31', { headers: { Authorization: 'Bearer ' + agentToken } })
@@ -443,26 +442,39 @@ test('The CLI uploads a file, and keeps a statement that went in parts as one wh
 	// The same file again is not sent again.
 	assert.equal(cli('scripts/upload-document.mjs', receiptPath, '--kind', 'receipt').id, document.id)
 
-	// A statement of 1,200 rows goes in two parts. The Worker keeps the part that posts, and the CLI keeps the whole file.
+	const pdf = fileOf('application/pdf', 3000, 7)
+	const pdfPath = join(storage, 'bank-statement.pdf')
+	await writeFile(pdfPath, pdf)
+	const source = cli('scripts/upload-document.mjs', pdfPath, '--kind', 'statement_pdf')
+
+	// A statement of 1,200 rows goes in two parts. Both link to the whole file and the original PDF.
 	const rows = Array.from({ length: 1200 }, (_, index) =>
 		`2026-03-${String(index % 28 + 1).padStart(2, '0')},Card sale ${index + 1},${index + 1}.00`)
-	const whole = 'Date,Description,Amount\n' + rows.join('\n') + '\n'
+	const whole = '\uFEFFDate,Description,Amount\r\n' + rows.join('\r\n') + '\r\n'
 	const csvPath = join(storage, 'march.csv')
 	const optionsPath = join(storage, 'options.json')
 	await writeFile(csvPath, whole)
-	await writeFile(optionsPath, JSON.stringify({ accountId: 'cash', mapping, rows: [{ rowNumber: 2, offsetAccountId: 'sales' }, { rowNumber: 1201, offsetAccountId: 'sales' }] }))
+	await writeFile(optionsPath, JSON.stringify({ accountId: 'cash', mapping, sourceDocumentIds: [source.id], rows: [{ rowNumber: 2, offsetAccountId: 'sales' }, { rowNumber: 1201, offsetAccountId: 'sales' }] }))
 	const imported = cli('scripts/import-bank.mjs', csvPath, optionsPath)
 	assert.equal(imported.chunks.length, 2)
 	assert.deepEqual(imported.rows.map(({ status }) => status), ['posted', 'posted'])
 	assert.equal(imported.document.sha256, sha256(whole))
 	const stored = await owner.call('get_document', { documentId: imported.document.id })
 	assert.deepEqual([stored.kind, stored.fileName, stored.size], ['statement_csv', 'march.csv', Buffer.byteLength(whole)])
+	assert.deepEqual(Buffer.from(await (await fetch(stored.download.downloadUrl)).arrayBuffer()), Buffer.from(whole))
 	assert.deepEqual(stored.links.map(({ type, id }) => [type, id]), imported.chunks.map(({ fingerprint }) => ['statement_file', fingerprint]))
-	// Each part is a document of its own, and the fingerprint of a part finds both.
+	const fromPdf = await owner.call('get_document', { documentId: source.id })
+	assert.deepEqual(Buffer.from(await (await fetch(fromPdf.download.downloadUrl)).arrayBuffer()), pdf)
 	const ofPart = await owner.call('list_documents', { entityType: 'statement_file', entityId: imported.chunks[0].fingerprint })
-	assert.deepEqual(ofPart.documents.map(({ sha256: hash }) => hash).sort(), [imported.chunks[0].fingerprint, sha256(whole)].sort())
+	assert.deepEqual(ofPart.documents.map(({ sha256: hash }) => hash).sort(), [imported.chunks[0].fingerprint, sha256(whole), sha256(pdf)].sort())
 	const row = await owner.call('get_journal_entry', { entryId: imported.rows[0].journalEntryId })
-	assert.equal(row.documents.length, 2)
+	assert.ok(row.documents.some(({ id }) => id === source.id))
+	assert.ok(row.documents.some(({ id }) => id === stored.id))
+	assert.equal(row.documents.length, 3)
+	await owner.refused('import_bank_csv', {
+		mode: 'post', csv: statement, accountId: 'cash', mapping, sourceDocumentIds: [document.id],
+		rows: [{ rowNumber: 2, offsetAccountId: 'sales' }],
+	}, /must be a statement CSV or PDF/)
 	// A statement row takes a link by its sourceKey.
 	const linked = await owner.call('link_document', { documentId: document.id, link: { type: 'statement_row', id: row.statementRows[0].sourceKey } })
 	assert.match(linked.links.at(-1).label, /^2026-03-01 Card sale 1$/)

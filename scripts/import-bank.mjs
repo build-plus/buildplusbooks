@@ -14,7 +14,8 @@ async function run() {
 	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) {
 		throw new Error('Use an HTTPS Ledger URL.')
 	}
-	const [csv, optionsText] = await Promise.all([readFile(csvPath, 'utf8'), readFile(optionsPath, 'utf8')])
+	const [bytes, optionsText] = await Promise.all([readFile(csvPath), readFile(optionsPath, 'utf8')])
+	const csv = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
 	const options = JSON.parse(optionsText)
 	const selectedPreviewRows = new Set(options.previewRows ?? [])
 	const isPreview = !options.rows?.length
@@ -41,6 +42,14 @@ async function run() {
 		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
 	}))
 	try {
+		const sourceDocumentIds = [...new Set(options.sourceDocumentIds ?? [])]
+		let original
+		if (!isPreview && calls.length) {
+			original = await uploadDocument(client, {
+				bytes, kind: 'statement_csv', fileName: basename(csvPath), contentType: 'text/csv',
+			})
+			if (!sourceDocumentIds.includes(original.id)) sourceDocumentIds.push(original.id)
+		}
 		let currency
 		let fingerprint
 		const results = []
@@ -57,6 +66,7 @@ async function run() {
 						accountId: options.accountId,
 						mapping: options.mapping,
 						rows: group,
+						...(group ? { sourceDocumentIds } : {}),
 					},
 				})
 				if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
@@ -93,20 +103,7 @@ async function run() {
 		const file = !split ? { fingerprint } : {
 			chunks: await Promise.all(parts.map(async ({ csv: text, firstRow, lastRow }) => ({ fingerprint: await statementFingerprint(text), firstRow, lastRow }))),
 		}
-		// The Books keep the text of each part that posts. A file that went in parts is also kept whole, as it
-		// came from the bank, with a link to the fingerprint of each part.
-		if (split && !isPreview && rows.some((row) => !['needs_review', 'already_posted'].includes(row.status))) {
-			try {
-				const document = await uploadDocument(client, {
-					bytes: Buffer.from(csv, 'utf8'), kind: 'statement_csv', fileName: basename(csvPath), contentType: 'text/csv',
-					links: file.chunks.map((chunk) => ({ type: 'statement_file', id: chunk.fingerprint })),
-				})
-				file.document = { id: document.id, sha256: document.sha256 }
-			} catch (error) {
-				// The rows are posted. Books with no bucket keep no file, and a file above 25 MB is not kept whole.
-				file.documentNotStored = error.message
-			}
-		}
+		if (original) file.document = { id: original.id, sha256: original.sha256 }
 		process.stdout.write(JSON.stringify({
 			currency, ...file, counts, rows: visible, ...(scenarioRuns.size ? { scenarioRuns: [...scenarioRuns.values()] } : {}),
 		}, null, 2) + '\n')

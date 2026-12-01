@@ -346,8 +346,12 @@ export async function documentStatements(
 export async function putStatementCsv(db: D1Database, bucket: R2Bucket, csv: string) {
 	const bytes = encoder.encode(csv)
 	const sha256 = await sha256Hex(bytes)
-	const existing = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(sha256).first<{ id: string }>()
-	if (!existing) await bucket.put(objectKey(sha256), bytes, { sha256, httpMetadata: { contentType: 'text/csv' } })
+	const existing = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ?')
+		.bind(sha256).first<{ id: string; purgedAt: string | null }>()
+	if (existing?.purgedAt) throw new LedgerError('The source CSV was purged. Upload a current statement before importing.', 409)
+	if (!existing || !await bucket.head(objectKey(sha256))) {
+		await bucket.put(objectKey(sha256), bytes, { sha256, httpMetadata: { contentType: 'text/csv' } })
+	}
 	return { sha256, size: bytes.length, existingId: existing?.id ?? null }
 }
 
@@ -369,16 +373,38 @@ export async function recordStatementCsv(
 	db: D1Database,
 	file: { sha256: string; size: number; existingId?: string | null },
 	link: LinkRef,
-	books?: RetentionBooks,
+	books: RetentionBooks,
+	sources: string[],
 ) {
+	const originalLinks = sources.filter(id => id !== file.existingId).map(id => linkStatement(db, id, link))
 	if (file.existingId) {
-		await linkStatement(db, file.existingId, link).run()
+		await db.batch([linkStatement(db, file.existingId, link), ...originalLinks])
 		return file.existingId
 	}
-	await db.batch(await statementCsvStatements(db, file, link, undefined, books))
+	await db.batch([...await statementCsvStatements(db, file, link, undefined, books), ...originalLinks])
 	const row = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(file.sha256).first<{ id: string }>()
 	if (!row) throw new Error('The document is missing after the insert.')
 	return row.id
+}
+
+/** Confirms that the original statements named in an import still have their bytes. */
+export async function checkStatementSources(db: D1Database, bucket: R2Bucket, ids: string[]) {
+	if (!ids.length) return
+	const { results } = await db.prepare(`
+		SELECT id, kind, sha256, size, purged_at AS purgedAt FROM documents
+		WHERE id IN (SELECT value FROM json_each(?))
+	`).bind(JSON.stringify(ids)).all<{ id: string; kind: DocumentKind; sha256: string; size: number; purgedAt: string | null }>()
+	if (results.length !== ids.length) throw new LedgerError('An original statement document does not exist.', 404)
+	await Promise.all(results.map(async ({ id, kind, sha256, size, purgedAt }) => {
+		if (kind !== 'statement_csv' && kind !== 'statement_pdf') {
+			throw new LedgerError(`Document ${id} must be a statement CSV or PDF.`)
+		}
+		if (purgedAt) throw new LedgerError(`The Books purged original statement ${id}.`, 409)
+		const object = await bucket.head(objectKey(sha256))
+		if (object?.size !== size || object.checksums.toJSON().sha256 !== sha256) {
+			throw new LedgerError(`The Books could not verify the stored bytes of original statement ${id}.`, 409)
+		}
+	}))
 }
 
 // --- Download ----------------------------------------------------------------------

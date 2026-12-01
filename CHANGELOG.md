@@ -1,5 +1,16 @@
 # Changes
 
+## Unreleased
+
+### Changelog
+
+- **Statement imports keep their source files.** An `import_bank_csv` post now needs the `DOCUMENTS` R2 bucket; without it a post is refused and a preview still works. Before the first row of a call changes, the Worker stores the CSV text and links it to the fingerprint of the file. A post takes `sourceDocumentIds` (up to five statement PDFs or CSVs uploaded with `create_upload` or `npm run upload`), checks that their bytes are still in the bucket, and links them to the import, so `get_journal_entry` lists the original statement with each row. `npm run import:bank` uploads the original file before the first part posts (also for a file that does not split) and reads it as strict UTF-8, so a file in another encoding is refused rather than altered. A CSV whose earlier copy was purged is refused, and a stored CSV whose bytes are missing from the bucket is written again.
+- `npm run deploy:book` stops with a message when R2 is not turned on for the Cloudflare account, instead of deploying with no bucket. `--no-documents` still deploys with no bucket.
+
+### Upgrade
+
+Books deployed with no bucket can no longer post statements. Turn on R2 for the Cloudflare account and run `npm run deploy:book` again to add `ledger-<slug>-documents`. No migration.
+
 ## 0.5.1
 
 ### Changelog

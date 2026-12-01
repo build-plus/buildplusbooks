@@ -68,10 +68,10 @@ bytes go to it with `curl` or the CLI. The two files that the Worker already
 holds from a tool call, the CSV text of an import post and the statement
 file of a completed reconciliation, it stores itself.
 
-The import puts the file in the bucket before the first row links to the
-Journal, and records the document after. If the record fails, an object with
-no row stays in the bucket. The next post of the same file writes the same
-key, and `verify_documents` lists the object.
+The import puts the file in the bucket and records the source links
+before it applies the first row. If a failed write leaves a file that
+supports no posted row, an owner can review it in Documents.
+`verify_documents` lists R2 objects that have no D1 record.
 
 ## A viewer downloads documents
 
@@ -119,14 +119,19 @@ close record and does not stop the close: a lost receipt should not hold the
 books of a month open. A bucket lock on the `sha256/` prefix makes R2 itself
 refuse a delete.
 
-## The bucket is optional
+## The bucket is required for posting imports
 
-The `DOCUMENTS` binding is optional in the code. Without it, imports,
-reconciliations, and exports work as before, and the document tools say that
-storage is off. So a deployment from before this decision keeps working
-until its owner adds the bucket, and an account where R2 is not turned on
-can still run the Books. `wrangler.jsonc` names the bucket, and `deploy:book`
-makes `ledger-<slug>-documents`.
+The `DOCUMENTS` binding holds each statement import's source files.
+Without it, a statement can preview but cannot post. Other ledger
+operations, including exports, can run without the binding.
+`wrangler.jsonc` names the bucket, and `deploy:book` makes
+`ledger-<slug>-documents`.
+
+The CLI stores the original CSV before any batch posts. MCP posts store
+the supplied CSV before applying rows. A caller can upload the original
+PDF or CSV and pass its document ID in `sourceDocumentIds` to associate
+it with an import. The Books keep originals by byte hash and make them
+available from the journal. Existing entries can have no source file.
 
 ## Not here
 
