@@ -283,3 +283,66 @@ test('A reversal has no reversal', async (t) => {
 	assert.deepEqual([again.reversesEntryId, again.reversedByEntryId], [null, null])
 	assert.equal((await owner.call('get_profit_and_loss', { from: '2026-06-01', to: '2026-06-30' })).revenue, '50000')
 })
+
+test('The database checks the balance due and the customer credit in the posting', async (t) => {
+	const { owner, key, post, contact, invoice } = await books(t)
+	const customer = await contact('Ivy')
+	const work = { description: 'Work', revenueAccountId: 'sales', unitPrice: '10000' }
+	const issued = await invoice(customer, 'INV-30', '2026-03-01', [work])
+	const control = (id, amount) => line('receivables', amount, { source: { type: 'invoice', id } })
+	// The entry that a second payment posts when two calls read the same balance due: the tool refuses it
+	// before the posting, so the test posts it with the source of the tool.
+	const payment = (id, amount, type = 'invoice_payment') => ({
+		postingDate: '2026-03-10', idempotencyKey: key(), source: { type, id }, contactId: customer,
+		lines: [line('cash', amount), control(id, '-' + amount)],
+	})
+	await owner.call('post_journal_entry', payment(issued.id, '6000'))
+	await owner.refused('post_journal_entry', payment(issued.id, '6000'), /balance due of the document/)
+	await owner.refused('post_journal_entry', payment(issued.id, '6000', 'bank_csv'), /balance due of the document/)
+	assert.equal((await owner.call('get_invoice', { invoiceId: issued.id })).balanceDue, '4000')
+	// A manual entry of an accountant has no such source and can pay beyond the total.
+	const manual = await owner.call('post_journal_entry', { ...payment(issued.id, '6000'), source: undefined })
+	assert.equal((await owner.call('get_invoice', { invoiceId: issued.id })).balanceDue, '-2000')
+	await owner.call('reverse_journal_entry', { entryId: manual.id, postingDate: '2026-03-10', idempotencyKey: key() })
+
+	// A payment of a void Invoice, and of a draft, is refused.
+	const cancelled = await invoice(customer, 'INV-31', '2026-03-02', [work])
+	await owner.call('void_invoice', { invoiceId: cancelled.id, postingDate: '2026-03-03' })
+	await owner.refused('post_journal_entry', payment(cancelled.id, '1000'), /balance due of the document/)
+	const draft = await owner.call('save_invoice', { contactId: customer, number: 'INV-32', issueDate: '2026-03-04', lines: [work] })
+	await owner.refused('post_journal_entry', payment(draft.id, '1000'), /balance due of the document/)
+
+	// The use of a customer credit leaves the credit at zero or more.
+	const overpaid = await invoice(customer, 'INV-33', '2026-03-05', [work])
+	await owner.call('record_invoice_payment', { invoiceId: overpaid.id, postingDate: '2026-03-06', idempotencyKey: key(), amount: '11500', accountId: 'cash' })
+	const use = (amount) => ({
+		postingDate: '2026-03-11', idempotencyKey: key(), source: { type: 'customer_credit_application', id: issued.id }, contactId: customer,
+		lines: [line('customer-credits', amount, { source: { type: 'customer_credit', id: customer } }), control(issued.id, '-' + amount)],
+	})
+	await owner.refused('post_journal_entry', use('2000'), /credit of the customer/)
+	await owner.call('post_journal_entry', use('1500'))
+	const aging = await owner.call('get_receivables_aging', { asOf: '2026-03-31' })
+	assert.deepEqual(aging.customerCredits, [])
+
+	// A Bill: a payment beyond the balance due and a payment of a void Bill are refused.
+	const supplier = await contact('Supply Co')
+	const bill = async (number) => owner.call('approve_bill', { billId: (await owner.call('save_bill', {
+		contactId: supplier, number, billDate: '2026-03-01', lines: [{ description: 'Paper', unitPrice: '8000', accountId: 'materials' }],
+	})).id })
+	const first = await bill('B-1')
+	const billPayment = (id, amount) => ({
+		postingDate: '2026-03-12', idempotencyKey: key(), source: { type: 'bill_payment', id }, contactId: supplier,
+		lines: [line('payables', amount, { source: { type: 'bill', id } }), line('cash', '-' + amount)],
+	})
+	await owner.call('post_journal_entry', billPayment(first.id, '5000'))
+	await owner.refused('post_journal_entry', billPayment(first.id, '5000'), /balance due of the document/)
+	const second = await bill('B-2')
+	await owner.call('void_bill', { billId: second.id, postingDate: '2026-03-13' })
+	await owner.refused('post_journal_entry', billPayment(second.id, '1000'), /balance due of the document/)
+	// The tools still work to the cent.
+	const settled = await owner.call('record_bill_payment', { billId: first.id, postingDate: '2026-03-14', amount: '3000', accountId: 'cash', idempotencyKey: key() })
+	assert.equal(settled.bill.settlement, 'settled')
+	const rest = await owner.call('record_invoice_payment', { invoiceId: issued.id, postingDate: '2026-03-15', idempotencyKey: key(), amount: '2500', accountId: 'cash' })
+	assert.equal(rest.invoice.settlement, 'settled')
+	await post('2026-03-16', [line('cash', '100'), line('sales', '-100')])
+})

@@ -30,8 +30,19 @@ The aging reports and two close checks compare the control accounts with the
 documents. A line of a receivable or payable account with no document shows
 as an unlinked balance.
 
-The Worker reads the balance due before it posts a payment. Two payments of
-one document at the same time can post more than the balance due. The aging
-report shows the result as a negative balance. A guard in the posting batch
-is later work.
+The Worker reads the balance due before it posts a payment, so two calls at
+the same time both read the balance from before the other. A database trigger
+checks the balance again in the batch of the posting, where one batch writes
+at a time. For an entry of a document tool or of the bank import, it needs an
+issued Invoice or an approved Bill and a balance due of zero or more after
+the entry. A void leaves the balance due at zero, so a payment that lands
+during a void stops it. The use of a customer credit leaves the credit of the
+customer at zero or more. The Worker reports a refusal as a conflict: read
+the document and try again.
+[Balance guard](../../migrations/0011_document_balance_guards.sql)
+
+The trigger tells the entries of the tools by their source. A manual entry of
+an accountant with a control line has another source, or none, and can pay a
+document beyond its total. The cash basis reports that part as unapplied, and
+the aging report shows a negative balance.
 [Accounting scenarios](../accounting-scenarios.md#settle-an-invoice-in-parts)
