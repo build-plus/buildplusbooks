@@ -40,6 +40,8 @@ test('Reads quoted commas, quotes, and newlines, a BOM, and CRLF like the Books'
 	assert.throws(() => readStatementCsv('Date,Description\n2026-01-02,"Open'), /quoted CSV field is incomplete/)
 	assert.throws(() => readStatementCsv('Date,Description\n2026-01-02,Say "x"'), /quote marks/)
 	assert.throws(() => readStatementCsv('Date,Description\n\n'), /at least one transaction/)
+	assert.throws(() => readStatementCsv('Date,Date\n2026-01-02,2026-01-02'), /duplicate column names/)
+	assert.throws(() => readStatementCsv(csv, 2), /at most 2 transactions/)
 })
 
 test('A file that fits is one part with its own text', () => {

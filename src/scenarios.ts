@@ -95,7 +95,7 @@ export const upsertAccountingScenarioSchema = z.strictObject({
 }).refine(({ confirmedBy, confirmedOn }) => (confirmedBy === undefined) === (confirmedOn === undefined),
 	'Give confirmedBy with confirmedOn.')
 export const runAccountingScenarioSchema = z.strictObject({ id: scenarioId })
-export const runAccountingScenariosSchema = z.strictObject({})
+export const runAccountingScenariosSchema = runAccountingScenarioSchema.partial()
 export const listAccountingScenariosSchema = z.strictObject({
 	after: scenarioId.optional(),
 	limit: z.number().int().min(1).max(50).default(20),

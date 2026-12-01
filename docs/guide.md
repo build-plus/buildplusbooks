@@ -164,7 +164,9 @@ copy.
 ## Agent tools
 
 - Access: `get_my_access`, `list_access`, `grant_access`, `revoke_access`.
-- Settings: `get_books_config`, `configure_books`.
+- Settings: `get_books_config({view: "summary"})` for settings and close
+  status. The default full view also gives the chart and coding.
+  `configure_books` sets up and updates the Books.
 - Journal: `post_journal_entry`, `reverse_journal_entry`, `recode_journal_entry`, `list_journal_entries`,
   `get_journal_entry`.
 - Contacts: `save_contact`, `get_contact`, `list_contacts`. A Contact is a customer or a
@@ -184,8 +186,8 @@ copy.
   Balance Sheet compares dates. See [Reports](#reports).
 - Exports: `export_csv`, `export_year_end_package`. See
   [Export the Books](#export-the-books).
-- Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`,
-  `run_accounting_scenarios`. See [Custom accounting scenarios](#custom-accounting-scenarios).
+- Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, and
+  `run_accounting_scenarios` for one scenario or all of them. See [Custom accounting scenarios](#custom-accounting-scenarios).
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows, and
   posts a row again after a reversal of its entry. `mark_duplicate_statement_row` records a row
   imported twice.
@@ -633,6 +635,10 @@ basis.
 
 ### CSV files
 
+Set `includeText: false` on `export_csv` to get the row count, totals, and
+file link without putting the CSV text in the response. With the default,
+the result includes the text if it fits within 100,000 characters.
+
 | Report | Dates | Rows |
 | --- | --- | --- |
 | `journal` | `from`, `to` | One row for each Journal Line: entry number and ID, posting and event date, memo, Contact, line number, account, debit, credit, a `coding_<dimension>` column for each dimension, source, and the grant that posted it |
@@ -839,12 +845,12 @@ reversed are not rows of the rule. Pin one Journal Entry with `journal_entry`
 only for a single decision, since a pinned entry says nothing about the next
 row.
 
-A Viewer lists scenarios and runs them. `run_accounting_scenario({id})`
-returns the expected and actual value of each check.
-`run_accounting_scenarios()` runs each scenario and returns a summary with
-the failed checks. Each run of these tools, of a close, and of a statement
-import is recorded with its grant, the revision, and the results. To revise a
-scenario, send its current revision as `expectedRevision` and include every
+A Viewer lists scenarios and runs them. `run_accounting_scenarios({id})`
+returns the expected and actual value of each check for one scenario. Call
+it without an ID to run every scenario and get a summary with the failed
+checks. The previous name `run_accounting_scenario({id})` still works.
+The Books record each run from a tool call, close, or import with its grant, revision,
+and results. To revise a scenario, send its current revision as `expectedRevision` and include every
 check to keep. The Books keep each revision. Investigate a failure before you
 change an expectation, and change it only with the approval of the owner.
 

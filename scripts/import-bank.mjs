@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { splitStatementCsv, statementFingerprint } from './statement-file.mjs'
+import { MAX_POST_ROWS, splitStatementCsv, statementFingerprint } from './statement-file.mjs'
 
 async function run() {
 	const [csvPath, optionsPath] = process.argv.slice(2)
@@ -31,7 +31,7 @@ async function run() {
 			else rows.push({ rowNumber: selection.rowNumber, status: 'needs_review', error: 'The selected row is not in this CSV.', candidates: [] })
 		}
 		selections.forEach((group, index) => {
-			for (let start = 0; start < group.length; start += 5) calls.push({ part: parts[index], rows: group.slice(start, start + 5) })
+			for (let start = 0; start < group.length; start += MAX_POST_ROWS) calls.push({ part: parts[index], rows: group.slice(start, start + MAX_POST_ROWS) })
 		})
 	} else calls.push(...parts.map((part) => ({ part, rows: undefined })))
 	const client = new Client({ name: 'ledger-csv-import', version: '0.1.0' })

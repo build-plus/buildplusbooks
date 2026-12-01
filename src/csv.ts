@@ -5,11 +5,12 @@ import { getBillPayable } from './bills'
 import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
+import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
 
 const label = z.string().trim().min(1).max(128)
 const scenarioRef = z.string().min(1).max(64)
 /** The text of a statement CSV. */
-export const statementCsvSchema = z.string().min(1).max(150_000)
+export const statementCsvSchema = z.string().min(1).max(MAX_CHARS)
 /** The columns of a statement CSV. */
 export const statementMappingSchema = z.object({
 	date: label,
@@ -27,7 +28,7 @@ export const importBankCsvSchema = z.object({
 	accountId: label,
 	mapping: statementMappingSchema,
 	rows: z.array(z.object({
-		rowNumber: z.number().int().min(2).max(1001),
+		rowNumber: z.number().int().min(2).max(MAX_ROWS + 1),
 		offsetAccountId: label.optional(),
 		invoiceId: label.optional(),
 		billId: label.optional(),
@@ -44,7 +45,7 @@ export const importBankCsvSchema = z.object({
 		 * scenario, whose rule the owner agreed to break for this row.
 		 */
 		acceptScenarioMismatch: z.union([scenarioRef, z.array(scenarioRef).min(1).max(10)]).optional(),
-	})).max(5).optional(),
+	})).max(MAX_POST_ROWS).optional(),
 }).superRefine(({ mode, rows }, ctx) => {
 	if (mode === 'post' && !rows?.length) {
 		ctx.addIssue({ code: 'custom', path: ['rows'], message: 'Select one to five preview rows to post.' })
@@ -53,66 +54,13 @@ export const importBankCsvSchema = z.object({
 
 type ImportInput = z.infer<typeof importBankCsvSchema>
 
-function readCsv(csv: string) {
-	const table: string[][] = []
-	let record: string[] = []
-	let field = ''
-	let state: 'open' | 'quoted' | 'closed' = 'open'
-	const endField = () => {
-		record.push(field)
-		field = ''
-		state = 'open'
+function readImportCsv(csv: string) {
+	try {
+		return readStatementCsv(csv, MAX_ROWS)
+	} catch (error) {
+		if (error instanceof StatementFileError) throw new LedgerError(error.message)
+		throw error
 	}
-	const endRecord = () => {
-		endField()
-		if (record.some((value) => value.trim())) table.push(record)
-		record = []
-		if (table.length > 1001) throw new LedgerError('Split the CSV into files of at most 1,000 transactions.')
-	}
-
-	const source = csv.replace(/^\uFEFF/, '')
-	for (let index = 0; index < source.length; index++) {
-		const character = source[index]
-		if (state === 'quoted') {
-			if (character !== '"') field += character
-			else if (source[index + 1] === '"') {
-				field += '"'
-				index++
-			} else state = 'closed'
-			continue
-		}
-		if (character === ',') endField()
-		else if (character === '\r' || character === '\n') {
-			if (character === '\r' && source[index + 1] === '\n') index++
-			endRecord()
-		} else if (character === '"' && state === 'open' && !field) state = 'quoted'
-		else if (state === 'closed' || character === '"') throw new LedgerError('Check the quote marks in the CSV.')
-		else field += character
-	}
-	if (state === 'quoted') throw new LedgerError('A quoted CSV field is incomplete.')
-	endRecord()
-	const [header, ...rows] = table
-	if (!header?.length || !rows.length) throw new LedgerError('The CSV needs a header and at least one transaction.')
-	const names = header.map((name) => name.trim())
-	if (new Set(names).size !== names.length) throw new LedgerError('The CSV has duplicate column names.')
-	return { names, rows }
-}
-
-function postingDate(value: string, format: 'iso' | 'mdy' | 'dmy') {
-	let iso = value.trim()
-	if (format !== 'iso') {
-		const match = iso.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/)
-		if (!match) throw new LedgerError('The transaction date does not match the selected format.')
-		const [, first, second, year] = match
-		const [month, day] = format === 'mdy' ? [first, second] : [second, first]
-		iso = year + '-' + month.padStart(2, '0') + '-' + day.padStart(2, '0')
-	}
-	const time = Date.parse(iso)
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(iso) || !Number.isFinite(time) ||
-		new Date(time).toISOString().slice(0, 10) !== iso) {
-		throw new LedgerError('The transaction date is invalid.')
-	}
-	return iso
 }
 
 function minorUnits(value: string, scale: number, allowEmpty = false) {
@@ -124,11 +72,6 @@ function minorUnits(value: string, scale: number, allowEmpty = false) {
 	}
 	return BigInt(match[2].replaceAll(',', '') + (match[3] ?? '').padEnd(scale, '0')) *
 		(match[1] === '-' ? -1n : 1n)
-}
-
-async function hash(value: string) {
-	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 function descriptionKey(value: string) {
@@ -357,7 +300,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 		throw new LedgerError('Choose an Asset or Liability account for the statement CSV.')
 	}
 	const { mapping } = input
-	const { names, rows } = readCsv(input.csv)
+	const { names, rows } = readImportCsv(input.csv)
 	function column(name: string) {
 		const index = names.indexOf(name)
 		if (index < 0) throw new LedgerError('CSV column "' + name + '" is missing.')
@@ -369,18 +312,13 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 	const amountColumns: { kind: 'signed'; signed: number; sign: bigint } | { kind: 'separate'; moneyIn: number; moneyOut: number } = mapping.amount.kind === 'signed'
 		? { kind: 'signed', signed: column(mapping.amount.column), sign: mapping.amount.inflowsPositive === false ? -1n : 1n }
 		: { kind: 'separate', moneyIn: column(mapping.amount.moneyIn), moneyOut: column(mapping.amount.moneyOut) }
-	const fingerprint = await hash(input.csv)
+	const fingerprint = await hashStatementText(input.csv)
 	const columnOrder = names.map((name, index) => ({ name, index }))
 		.sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name))
-	const preview = await Promise.all(rows.map(async (record, index): Promise<PreviewRow> => {
-		const rowNumber = index + 2
+	const preview = await Promise.all(rows.map(async ({ rowNumber, values: record }): Promise<PreviewRow> => {
 		try {
-			// Some banks end each row with a comma that the header does not have. Empty fields after the header's columns are left out.
-			if (record.length > names.length && record.slice(names.length).every((value) => !value.trim())) {
-				record.length = names.length
-			}
 			if (record.length !== names.length) throw new LedgerError('The column count differs from the header.')
-			const date = postingDate(record[dateColumn], mapping.dateFormat ?? 'iso')
+			const date = parseStatementDate(record[dateColumn], mapping.dateFormat)
 			const description = record[descriptionColumn].trim().slice(0, 300)
 			const amount = amountColumns.kind === 'signed'
 				? minorUnits(record[amountColumns.signed], books.currencyScale) * amountColumns.sign
@@ -389,16 +327,16 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			if (!amount) throw new LedgerError('The transaction amount must be nonzero.')
 			const bankId = transactionColumn === undefined ? '' : record[transactionColumn].trim()
 			const [sourceKey, bankIdentity, rowFingerprint] = await Promise.all([
-				hash(JSON.stringify([input.accountId, ['row', fingerprint, rowNumber]])),
-				bankId ? hash(JSON.stringify([input.accountId, ['id', bankId]])) : null,
-				hash(JSON.stringify(columnOrder.map(({ name, index }) => [name, record[index].trim()]))),
+				hashStatementText(JSON.stringify([input.accountId, ['row', fingerprint, rowNumber]])),
+				bankId ? hashStatementText(JSON.stringify([input.accountId, ['id', bankId]])) : null,
+				hashStatementText(JSON.stringify(columnOrder.map(({ name, index }) => [name, record[index].trim()]))),
 			])
 			return {
 				rowNumber, postingDate: date, description, amount: String(amount), sourceKey, bankIdentity,
 				rowFingerprint, occurrence: 1, status: 'ready', candidates: [],
 			}
 		} catch (error) {
-			if (!(error instanceof LedgerError)) throw error
+			if (!(error instanceof LedgerError || error instanceof StatementFileError)) throw error
 			return { rowNumber, error: error.message }
 		}
 	}))
@@ -447,7 +385,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				throw new LedgerError('Review the possible duplicate before posting the row again.')
 			}
 			if (reposted) {
-				row.sourceKey = await hash(JSON.stringify([input.accountId, ['row', fingerprint, row.rowNumber], ['after', reposted.source_key]]))
+				row.sourceKey = await hashStatementText(JSON.stringify([input.accountId, ['row', fingerprint, row.rowNumber], ['after', reposted.source_key]]))
 			}
 			const previous = row.status === 'changed_transaction' ? row.previous : undefined
 			if (selection.replaceJournalEntryId !== previous?.journal_entry_id) {

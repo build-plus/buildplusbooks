@@ -193,7 +193,7 @@ async function scenarioRulebook(t) {
 	}
 	/** Runs the scenario, checks the result of each check, and keeps a row for the document. */
 	async function run(step, expected, who = viewer) {
-		const result = await who.call('run_accounting_scenario', { id })
+		const result = await who.call('run_accounting_scenarios', { id })
 		assert.deepEqual(result.results.map(({ passed }) => passed), expected, step)
 		assert.equal(result.passed, expected.every(Boolean), step)
 		rulebook.runs.push({ step, result })
@@ -366,6 +366,7 @@ async function scenarioRulebook(t) {
 		await run('The rule asks for at least two rows again', [true, true, true])
 
 		// One call runs each scenario and records each run.
+		await viewer.refused('run_accounting_scenarios', { id: 'missing-scenario' }, /scenario not found/)
 		const all = await viewer.call('run_accounting_scenarios')
 		assert.deepEqual([all.scenarioCount, all.passedCount, all.failedScenarioIds], [2, 2, []])
 		assert.deepEqual(all.scenarios.map(({ id: ran, revision, passed, failedChecks }) => [ran, revision, passed, failedChecks]),
@@ -654,9 +655,15 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual(await bookkeeper.call('get_my_access'), {
 			id: access.bookkeeper.grant.id, name: 'Bookkeeping agent of Ana Reyes', kind: 'agent', role: 'bookkeeper',
 		})
-		assert.equal((await viewer.call('get_books_config')).books.name, 'Reference Books')
+		const config = await viewer.call('get_books_config')
+		assert.equal(config.books.name, 'Reference Books')
+		assert.ok(config.accounts.length > 0)
+		const summary = await viewer.call('get_books_config', { view: 'summary' })
+		assert.deepEqual(summary, {
+			books: config.books, closedThrough: config.closedThrough, taxIds: config.taxIds, deployment: config.deployment,
+		})
 		// The agent reads the running version and where the latest release is published.
-		const { deployment } = await viewer.call('get_books_config')
+		const { deployment } = summary
 		assert.equal(deployment.version, JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version)
 		assert.match(deployment.latestRelease, /^https:\/\/api\.github\.com\/repos\/.+\/releases\/latest$/)
 		const refuse = async (who, action, name, args, expected) => {
@@ -1350,7 +1357,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual(preview.counts, { ready: 1 })
 		assert.deepEqual(preview.rows, [])
 		await writeFile(optionsPath, JSON.stringify({ ...options, previewRows: [2] }))
-		assert.equal(cli(grant.token).rows[0].description, 'New purchase')
+		const direct = await reviewer.call('import_bank_csv', { ...input, mode: 'preview' })
+		const selected = cli(grant.token)
+		assert.equal(selected.fingerprint, direct.fingerprint)
+		assert.deepEqual(selected.rows, direct.rows)
 		await writeFile(optionsPath, JSON.stringify({ ...options, rows }))
 		const poster = await call('grant_access', { name: 'Import agent', kind: 'agent', role: 'bookkeeper' })
 		const result = cli(poster.token)

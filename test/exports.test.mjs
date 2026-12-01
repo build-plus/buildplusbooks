@@ -282,7 +282,10 @@ test('Each export matches the live reports, and the year-end package follows the
 	}
 
 	await t.test('Each CSV report has the amounts of the live report', async () => {
-		checkTrialBalance((await csv({ report: 'trial-balance', asOf: yearEnd })).rows, live.trial)
+		const trialArgs = { report: 'trial-balance', asOf: yearEnd }
+		const trial = await csv(trialArgs)
+		checkTrialBalance(trial.rows, live.trial)
+		assert.deepEqual(await viewer.call('export_csv', { ...trialArgs, includeText: false }), { ...trial.result, csv: null })
 		checkProfitAndLoss((await csv({ report: 'profit-and-loss', from: '2026-01-01', to: yearEnd })).rows, live.profit)
 		checkBalanceSheet((await csv({ report: 'balance-sheet', asOf: yearEnd })).rows, live.sheet)
 		checkAging((await csv({ report: 'receivables-aging', asOf: yearEnd })).rows, live.receivables, 'invoice')

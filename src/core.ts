@@ -275,6 +275,15 @@ export async function getClosedThrough(db: D1Database) {
   return row?.closedThrough ?? null;
 }
 
+export async function getBooksSummary(db: D1Database): Promise<Pick<BooksConfig, "books" | "closedThrough">> {
+  const row = await db.prepare(`SELECT (${booksJson}) AS books, (${closedThroughSelect}) AS closedThrough`)
+    .first<{ books: string | null; closedThrough: string | null }>();
+  return {
+    books: row?.books ? booksSchema.parse(JSON.parse(row.books)) : null,
+    closedThrough: row?.closedThrough ?? null,
+  };
+}
+
 /**
  * The settings and chart of the Books as one JSON text. configureBooks
  * compares it inside its batch, so the same state gives the same text.

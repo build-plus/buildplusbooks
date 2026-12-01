@@ -49,6 +49,7 @@ import {
 	configureBooks,
 	configureBooksSchema,
 	getBooksConfig,
+	getBooksSummary,
 	getJournalEntry,
 	getJournalEntrySchema,
 	LedgerError,
@@ -150,11 +151,11 @@ import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
 
 const agentInstructions = [
 	'Build Plus Books is an append-only double-entry ledger for one set of Books.',
-	'Call get_my_access to read your role and get_books_config to read the Books. Amounts are signed integer strings in minor units. Debits are positive.',
+	'Call get_books_config with view summary to read the Books and closed-through date, and get_my_access for your role. Amounts are signed integer strings in minor units. Debits are positive.',
 	'Correct a posted entry with reverse_journal_entry. No tool deletes a posted entry or edits its accounts, amounts, dates, or sources. recode_journal_entry changes its coding and records each change.',
 	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
 	'Before a close, reconcile each account marked reconcile through the period end with record_statement_balance and reconcile_account.',
-	'The custom scenarios hold the treatments that the owner confirmed. Run run_accounting_scenarios after each import and before each close, and change no expectation without the approval of the owner.',
+	'The custom scenarios hold the treatments that the owner confirmed. Read the scenario results of each import and the checks in get_close_status before a close. Change no expectation without the approval of the owner.',
 	'The Worker serves the full agent skill at /skill.md.',
 	`This deployment runs version ${VERSION}. get_books_config returns it with the address of the latest published release; when a later release exists, tell the owner of the Books.`,
 ].join(' ')
@@ -434,8 +435,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	const taxKeys = { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }
 	const none = z.object({})
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
-	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions, and the version of this deployment.', none, async () => ({
-		...await getBooksConfig(db),
+	const booksConfigSchema = z.object({ view: z.enum(['summary', 'full']).default('full') })
+	tool('viewer', 'get_books_config', 'Read the Books settings, closed-through date, tax key status, and deployment version. Use view summary at startup. The default full view also includes the chart of accounts and coding dimensions.', booksConfigSchema, async ({ view }) => ({
+		...(view === 'summary' ? await getBooksSummary(db) : await getBooksConfig(db)),
 		// How the tax registration numbers are encrypted, with a warning while they depend on the owner token.
 		taxIds: await taxIdStatus(db, taxKeys),
 		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
@@ -462,8 +464,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line. Optional coding, codingAsOf, and contactId filters select the lines of one P&L column or row.', accountLedgerSchema, (args) => getAccountLedger(db, args))
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
-	tool('viewer', 'export_csv', 'Export a CSV file of the Journal (one row per line with entry number, dates, memo, contact, account, debit, credit, coding, and posted by), the general ledger, the trial balance, the P&L, the Balance Sheet, the statement of cash flows, or an aging report. Amounts match the reports of the same dates and basis. The result has the row count, the totals, the CSV text when it is at most 100,000 characters, and the download URL for the file. Download larger files with the repository CLI: npm run export.', exportCsvSchema, async (args) => {
-		const result = await exportCsvText(db, args, 100_000)
+	const exportCsvToolSchema = exportCsvSchema.extend({ includeText: z.boolean().default(true) })
+	tool('viewer', 'export_csv', 'Get CSV totals, row count, and a download link for the Journal, general ledger, or a report. Use includeText false when you only need the metadata or file. The default includes CSV text up to 100,000 characters. Download with npm run export.', exportCsvToolSchema, async ({ includeText, ...args }) => {
+		const result = await exportCsvText(db, args, includeText ? 100_000 : 0)
 		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf, basis: args.basis })
 			.filter((entry): entry is [string, string] => entry[1] !== undefined))
 		return {
@@ -516,8 +519,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'record_bill_payment', 'Record a payment of a Bill from an Asset account. A lower amount is a partial payment.', recordBillPaymentSchema, (args) => recordBillPayment(db, args))
 	tool('accountant', 'upsert_accounting_scenario', 'Save a custom scenario: a treatment that the owner confirmed, with the checks that prove it against these Books. Give the rule and the rationale in plain language, confirmedBy and confirmedOn from the answer of the owner, and tags (the scenarios page groups by the first). Each check takes a label and one kind. statement_rule is the guardrail for a classification: each statement row of accountId whose description has one of match.descriptionIncludes, in any case and within the optional bank dates match.from and match.to, must have its other side in allowedAccountIds after each reclass, and at least minRows rows must match. account_activity checks the signed net amount of the lines of an account from from through to, and account_balance its signed balance at asOf, with debits positive. profit_and_loss and balance_sheet check one report total. journal_entry pins the date and lines of one entry. A scenario holds 1 to 50 checks. Use expectedRevision 0 for a new ID and the current revision to update a scenario. Each revision is kept.', upsertAccountingScenarioSchema, (args) => upsertAccountingScenario(db, args))
 	tool('viewer', 'list_accounting_scenarios', 'List custom scenarios saved in these Books. Use nextAfter as after to fetch more.', listAccountingScenariosSchema, (args) => listAccountingScenarios(db, args))
-	tool('viewer', 'run_accounting_scenario', 'Check a saved custom scenario against the current Books. Read each expected and actual result. A failed statement_rule lists the statement rows that break it, at most 50, with the accounts that hold their other side. The run is recorded with your grant. It changes nothing else.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args), false)
-	tool('viewer', 'run_accounting_scenarios', 'Check each custom scenario against the current Books and read a summary: how many pass, the IDs of the scenarios that fail, and each failed check with its expected and actual values. Run it after each statement import and before each close. Each run is recorded with your grant. It changes nothing else. The same results are on the page /ledger/scenarios for a person.', runAccountingScenariosSchema, () => runAccountingScenarios(db), false)
+	tool('viewer', 'run_accounting_scenario', 'Use run_accounting_scenarios with an id for the same detailed check. This name supports earlier clients and records the run with your grant.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args), false)
+	tool('viewer', 'run_accounting_scenarios', 'Run saved custom scenarios and record each run with your grant. Give an id for one scenario and all its checks, including up to 50 rows that fail a statement rule. Without an id, get a summary of all scenarios with details for failed checks.', runAccountingScenariosSchema, ({ id }) =>
+		id === undefined ? runAccountingScenarios(db) : runAccountingScenario(db, { id }), false)
 	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. A preview row that a statement rule of a custom scenario covers lists it in scenarioRules with its allowedAccountIds. A selected row that posts to another account is refused with the scenario ID, unless the owner approves and the row sets acceptScenarioMismatch to that ID. After a post, scenarioRuns gives the result of each scenario with a rule for a posted row. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
 		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
