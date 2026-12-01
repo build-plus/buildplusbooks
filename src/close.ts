@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { currentActor, hasRole } from './actor'
-import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, manualEntrySql, reportTotals } from './core'
+import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, manualEntrySql, rangeTotals } from './core'
 import { unreconciledAccounts } from './reconcile'
 import { checkAccountingScenarios, recordRuns } from './scenarios'
 import { verifyPeriodDocuments } from './storage'
@@ -144,9 +144,11 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		unlinkedReceivables: string; unlinkedPayables: string; unreconciledAccounts: string
 	}>()
 	if (!counts) throw new Error('The close review query returned no data.')
-	const [sheet, period, scenarioRuns] = await Promise.all([
-		reportTotals(db, null, periodEnd, false),
-		reportTotals(db, periodStart, periodEnd, true),
+	const [[sheet, period], scenarioRuns] = await Promise.all([
+		rangeTotals(db, [
+			{ from: null, to: periodEnd, profitOnly: false },
+			{ from: periodStart, to: periodEnd, profitOnly: true },
+		]),
 		// Each custom scenario of the Books: the rules that the owner confirmed. It passes with no scenario.
 		checkAccountingScenarios(db),
 	])

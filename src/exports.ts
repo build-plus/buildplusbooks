@@ -5,18 +5,23 @@ import { getPayablesAging } from './bills'
 import { getCloseStatus } from './close'
 import type { Basis } from './cash'
 import {
+	balanceSheetFrom,
 	basisSchema,
 	type Books,
+	cashFlowFrom,
 	checkDateRange,
 	currentBooks,
 	dayIn,
 	getBalanceSheet,
 	getBooksConfig,
 	getCashFlow,
-	getLedgerBalances,
 	getProfitAndLoss,
 	getTrialBalance,
+	ledgerBalancesFrom,
 	LedgerError,
+	profitAndLossFrom,
+	rangeTotals,
+	trialBalanceFrom,
 } from './core'
 import { contactDetails, decryptTaxIdentifier, type TaxKeys } from './documents'
 import { getReceivablesAging } from './receivables'
@@ -870,7 +875,9 @@ type Check = { check: string; passed: boolean; detail: string }
 export async function yearEndPackage(
 	db: D1Database, input: z.infer<typeof yearEndPackageSchema>, context: ExportContext, sink: ExportSink,
 ) {
-	const books = await requireBooks(db)
+	const config = await getBooksConfig(db)
+	if (!config.books) throw new LedgerError('Configure the Books before an export.', 409)
+	const books = config.books
 	const { from, to } = fiscalYearRange(input.fiscalYear, books.fiscalYearStartMonth)
 	const scale = books.currencyScale
 	const { money } = amounts(scale)
@@ -878,25 +885,38 @@ export async function yearEndPackage(
 	// The basis the owner files on. The cash basis adds its P&L and Balance Sheet, and the other files stay accrual.
 	const basis: Basis = input.basis ?? books.reportBasis ?? 'accrual'
 	const { through, value: reports } = await stable(db, async () => {
-		const [config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet] = await Promise.all([
-			getBooksConfig(db),
-			getTrialBalance(db, { asOf: to }),
-			// The general ledger keeps each account from the first entry, so its checks read the ledger balances.
-			getLedgerBalances(db, { asOf: to }),
-			getLedgerBalances(db, { asOf: dayBefore(from) }),
-			getProfitAndLoss(db, { from, to }),
-			getBalanceSheet(db, { asOf: to }),
+		// Batch all accrual statements (opening, closing, trial balance, P&L, balance sheet, cash flow)
+		// from one 3-range scan, and cash-basis statements (P&L, balance sheet) from one 2-range scan.
+		const [accrualSums, cashSums, receivables, payables, close] = await Promise.all([
+			rangeTotals(db, [
+				{ from: null, to: dayBefore(from), profitOnly: false },
+				{ from: null, to, profitOnly: false },
+				{ from, to, profitOnly: true },
+			]),
+			basis === 'cash'
+				? rangeTotals(db, [
+					{ from: null, to, profitOnly: false },
+					{ from, to, profitOnly: true },
+				], {}, 'cash')
+				: null,
 			getReceivablesAging(db, { asOf: to }),
 			getPayablesAging(db, { asOf: to }),
-			basis === 'cash' ? getProfitAndLoss(db, { from, to, basis }) : null,
-			basis === 'cash' ? getBalanceSheet(db, { asOf: to, basis }) : null,
+			config.closedThrough && config.closedThrough >= to
+				? getCloseStatus(db, {})
+				: getCloseStatus(db, { periodEnd: to }),
 		])
+		const [openingSum, closingSum, yearSum] = accrualSums
+		const opening = ledgerBalancesFrom(dayBefore(from), openingSum)
+		const closing = ledgerBalancesFrom(to, closingSum)
+		const trial = trialBalanceFrom(to, from, closingSum, yearSum)
+		const profit = profitAndLossFrom(from, to, 'accrual', yearSum)
+		const sheet = balanceSheetFrom(to, from, 'accrual', closingSum, yearSum)
+		const cashProfit = cashSums ? profitAndLossFrom(from, to, 'cash', cashSums[1]) : null
+		const cashSheet = cashSums ? balanceSheetFrom(to, from, 'cash', cashSums[0], cashSums[1]) : null
 		// The statement of cash flows needs the cash accounts of the chart. Without them the package leaves it out.
-		const cashFlow = config.accounts.some(({ section }) => section === 'cash') ? await getCashFlow(db, { from, to }) : null
-		const closedThrough = config.closedThrough
-		const close = closedThrough && closedThrough >= to
-			? await getCloseStatus(db, {})
-			: await getCloseStatus(db, { periodEnd: to })
+		const cashFlow = config.accounts.some(({ section }) => section === 'cash')
+			? await cashFlowFrom(db, from, to, openingSum, closingSum, yearSum)
+			: null
 		return { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close }
 	})
 	const count = await lineCount(db, from, to, through)
@@ -904,7 +924,7 @@ export async function yearEndPackage(
 	const cashAccountsOnly = reports.config.accounts.some(({ section }) => section === 'cash')
 	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold), cashAccountsOnly })
 	const seal = await latestSeal(db)
-	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
+	const { trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
 	const today = dayIn(books.timeZone)
 	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
 	const folder = `year-end-${input.fiscalYear}/`

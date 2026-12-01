@@ -686,7 +686,7 @@ async function sha256(text: string) {
   return Array.from(new Uint8Array(hash), (part) => part.toString(16).padStart(2, "0")).join("");
 }
 
-async function existingEntry(db: D1Database, idempotencyKey: string, hash: string) {
+async function existingEntryId(db: D1Database, idempotencyKey: string, hash: string) {
   const existing = await db.prepare(`
     SELECT id, request_hash AS requestHash FROM journal_entries WHERE idempotency_key = ? AND posted = 1
   `).bind(idempotencyKey).first<{ id: string; requestHash: string }>();
@@ -694,15 +694,27 @@ async function existingEntry(db: D1Database, idempotencyKey: string, hash: strin
   if (existing.requestHash !== hash) {
     throw new LedgerError("This idempotency key already belongs to a different Journal Entry.", 409);
   }
-  return getJournalEntry(db, existing.id);
+  return existing.id;
 }
 
-type PostOptions = { after?: (entryId: string) => D1PreparedStatement[] };
+async function existingEntry(db: D1Database, idempotencyKey: string, hash: string) {
+  const id = await existingEntryId(db, idempotencyKey, hash);
+  return id ? getJournalEntry(db, id) : null;
+}
+
+type PostOptions = { after?: (entryId: string) => D1PreparedStatement[]; skipPrecheck?: boolean };
 
 export async function postJournalEntry(db: D1Database, input: JournalInput, options: PostOptions = {}) {
   const parsed = postJournalEntrySchema.parse(input);
   await checkReclassSources(db, parsed);
-  return post(db, parsed, null, options);
+  return getJournalEntry(db, await postId(db, parsed, null, options));
+}
+
+/** Posts a Journal Entry and returns its ID without reading the entry back. */
+export async function postJournalEntryId(db: D1Database, input: JournalInput, options: PostOptions = {}) {
+  const parsed = postJournalEntrySchema.parse(input);
+  await checkReclassSources(db, parsed);
+  return postId(db, parsed, null, options);
 }
 
 /**
@@ -730,7 +742,7 @@ async function checkReclassSources(db: D1Database, input: JournalInput) {
   }
 }
 
-async function post(
+async function postId(
   db: D1Database,
   input: JournalInput,
   reversesEntryId: string | null,
@@ -738,14 +750,16 @@ async function post(
 ) {
   checkJournalBalance(input);
   const hash = await requestHash(input, reversesEntryId);
-  const retry = await existingEntry(db, input.idempotencyKey, hash);
-  if (retry) return retry;
+  if (!options.skipPrecheck) {
+    const retry = await existingEntryId(db, input.idempotencyKey, hash);
+    if (retry) return retry;
+  }
 
   const { id, statements } = journalPostStatements(db, input, reversesEntryId, hash, options);
   try {
     await db.batch(statements);
   } catch (error) {
-    const concurrent = await existingEntry(db, input.idempotencyKey, hash);
+    const concurrent = await existingEntryId(db, input.idempotencyKey, hash);
     if (concurrent) return concurrent;
     if (reversesEntryId) {
       const reversal = await db.prepare(`
@@ -756,7 +770,16 @@ async function post(
     await databaseError(db, error);
   }
 
-  return getJournalEntry(db, id);
+  return id;
+}
+
+async function post(
+  db: D1Database,
+  input: JournalInput,
+  reversesEntryId: string | null,
+  options: PostOptions = {},
+) {
+  return getJournalEntry(db, await postId(db, input, reversesEntryId, options));
 }
 
 function checkJournalBalance(input: JournalInput) {
@@ -789,11 +812,13 @@ function journalPostStatements(
         COALESCE(json_extract(value, '$.source.type'), ?), COALESCE(json_extract(value, '$.source.id'), ?)
       FROM json_each(?)
     `).bind(id, input.source?.type ?? null, input.source?.id ?? null, lines));
-  statements.push(db.prepare(`
-    INSERT INTO journal_line_coding (line_id, dimension_id, value)
-    SELECT json_extract(line.value, '$.id'), code.key, code.value
-    FROM json_each(?) AS line JOIN json_each(line.value, '$.coding') AS code
-  `).bind(lines));
+  if (input.lines.some((line) => line.coding && Object.keys(line.coding).length > 0)) {
+    statements.push(db.prepare(`
+      INSERT INTO journal_line_coding (line_id, dimension_id, value)
+      SELECT json_extract(line.value, '$.id'), code.key, code.value
+      FROM json_each(?) AS line JOIN json_each(line.value, '$.coding') AS code
+    `).bind(lines));
+  }
   statements.push(db.prepare(`
     UPDATE journal_entries
     SET posted = 1, sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM journal_entries WHERE posted = 1)
@@ -922,7 +947,7 @@ export async function reviewJournalEntries(db: D1Database, input: z.infer<typeof
   }
 }
 
-export async function replaceJournalEntry(
+export async function replaceJournalEntryId(
   db: D1Database,
   entryId: string,
   input: JournalInput,
@@ -930,7 +955,7 @@ export async function replaceJournalEntry(
 ) {
   checkJournalBalance(input);
   const hash = await requestHash(input, null);
-  const retry = await existingEntry(db, input.idempotencyKey, hash);
+  const retry = await existingEntryId(db, input.idempotencyKey, hash);
   if (retry) return retry;
   const reversal = await reversalInput(db, {
     entryId,
@@ -943,13 +968,22 @@ export async function replaceJournalEntry(
   try {
     await db.batch([...reversed.statements, ...replacement.statements]);
   } catch (error) {
-    const concurrent = await existingEntry(db, input.idempotencyKey, hash);
+    const concurrent = await existingEntryId(db, input.idempotencyKey, hash);
     if (concurrent) return concurrent;
     const previous = await getJournalEntry(db, entryId);
     if (previous.reversedByEntryId) throw new LedgerError("The previous bank posting has changed. Preview the file again.", 409);
     await databaseError(db, error);
   }
-  return getJournalEntry(db, replacement.id);
+  return replacement.id;
+}
+
+export async function replaceJournalEntry(
+  db: D1Database,
+  entryId: string,
+  input: JournalInput,
+  options: PostOptions,
+) {
+  return getJournalEntry(db, await replaceJournalEntryId(db, entryId, input, options));
 }
 
 /**
@@ -1329,11 +1363,15 @@ export async function checkDimensions(db: D1Database, ids: string[]) {
  * is fixed after posting, so a change of the customer credit account of the
  * Books leaves earlier reports as they were.
  */
-function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: string | null) {
+function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: string | null, maxDate: string) {
   const params = new SqlParams();
+  const maxDateRef = params.add(maxDate);
   const coding = `json_array(${dimensions.map((dimension) => codingAtSql(params, dimension, codingAt)).join(", ")})`;
   return [db.prepare(`
-    WITH document (type, id, control, issue, contact) AS (
+    WITH max_seq (seq) AS (
+      SELECT COALESCE(MAX(sequence), 0) FROM journal_entries WHERE posted = 1 AND posting_date <= ${maxDateRef}
+    ),
+    document (type, id, control, issue, contact) AS (
       SELECT 'invoice', id, receivable_account_id, journal_entry_id, contact_id FROM invoices WHERE journal_entry_id IS NOT NULL
       UNION ALL
       SELECT 'bill', id, payable_account_id, journal_entry_id, contact_id FROM bills WHERE journal_entry_id IS NOT NULL
@@ -1341,10 +1379,14 @@ function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: 
     credit (account) AS (SELECT id FROM accounts WHERE classification = 'liability'),
     touched AS (
       SELECT line.entry_id AS id FROM journal_lines AS line
+      JOIN journal_entries AS entry ON entry.id = line.entry_id
       JOIN document ON line.source_type = document.type AND line.source_id = document.id AND line.account_id = document.control
+      WHERE entry.posted = 1 AND entry.sequence <= (SELECT seq FROM max_seq)
       UNION
-      SELECT line.entry_id FROM journal_lines AS line JOIN credit ON line.account_id = credit.account
-      WHERE line.source_type = 'customer_credit'
+      SELECT line.entry_id FROM journal_lines AS line
+      JOIN journal_entries AS entry ON entry.id = line.entry_id
+      JOIN credit ON line.account_id = credit.account
+      WHERE entry.posted = 1 AND entry.sequence <= (SELECT seq FROM max_seq) AND line.source_type = 'customer_credit'
     )
     SELECT entry.id AS entryId, entry.posting_date AS postingDate,
       entry.source_type AS entrySourceType, entry.source_id AS entrySourceId,
@@ -1358,7 +1400,7 @@ function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: 
     JOIN journal_entries AS entry ON entry.id = touched.id
     JOIN journal_lines AS line ON line.entry_id = entry.id
     LEFT JOIN document ON line.source_type = document.type AND line.source_id = document.id AND line.account_id = document.control
-    WHERE entry.posted = 1
+    WHERE entry.posted = 1 AND entry.sequence <= (SELECT seq FROM max_seq)
     ORDER BY entry.sequence, line.line_number
   `).bind(...params.values)];
 }
@@ -1409,8 +1451,9 @@ export async function rangeSums(
   // The lines of the day query cover every range. The join to the ranges picks the days of each one.
   const froms = ranges.map(({ from }) => from);
   const fromRef = params.add(froms.includes(null) ? null : (froms as string[]).reduce((a, b) => a < b ? a : b));
+  const maxDate = ranges.map(({ to }) => to).reduce((a, b) => a > b ? a : b);
   const conditions = `entry.posted = 1
-    AND entry.posting_date <= ${params.add(ranges.map(({ to }) => to).reduce((a, b) => a > b ? a : b))}
+    AND entry.posting_date <= ${params.add(maxDate)}
     AND (${fromRef} IS NULL OR entry.posting_date >= ${fromRef})
     AND (${params.add(Number(profitOnly))} = 0 OR account.classification IN ('revenue', 'expense'))`;
   const where = conditions + lineScopeSql(params, scope);
@@ -1420,7 +1463,7 @@ export async function rangeSums(
     ...Object.keys(scope.coding ?? {}),
     ...(grouping.kind === "dimension" ? [grouping.dimensionId] : []),
   ])];
-  const cash = input.basis === "cash" ? documentLinesStatement(db, dimensions, scope.codingAt ?? null) : [];
+  const cash = input.basis === "cash" ? documentLinesStatement(db, dimensions, scope.codingAt ?? null, maxDate) : [];
   const [chart, sums, documentLines] = await db.batch<ChartRow | SumRow | DocumentEntryLine>([
     db.prepare(`
       SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
@@ -1563,17 +1606,49 @@ export function profitSections(accounts: { classification: string; section: stri
   };
 }
 
-export async function getProfitAndLoss(
-  db: D1Database, { from, to, basis = "accrual" }: z.infer<typeof profitAndLossSchema> & { basis?: Basis },
-) {
-  checkDateRange(from, to);
-  const { currency, accounts, totals } = await reportTotals(db, from, to, true, {}, basis);
+export type RangeTotal = Awaited<ReturnType<typeof rangeTotals>>[number];
+
+export function profitAndLossFrom(from: string, to: string, basis: Basis, { currency, accounts, totals }: RangeTotal) {
   return {
     currency, basis, from, to, accounts,
     revenue: (-totals.revenue).toString(),
     expenses: totals.expense.toString(),
     ...profitSections(accounts),
     netProfit: (-totals.revenue - totals.expense).toString(),
+  };
+}
+
+export async function getProfitAndLoss(
+  db: D1Database, { from, to, basis = "accrual" }: z.infer<typeof profitAndLossSchema> & { basis?: Basis },
+) {
+  checkDateRange(from, to);
+  return profitAndLossFrom(from, to, basis, await reportTotals(db, from, to, true, {}, basis));
+}
+
+export function balanceSheetFrom(asOf: string, yearStart: string, basis: Basis, all: RangeTotal, year: RangeTotal) {
+  const { currency, accounts, totals } = all;
+  const earnings = -totals.revenue - totals.expense;
+  const currentYearEarnings = -year.totals.revenue - year.totals.expense;
+  const part = (kind: string, sections: string[]) => accounts
+    .filter((account) => account.classification === kind && sections.includes(account.section ?? ""))
+    .reduce((total, { signedAmount }) => total + BigInt(signedAmount), 0n);
+  return {
+    currency, basis, asOf,
+    accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
+    // The classified Balance Sheet: an account with no section is current. Cash is part of the current assets.
+    cash: part("asset", ["cash"]).toString(),
+    currentAssets: part("asset", ["cash", "current"]).toString(),
+    noncurrentAssets: part("asset", ["noncurrent"]).toString(),
+    assets: totals.asset.toString(),
+    currentLiabilities: (-part("liability", ["current"])).toString(),
+    noncurrentLiabilities: (-part("liability", ["noncurrent"])).toString(),
+    liabilities: (-totals.liability).toString(),
+    postedEquity: (-totals.equity).toString(),
+    fiscalYearStart: yearStart,
+    retainedEarnings: (earnings - currentYearEarnings).toString(),
+    currentYearEarnings: currentYearEarnings.toString(),
+    earnings: earnings.toString(),
+    equity: (-totals.equity + earnings).toString(),
   };
 }
 
@@ -1590,33 +1665,7 @@ export async function getBalanceSheets(db: D1Database, dates: string[], basis: B
     { from: null, to: asOf, profitOnly: false },
     { from: yearStarts[index], to: asOf, profitOnly: true },
   ]), {}, basis);
-  return dates.map((asOf, index) => {
-    const { currency, accounts, totals } = sums[2 * index];
-    const year = sums[2 * index + 1];
-    const earnings = -totals.revenue - totals.expense;
-    const currentYearEarnings = -year.totals.revenue - year.totals.expense;
-    const part = (kind: string, sections: string[]) => accounts
-      .filter((account) => account.classification === kind && sections.includes(account.section ?? ""))
-      .reduce((total, { signedAmount }) => total + BigInt(signedAmount), 0n);
-    return {
-      currency, basis, asOf,
-      accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
-      // The classified Balance Sheet: an account with no section is current. Cash is part of the current assets.
-      cash: part("asset", ["cash"]).toString(),
-      currentAssets: part("asset", ["cash", "current"]).toString(),
-      noncurrentAssets: part("asset", ["noncurrent"]).toString(),
-      assets: totals.asset.toString(),
-      currentLiabilities: (-part("liability", ["current"])).toString(),
-      noncurrentLiabilities: (-part("liability", ["noncurrent"])).toString(),
-      liabilities: (-totals.liability).toString(),
-      postedEquity: (-totals.equity).toString(),
-      fiscalYearStart: yearStarts[index],
-      retainedEarnings: (earnings - currentYearEarnings).toString(),
-      currentYearEarnings: currentYearEarnings.toString(),
-      earnings: earnings.toString(),
-      equity: (-totals.equity + earnings).toString(),
-    };
-  });
+  return dates.map((asOf, index) => balanceSheetFrom(asOf, yearStarts[index], basis, sums[2 * index], sums[2 * index + 1]));
 }
 
 export async function getBalanceSheet(
@@ -1651,6 +1700,10 @@ export async function getCashFlow(db: D1Database, { from, to }: z.infer<typeof c
     { from: null, to, profitOnly: false },
     { from, to, profitOnly: true },
   ]);
+  return cashFlowFrom(db, from, to, start, end, period);
+}
+
+export async function cashFlowFrom(db: D1Database, from: string, to: string, start: RangeTotal, end: RangeTotal, period: RangeTotal) {
   if (!end.accounts.some(({ section }) => section === "cash")) {
     throw new LedgerError(
       "The Books name no cash account. Give each bank and cash account the section cash with configure_books, and the other accounts their section.",
@@ -1789,11 +1842,33 @@ const columns = (signed: bigint) => ({
  * The general ledger and the checks of the exports read it. A reader gets
  * the trial balance, which holds one fiscal year.
  */
-export async function getLedgerBalances(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
-  const { currency, accounts } = await reportTotals(db, null, asOf, false);
+export function ledgerBalancesFrom(asOf: string, { currency, accounts }: RangeTotal) {
   const rows: BalanceRow[] = accounts.map(({ accountId, accountName, classification, signedAmount }) =>
     ({ accountId, accountName, classification, ...columns(BigInt(signedAmount)) }));
   return { currency, asOf, accounts: rows };
+}
+
+export async function getLedgerBalances(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
+  return ledgerBalancesFrom(asOf, await reportTotals(db, null, asOf, false));
+}
+
+export function trialBalanceFrom(asOf: string, yearStart: string, all: RangeTotal, year: RangeTotal) {
+  const ofYear = new Map(year.accounts.map(({ accountId, signedAmount }) => [accountId, BigInt(signedAmount)]));
+  // Signed amounts are debit positive, so a profit of the earlier years is a credit.
+  const retained = all.totals.revenue + all.totals.expense - year.totals.revenue - year.totals.expense;
+  let totalDebit = retained > 0n ? retained : 0n;
+  let totalCredit = retained < 0n ? -retained : 0n;
+  const rows: BalanceRow[] = all.accounts.map(({ accountId, accountName, classification, signedAmount }) => {
+    const signed = isProfit(classification) ? ofYear.get(accountId) ?? 0n : BigInt(signedAmount);
+    if (signed > 0n) totalDebit += signed;
+    else totalCredit -= signed;
+    return { accountId, accountName, classification, ...columns(signed) };
+  });
+  return {
+    currency: all.currency, asOf, fiscalYearStart: yearStart, accounts: rows,
+    retainedEarnings: columns(retained),
+    totalDebit: totalDebit.toString(), totalCredit: totalCredit.toString(),
+  };
 }
 
 /**
@@ -1811,22 +1886,7 @@ export async function getTrialBalance(db: D1Database, { asOf }: z.infer<typeof t
     { from: null, to: asOf, profitOnly: false },
     { from: yearStart, to: asOf, profitOnly: true },
   ]);
-  const ofYear = new Map(year.accounts.map(({ accountId, signedAmount }) => [accountId, BigInt(signedAmount)]));
-  // Signed amounts are debit positive, so a profit of the earlier years is a credit.
-  const retained = all.totals.revenue + all.totals.expense - year.totals.revenue - year.totals.expense;
-  let totalDebit = retained > 0n ? retained : 0n;
-  let totalCredit = retained < 0n ? -retained : 0n;
-  const rows: BalanceRow[] = all.accounts.map(({ accountId, accountName, classification, signedAmount }) => {
-    const signed = isProfit(classification) ? ofYear.get(accountId) ?? 0n : BigInt(signedAmount);
-    if (signed > 0n) totalDebit += signed;
-    else totalCredit -= signed;
-    return { accountId, accountName, classification, ...columns(signed) };
-  });
-  return {
-    currency: all.currency, asOf, fiscalYearStart: yearStart, accounts: rows,
-    retainedEarnings: columns(retained),
-    totalDebit: totalDebit.toString(), totalCredit: totalCredit.toString(),
-  };
+  return trialBalanceFrom(asOf, yearStart, all, year);
 }
 
 export const accountLedgerSchema = z.object({

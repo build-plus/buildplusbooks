@@ -1190,3 +1190,92 @@ test('Database triggers enforce invoice credit caps, dual-control close override
 		db.close()
 	}
 })
+
+test('D1 statement counts stay within Workers Free limits on 5-row bank import and cash-basis year-end export', async (t) => {
+	let lastStatements = 0
+	const realFetch = globalThis.fetch
+	t.after(() => { globalThis.fetch = realFetch })
+	const { url } = await startWorker(t, { script: 'test/count-queries.ts' })
+	const owner = await connect(t, url, agentToken)
+	globalThis.fetch = async (...args) => {
+		const response = await realFetch(...args)
+		const count = response.headers.get('X-D1-Statements')
+		if (count !== null) lastStatements = Number(count)
+		return response
+	}
+	await owner.call('configure_books', {
+		name: 'Perf Books',
+		currency: 'USD',
+		timeZone: 'America/New_York',
+		receivableAccountId: 'ar',
+		payableAccountId: 'ap',
+		customerCreditAccountId: 'cust-credits',
+		taxPayableAccountId: 'tax-payable',
+		accounts: [
+			account('cash', 'Checking', 'asset', 'debit', { section: 'cash', reconcile: true, reconcileFrom: '2025-01-01', reconcileOpeningBalance: '0' }),
+			account('ar', 'Receivables', 'asset', 'debit', { section: 'current' }),
+			account('ap', 'Payables', 'liability', 'credit', { section: 'current' }),
+			account('cust-credits', 'Customer Credits', 'liability', 'credit', { section: 'current' }),
+			account('tax-payable', 'Tax Payable', 'liability', 'credit', { section: 'current' }),
+			account('sales', 'Sales', 'revenue', 'credit', { section: 'operating' }),
+			account('software', 'Software', 'expense', 'debit', { section: 'operating' }),
+			account('office', 'Office', 'expense', 'debit', { section: 'operating' }),
+		],
+	})
+	const cust = await owner.call('save_contact', { name: 'Perf Customer' })
+	const supp = await owner.call('save_contact', { name: 'Perf Supplier', tax: { registrationNumber: '12-3456789' } })
+	await owner.call('upsert_accounting_scenario', {
+		id: 'cloud-rule', expectedRevision: 0, title: 'Cloud to software',
+		rule: 'Cloud charges go to software.', confirmedBy: 'Owner', confirmedOn: '2025-01-01',
+		checks: [{ label: 'Cloud', kind: 'statement_rule', accountId: 'cash', match: { descriptionIncludes: ['cloud'] }, allowedAccountIds: ['software'], minRows: 1 }],
+	})
+	const csv = [
+		'Date,Description,Amount',
+		'2025-02-01,Cloud Sub,-100.00',
+		'2025-02-02,Office Paper,-50.00',
+		'2025-02-03,Office Pens,-25.00',
+		'2025-02-04,Office Ink,-30.00',
+		'2025-02-05,Client Wire,500.00',
+	].join('\n')
+	const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	lastStatements = 0
+	await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv, mapping,
+		rows: [
+			{ rowNumber: 2, offsetAccountId: 'software', contactId: supp.id },
+			{ rowNumber: 3, offsetAccountId: 'office', contactId: supp.id },
+			{ rowNumber: 4, offsetAccountId: 'office', contactId: supp.id },
+			{ rowNumber: 5, offsetAccountId: 'office', contactId: supp.id },
+			{ rowNumber: 6, offsetAccountId: 'sales', contactId: cust.id },
+		],
+	})
+	const importStatements = lastStatements
+	assert.ok(importStatements <= 45, `5-row import_bank_csv post used ${importStatements} D1 statements (expected <= 45)`)
+
+	// Cash-basis reports for 2025 stay unaffected by 2026 invoices/payments and year-end export stays <= 45 statements.
+	const inv2025 = await owner.call('save_invoice', {
+		contactId: cust.id, number: 'INV-2025', issueDate: '2025-06-01',
+		lines: [{ description: 'Work', revenueAccountId: 'sales', unitPrice: '40000' }],
+	})
+	await owner.call('issue_invoice', { invoiceId: inv2025.id })
+	await owner.call('record_invoice_payment', {
+		invoiceId: inv2025.id, amount: '40000', postingDate: '2025-06-15', accountId: 'cash', idempotencyKey: 'p-2025',
+	})
+	const pnl2025Before = await owner.call('get_profit_and_loss', { from: '2025-01-01', to: '2025-12-31', basis: 'cash' })
+	const inv2026 = await owner.call('save_invoice', {
+		contactId: cust.id, number: 'INV-2026', issueDate: '2026-03-01',
+		lines: [{ description: 'Future', revenueAccountId: 'sales', unitPrice: '90000' }],
+	})
+	await owner.call('issue_invoice', { invoiceId: inv2026.id })
+	await owner.call('record_invoice_payment', {
+		invoiceId: inv2026.id, amount: '90000', postingDate: '2026-03-10', accountId: 'cash', idempotencyKey: 'p-2026',
+	})
+	const pnl2025After = await owner.call('get_profit_and_loss', { from: '2025-01-01', to: '2025-12-31', basis: 'cash' })
+	assert.deepEqual(pnl2025After.netProfit, pnl2025Before.netProfit)
+
+	lastStatements = 0
+	await owner.call('export_year_end_package', { fiscalYear: 2025, basis: 'cash', threshold: '60000' })
+	const exportStatements = lastStatements
+	t.diagnostic(`5-row import_bank_csv post: ${importStatements} D1 statements; cash-basis export_year_end_package: ${exportStatements} D1 statements`)
+	assert.ok(exportStatements <= 45, `cash-basis export_year_end_package used ${exportStatements} D1 statements (expected <= 45)`)
+})

@@ -1,7 +1,8 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
@@ -9,56 +10,100 @@ import { parseArgs } from 'node:util'
 // triggers, and each row. The file holds the accounting records, the contact
 // details, and the hashes of the access tokens. Keep it with your secrets.
 //
-// With --documents it also copies each stored file from the R2 bucket to a
-// folder beside the SQL file, named by its hash, and skips those the folder
-// has. A backup without the files is still a whole set of records, with the
-// hashes of the files it lacks.
+// With --documents it also copies each stored file referenced by the exported
+// snapshot from the R2 bucket to a folder beside the SQL file, named by its
+// hash. Existing local files are verified by SHA-256 and re-downloaded if
+// corrupt; missing files are fetched with bounded concurrency. A backup
+// without the files is still a whole set of records, with the hashes of the
+// files it lacks.
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
 const usage = 'Usage: npm run backup -- --book <slug> [--output <file.sql>] [--documents]\n       npm run backup -- --local [--output <file.sql>] [--documents] [--config <wrangler file>]'
+const downloadConcurrency = 4
 
-function run(args, capture = false) {
-	const result = spawnSync(process.execPath, [wrangler, ...args], { cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit' })
-	if (result.error) throw result.error
-	return result
+function runAsync(args) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const child = spawn(process.execPath, [wrangler, ...args], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] })
+		let stdout = ''
+		let stderr = ''
+		child.stdout.on('data', (chunk) => { stdout += chunk })
+		child.stderr.on('data', (chunk) => { stderr += chunk })
+		child.on('error', rejectPromise)
+		child.on('close', (status) => resolvePromise({ status, stdout, stderr }))
+	})
+}
+
+async function sha256File(path) {
+	const hash = createHash('sha256')
+	for await (const chunk of createReadStream(path)) hash.update(chunk)
+	return hash.digest('hex')
 }
 
 /**
- * Copies each document of the Books that is not purged from the bucket to
- * `folder`, as a file named by its SHA-256. A file that the folder has is
- * skipped, and each new file is checked against its hash.
+ * Reads the non-purged document SHA-256 list directly from the exported SQL
+ * snapshot so the backed-up R2 objects match the exact point-in-time dump.
  */
-function backupDocuments({ database, bucket, target, folder }) {
-	const listed = run(['d1', 'execute', database, ...target, '--json', '--command', 'SELECT sha256 FROM documents WHERE purged_at IS NULL ORDER BY sha256'], true)
-	if (listed.status !== 0) throw new Error('Reading the documents of the Books failed. ' + (listed.stderr || listed.stdout).trim())
-	const hashes = JSON.parse(listed.stdout).flatMap((result) => result.results ?? []).map((row) => row.sha256)
-		.filter((hash) => /^[0-9a-f]{64}$/.test(hash))
+function snapshotDocumentHashes(sqlFile) {
+	const db = new DatabaseSync(':memory:')
+	try {
+		db.exec(readFileSync(sqlFile, 'utf8'))
+		return db.prepare('SELECT sha256 FROM documents WHERE purged_at IS NULL ORDER BY sha256')
+			.all()
+			.map((row) => row.sha256)
+			.filter((hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash))
+	} catch (error) {
+		throw new Error('Reading the documents from the exported SQL snapshot failed. ' + (error instanceof Error ? error.message : String(error)))
+	} finally {
+		db.close()
+	}
+}
+
+/**
+ * Copies each document of the exported snapshot that is not purged from the
+ * bucket to `folder`, as a file named by its SHA-256. Existing local files
+ * are checked against their hash before skipping, and missing or corrupt files
+ * are downloaded with bounded concurrency.
+ */
+async function backupDocuments({ bucket, target, folder, sqlFile }) {
+	const hashes = snapshotDocumentHashes(sqlFile)
 	mkdirSync(folder, { recursive: true })
 	let copied = 0
+	let alreadyThere = 0
 	const failed = []
-	for (const hash of hashes) {
-		const path = join(folder, hash)
-		if (existsSync(path)) continue
-		const part = path + '.part'
-		rmSync(part, { force: true })
-		const fetched = run(['r2', 'object', 'get', `${bucket}/sha256/${hash}`, '--file', part, ...target], true)
-		if (fetched.status !== 0 || !existsSync(part)) {
-			failed.push(hash + ' (missing from the bucket)')
+	let next = 0
+	const worker = async () => {
+		while (next < hashes.length) {
+			const hash = hashes[next++]
+			const path = join(folder, hash)
+			if (existsSync(path)) {
+				if (await sha256File(path) === hash) {
+					alreadyThere++
+					continue
+				}
+				rmSync(path, { force: true })
+			}
+			const part = path + '.part'
 			rmSync(part, { force: true })
-		} else if (createHash('sha256').update(readFileSync(part)).digest('hex') !== hash) {
-			failed.push(hash + ' (the bytes in the bucket do not match the hash)')
-			rmSync(part, { force: true })
-		} else {
-			renameSync(part, path)
-			copied++
+			const fetched = await runAsync(['r2', 'object', 'get', `${bucket}/sha256/${hash}`, '--file', part, ...target])
+			if (fetched.status !== 0 || !existsSync(part)) {
+				failed.push(hash + ' (missing from the bucket)')
+				rmSync(part, { force: true })
+			} else if (await sha256File(part) !== hash) {
+				failed.push(hash + ' (the bytes in the bucket do not match the hash)')
+				rmSync(part, { force: true })
+			} else {
+				renameSync(part, path)
+				copied++
+			}
 		}
 	}
-	console.log(`Documents ${relative(process.cwd(), folder)}: ${copied} copied, ${hashes.length - copied - failed.length} already there.`)
+	await Promise.all(Array.from({ length: Math.min(downloadConcurrency, hashes.length) }, worker))
+	console.log(`Documents ${relative(process.cwd(), folder)}: ${copied} copied, ${alreadyThere} already there.`)
 	if (failed.length) throw new Error(`These documents were not copied:\n${failed.join('\n')}\nRun verify_documents as an accountant.`)
 }
 
-function main() {
+async function main() {
 	const { values } = parseArgs({ options: {
 		book: { type: 'string' }, local: { type: 'boolean' }, output: { type: 'string' }, help: { type: 'boolean', short: 'h' },
 		documents: { type: 'boolean' }, config: { type: 'string' },
@@ -101,11 +146,13 @@ function main() {
 	if (result.error) throw result.error
 	if (result.status !== 0 || !existsSync(output) || !statSync(output).size) throw new Error('The export failed.')
 	console.log(`Backup ${relative(process.cwd(), output)}`)
-	if (values.documents) backupDocuments({ ...documents, folder: join(dirname(output), `${values.book ?? 'local'}-documents`) })
+	if (values.documents) {
+		await backupDocuments({ ...documents, folder: join(dirname(output), `${values.book ?? 'local'}-documents`), sqlFile: output })
+	}
 }
 
 try {
-	main()
+	await main()
 } catch (error) {
 	console.error(error instanceof Error ? error.message : error)
 	process.exitCode = 1

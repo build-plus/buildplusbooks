@@ -73,11 +73,15 @@ export function cleanFileName(name: string) {
 
 // --- Retention ---------------------------------------------------------------
 
+export type RetentionBooks = { timeZone: string; fiscalYearStartMonth: number; documentRetentionYears: number }
+
 /** The retention setting of the Books and the date that a document stored today is kept until. */
-export async function retention(db: D1Database) {
-	const books = await db.prepare(`
-		SELECT time_zone AS timeZone, fiscal_year_start_month AS startMonth, document_retention_years AS years FROM books WHERE id = 1
-	`).first<{ timeZone: string; startMonth: number; years: number }>()
+export async function retention(db: D1Database, cached?: RetentionBooks) {
+	const books = cached
+		? { timeZone: cached.timeZone, startMonth: cached.fiscalYearStartMonth, years: cached.documentRetentionYears }
+		: await db.prepare(`
+			SELECT time_zone AS timeZone, fiscal_year_start_month AS startMonth, document_retention_years AS years FROM books WHERE id = 1
+		`).first<{ timeZone: string; startMonth: number; years: number }>()
 	const years = books?.years ?? 7
 	const today = dayIn(books?.timeZone ?? 'UTC')
 	// The end of the fiscal year of the stored date, plus the years of the setting.
@@ -309,8 +313,9 @@ export async function documentStatements(
 	document: NewDocument,
 	links: LinkRef[],
 	when?: { sql: string; params: unknown[] },
+	books?: RetentionBooks,
 ) {
-	const { retainUntil } = await retention(db)
+	const { retainUntil } = await retention(db, books)
 	const now = new Date().toISOString()
 	const actor = currentActor().id
 	const guardParams = when?.params ?? []
@@ -341,9 +346,9 @@ export async function documentStatements(
 export async function putStatementCsv(db: D1Database, bucket: R2Bucket, csv: string) {
 	const bytes = encoder.encode(csv)
 	const sha256 = await sha256Hex(bytes)
-	const existing = await db.prepare('SELECT 1 FROM documents WHERE sha256 = ?').bind(sha256).first()
+	const existing = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(sha256).first<{ id: string }>()
 	if (!existing) await bucket.put(objectKey(sha256), bytes, { sha256, httpMetadata: { contentType: 'text/csv' } })
-	return { sha256, size: bytes.length }
+	return { sha256, size: bytes.length, existingId: existing?.id ?? null }
 }
 
 /** The statements that record a statement CSV put by `putStatementCsv` and its link. */
@@ -352,15 +357,25 @@ export function statementCsvStatements(
 	file: { sha256: string; size: number },
 	link: LinkRef,
 	when?: { sql: string; params: unknown[] },
+	books?: RetentionBooks,
 ) {
 	return documentStatements(db, {
 		...file, kind: 'statement_csv', contentType: 'text/csv', fileName: `statement-${file.sha256.slice(0, 12)}.csv`,
-	}, [link], when)
+	}, [link], when, books)
 }
 
 /** Records the statement CSV that `putStatementCsv` put, with a link. The result is the ID of the document. */
-export async function recordStatementCsv(db: D1Database, file: { sha256: string; size: number }, link: LinkRef) {
-	await db.batch(await statementCsvStatements(db, file, link))
+export async function recordStatementCsv(
+	db: D1Database,
+	file: { sha256: string; size: number; existingId?: string | null },
+	link: LinkRef,
+	books?: RetentionBooks,
+) {
+	if (file.existingId) {
+		await linkStatement(db, file.existingId, link).run()
+		return file.existingId
+	}
+	await db.batch(await statementCsvStatements(db, file, link, undefined, books))
 	const row = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(file.sha256).first<{ id: string }>()
 	if (!row) throw new Error('The document is missing after the insert.')
 	return row.id
@@ -614,6 +629,23 @@ export async function verifyPeriodDocuments(db: D1Database, bucket: R2Bucket, pe
 		ORDER BY doc.id
 	`).bind(periodEnd, periodStart).all<VerifyRow>()
 	if (!results.length) return { documents: 0, findings: [] as Finding[] }
+	// Use targeted HEAD checks for typical periods to avoid scanning a large multi-year bucket;
+	// fall back to paginated list() for very large period batches so subrequest counts stay bounded.
+	if (results.length <= 40) {
+		const findings: Finding[] = []
+		for (let offset = 0; offset < results.length; offset += 10) {
+			const batch = results.slice(offset, offset + 10)
+			const heads = await Promise.all(batch.map(async (document) => {
+				const object = await bucket.head(objectKey(document.sha256))
+				const info: BucketObject | undefined = object
+					? { size: object.size, sha256: object.checksums.sha256 ? hex(object.checksums.sha256) : null }
+					: undefined
+				return findingOf(document, info)
+			}))
+			for (const finding of heads) if (finding) findings.push(finding)
+		}
+		return { documents: results.length, findings }
+	}
 	const objects = await bucketObjects(bucket)
 	return {
 		documents: results.length,

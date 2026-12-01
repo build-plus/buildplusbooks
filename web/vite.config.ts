@@ -29,6 +29,13 @@ export default defineConfig({
 				entryFileNames: ({ name }) => name === 'auth'
 					? 'ledger/assets/[name].js'
 					: 'ledger/assets/[name]-[hash].js',
+				codeSplitting: {
+					groups: [
+						{ name: 'react-vendor', test: /node_modules[\\/](react|react-dom|react-router|scheduler)[\\/]/ },
+						{ name: 'ui-vendor', test: /node_modules[\\/](@base-ui|lucide-react|react-resizable-panels|@floating-ui)[\\/]/ },
+						{ name: 'data-vendor', test: /node_modules[\\/](@tanstack|zod)[\\/]/ },
+					],
+				},
 			},
 		},
 	},

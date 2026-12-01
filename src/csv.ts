@@ -1,8 +1,8 @@
 import { z } from 'zod'
-import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntry, postJournalEntrySchema, replaceJournalEntry } from './core'
+import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntryId, postJournalEntrySchema, replaceJournalEntryId } from './core'
 import { currentActor, hasRole } from './actor'
 import { getBillPayable } from './bills'
-import { findPrivateContact, getInvoiceReceivable } from './documents'
+import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
@@ -209,19 +209,21 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 		byDescription.set(candidateKey, candidates)
 	}
 	const { results: lines } = await db.prepare(`
+		WITH latest (outstanding) AS (
+			SELECT COALESCE(
+				(SELECT outstanding FROM bank_reconciliations WHERE account_id = ?1 AND reopened_at IS NULL
+					ORDER BY through_date DESC LIMIT 1),
+				'[]'
+			)
+		)
 		SELECT journal_entry_id AS journalEntryId, journal_line_id AS journalLineId,
 			match_date AS date, memo AS description, CAST(amount AS TEXT) AS amount,
-			journal_line_id IN (SELECT value FROM json_each(?5)) AS waiting
+			journal_line_id IN (SELECT value FROM json_each((SELECT outstanding FROM latest))) AS waiting
 		FROM unmatched_statement_lines
 		WHERE account_id = ?1 AND amount IN (SELECT CAST(value AS INTEGER) FROM json_each(?4))
-			AND (match_date BETWEEN ?2 AND ?3 OR journal_line_id IN (SELECT value FROM json_each(?5)))
+			AND (match_date BETWEEN ?2 AND ?3 OR journal_line_id IN (SELECT value FROM json_each((SELECT outstanding FROM latest))))
 		ORDER BY match_date, journal_line_id
-	`).bind(accountId, addDays(first, -7), addDays(last, 7), JSON.stringify(rows.map((row) => row.amount)),
-		// The lines that waited for the bank at the latest reconciliation, such as a check that clears weeks later.
-		(await db.prepare(`
-			SELECT outstanding FROM bank_reconciliations WHERE account_id = ? AND reopened_at IS NULL
-			ORDER BY through_date DESC LIMIT 1
-		`).bind(accountId).first<{ outstanding: string }>())?.outstanding ?? '[]')
+	`).bind(accountId, addDays(first, -7), addDays(last, 7), JSON.stringify(rows.map((row) => row.amount)))
 		.all<Omit<Candidate, 'kind' | 'outstanding'> & { waiting: number }>()
 	const linesByAmount = new Map<string, typeof lines>()
 	for (const line of lines) {
@@ -414,6 +416,12 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
 	const outcomes = []
+	// Preload referenced Contacts in one query instead of one lookup per selected row.
+	const contactIds = [...new Set((input.rows ?? []).flatMap((selection) => selection.contactId ? [selection.contactId] : []))]
+	const knownContacts = contactIds.length
+		? new Set((await db.prepare('SELECT id FROM contacts WHERE id IN (SELECT value FROM json_each(?))')
+			.bind(JSON.stringify(contactIds)).all<{ id: string }>()).results.map(({ id }) => id))
+		: new Set<string>()
 	// The file goes to the bucket once, before the first row of this call links to the Journal.
 	let kept: ReturnType<typeof putStatementCsv> | undefined
 	const keepFile = async () => {
@@ -491,7 +499,9 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			if (selection.contactId && (selection.invoiceId || selection.billId)) {
 				throw new LedgerError('A row with an Invoice or a Bill takes the Contact of the document. Leave out contactId.')
 			}
-			if (selection.contactId) await findPrivateContact(db, selection.contactId)
+			if (selection.contactId && !knownContacts.has(selection.contactId)) {
+				throw new LedgerError('Contact does not exist', 404)
+			}
 
 			const amount = BigInt(row.amount)
 			if (selection.invoiceId && amount < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
@@ -550,14 +560,14 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate),
 				],
 			}
-			const entry = previous
-				? await replaceJournalEntry(db, previous.journal_entry_id, journal, options)
-				: await postJournalEntry(db, journal, options)
+			const entryId = previous
+				? await replaceJournalEntryId(db, previous.journal_entry_id, journal, options)
+				: await postJournalEntryId(db, journal, { ...options, skipPrecheck: true })
 			row.status = 'already_posted'
-			row.journalEntryId = entry.id
+			row.journalEntryId = entryId
 			for (const { scenarioId } of rowRules) touched.add(scenarioId)
 			outcomes.push({
-				rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entry.id,
+				rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entryId,
 				...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
 			})
 		} catch (error) {
@@ -573,7 +583,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 	const scenarioRuns = touched.size ? (await runAccountingScenarios(db, 'import', [...touched])).scenarios : []
 	// The record of the file, once a row of this call links to the Journal.
 	const linked = outcomes.some(({ status }) => !['needs_review', 'already_posted'].includes(status))
-	const documentId = kept && linked ? await recordStatementCsv(db, await kept, { type: 'statement_file', id: fingerprint }) : null
+	const documentId = kept && linked ? await recordStatementCsv(db, await kept, { type: 'statement_file', id: fingerprint }, books) : null
 	return {
 		currency: books.currency, fingerprint, rows: outcomes, ...(scenarioRuns.length ? { scenarioRuns } : {}),
 		...(documentId ? { document: { id: documentId } } : {}),
