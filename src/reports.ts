@@ -14,6 +14,7 @@ import {
 	LedgerError,
 	type LineScope,
 	profitAndLossSchema,
+	profitSections,
 	rangeTotals,
 } from './core'
 import type { Basis } from './cash'
@@ -61,7 +62,8 @@ async function plainProfits(db: D1Database, periods: { from: string; to: string 
 	const reports = await rangeTotals(db, periods.map(({ from, to }) => ({ from, to, profitOnly: true })), scope, basis)
 	return reports.map(({ currency, accounts, totals }, index) => {
 		const { from, to } = periods[index]
-		return { currency, basis, from, to, accounts, ...profitOf(totals.revenue, totals.expense) }
+		const { revenue, expenses, netProfit } = profitOf(totals.revenue, totals.expense)
+		return { currency, basis, from, to, accounts, revenue, expenses, ...profitSections(accounts), netProfit }
 	})
 }
 

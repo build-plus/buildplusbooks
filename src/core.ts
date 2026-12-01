@@ -50,12 +50,55 @@ const timeZone = z.string().min(1).max(64).refine((zone) => {
 }, "Use an IANA time zone such as America/New_York.");
 const fiscalYearStartMonth = z.number().int().min(1).max(12);
 
+/** The part of its statement that an account is in. See migrations/0008_account_sections.sql. */
+const accountSection = z.enum(["cash", "current", "noncurrent", "operating", "cost_of_sales", "other"]);
+/** The activity of an Asset, Liability, or Equity account in the statement of cash flows. */
+const cashFlowActivity = z.enum(["operating", "investing", "financing"]);
+type Section = z.infer<typeof accountSection>;
+type Activity = z.infer<typeof cashFlowActivity>;
+const sectionsOf: Record<z.infer<typeof classification>, Section[]> = {
+  asset: ["cash", "current", "noncurrent"],
+  liability: ["current", "noncurrent"],
+  equity: [],
+  revenue: ["operating", "other"],
+  expense: ["cost_of_sales", "operating", "other"],
+};
+
+/** The section of an account in its statement: the one given, or current for the Balance Sheet and operating for the P&L. */
+export function sectionOf(account: { classification: string; section?: string | null }): Section | null {
+  if (account.section) return account.section as Section;
+  if (account.classification === "asset" || account.classification === "liability") return "current";
+  return account.classification === "equity" ? null : "operating";
+}
+
+/** The activity of an account in the statement of cash flows. A cash account and a Revenue or Expense account have none. */
+export function activityOf(account: { classification: string; section?: string | null; cashFlow?: string | null }): Activity | null {
+  if (isProfit(account.classification)) return null;
+  const section = sectionOf(account);
+  if (section === "cash") return null;
+  if (account.cashFlow) return account.cashFlow as Activity;
+  if (account.classification === "equity") return "financing";
+  if (section === "current") return "operating";
+  return account.classification === "asset" ? "investing" : "financing";
+}
+
 const accountSchema = z.object({
   id: identifier,
   name: label,
   normalBalance,
   classification,
   description: z.string().max(2000).nullish(),
+  /**
+   * The part of its statement that the account is in. Asset: cash, current, or noncurrent. Liability: current or
+   * noncurrent. Revenue: operating or other. Expense: cost_of_sales, operating, or other. Left out, it keeps its
+   * value. null removes it.
+   */
+  section: accountSection.nullable().optional(),
+  /**
+   * The activity of an Asset, Liability, or Equity account in the statement of cash flows. Left out, it keeps its
+   * value. null removes it, and the section of the account gives the activity.
+   */
+  cashFlow: cashFlowActivity.nullable().optional(),
   /** Reconcile this Asset or Liability account with bank statements before each close. Left out, it keeps its value. */
   reconcile: z.boolean().optional(),
   /**
@@ -235,13 +278,15 @@ export async function getClosedThrough(db: D1Database) {
 const configJson = `
   SELECT json_object(
     'books', json((${booksJson})),
-    'accounts', json((SELECT json_group_array(json_patch(json_object(
+    'accounts', json((SELECT json_group_array(json_patch(json_patch(json_patch(json_object(
       'id', id, 'name', name, 'normalBalance', normal_balance,
       'classification', classification, 'description', description,
       'reconcile', json(CASE WHEN reconcile = 1 THEN 'true' ELSE 'false' END)
     ), CASE WHEN reconcile_from IS NULL THEN '{}' ELSE json_object(
       'reconcileFrom', reconcile_from, 'reconcileOpeningBalance', CAST(reconcile_opening_balance AS TEXT)
-    ) END)) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
+    ) END), CASE WHEN section IS NULL THEN '{}' ELSE json_object('section', section) END),
+    CASE WHEN cash_flow IS NULL THEN '{}' ELSE json_object('cashFlow', cash_flow) END))
+    FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
     'dimensions', json((SELECT json_group_array(json_object(
       'id', dimension.id, 'name', dimension.name, 'values', json(
         (SELECT json_group_array(value) FROM (
@@ -281,6 +326,7 @@ const knownDatabaseErrors = [
   ["bank_import_correction_conflict", "The previous bank posting has changed. Preview the file again.", 409],
   ["UNIQUE constraint failed: bank_import_rows.", "This statement row, transaction, or Journal Line already has an import. Preview the file again.", 409],
   ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
+  ["account_section_invalid", "The section or the cashFlow does not fit the class of the account. Asset: cash, current, or noncurrent. Liability: current or noncurrent. Revenue: operating or other. Expense: cost_of_sales, operating, or other. cashFlow is for Asset, Liability, and Equity accounts that are not cash.", 400],
   ["account_reconcile_class", "Only an Asset or Liability account can be reconciled with bank statements.", 400],
   ["reconcile_account_class", "Reconcile an Asset or Liability account, such as a bank or card account.", 400],
   ["account_reconcile_start_used", "A reconciliation starts from the reconcileFrom and reconcileOpeningBalance of this account. Reopen it before you change them.", 409],
@@ -343,11 +389,12 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
   if (config.accounts?.length) {
     statements.push(db.prepare(`
       INSERT INTO accounts (
-        id, name, normal_balance, classification, description, reconcile, reconcile_from, reconcile_opening_balance
+        id, name, normal_balance, classification, description, reconcile, reconcile_from, reconcile_opening_balance,
+        section, cash_flow
       )
       SELECT id, name, normal_balance, classification, description, reconcile, start,
         -- A start has an opening balance: the one given, else the one it had, else 0.
-        CASE WHEN start IS NOT NULL THEN COALESCE(opening, current_opening, 0) END
+        CASE WHEN start IS NOT NULL THEN COALESCE(opening, current_opening, 0) END, section, cash_flow
       FROM (
         SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.name') AS name,
           json_extract(value, '$.normalBalance') AS normal_balance, json_extract(value, '$.classification') AS classification,
@@ -357,13 +404,17 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
           CASE WHEN json_type(value, '$.reconcileFrom') IS NULL THEN current.reconcile_from
             ELSE json_extract(value, '$.reconcileFrom') END AS start,
           CAST(json_extract(value, '$.reconcileOpeningBalance') AS INTEGER) AS opening,
-          current.reconcile_opening_balance AS current_opening
+          current.reconcile_opening_balance AS current_opening,
+          CASE WHEN json_type(value, '$.section') IS NULL THEN current.section ELSE json_extract(value, '$.section') END AS section,
+          CASE WHEN json_type(value, '$.cashFlow') IS NULL THEN current.cash_flow
+            ELSE json_extract(value, '$.cashFlow') END AS cash_flow
         FROM json_each(?) LEFT JOIN accounts AS current ON current.id = json_extract(value, '$.id')
       ) WHERE 1
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, normal_balance = excluded.normal_balance,
         classification = excluded.classification, description = excluded.description,
         reconcile = excluded.reconcile, reconcile_from = excluded.reconcile_from,
-        reconcile_opening_balance = excluded.reconcile_opening_balance
+        reconcile_opening_balance = excluded.reconcile_opening_balance,
+        section = excluded.section, cash_flow = excluded.cash_flow
     `).bind(JSON.stringify(config.accounts)));
   }
 
@@ -450,14 +501,18 @@ function configChange(current: BooksConfig, books: Books, config: BooksInput) {
 
   const accounts = new Map(current.accounts.map((account) => [account.id, account]));
   for (const account of config.accounts ?? []) {
-    const { reconcileFrom: from, reconcileOpeningBalance: opening, ...fields } = account;
+    const { reconcileFrom: from, reconcileOpeningBalance: opening, section: givenSection, cashFlow: givenActivity, ...fields } = account;
     const previous = accounts.get(account.id);
     const reconcileFrom = from !== undefined ? from : previous?.reconcileFrom ?? null;
+    const section = givenSection !== undefined ? givenSection : previous?.section ?? null;
+    const cashFlow = givenActivity !== undefined ? givenActivity : previous?.cashFlow ?? null;
     accounts.set(account.id, {
       ...fields,
       description: account.description ?? null,
       reconcile: account.reconcile ?? previous?.reconcile ?? false,
       ...reconcileFrom && { reconcileFrom, reconcileOpeningBalance: opening ?? previous?.reconcileOpeningBalance ?? "0" },
+      ...section && { section },
+      ...cashFlow && { cashFlow },
     });
   }
   const chart = diffByKey(current.accounts, [...accounts.values()], (account) => account.id);
@@ -913,6 +968,10 @@ type TotalRow = {
   accountName: string;
   normalBalance: z.infer<typeof normalBalance>;
   classification: z.infer<typeof classification>;
+  /** The section of the account in its statement. Null for an Equity account. */
+  section: Section | null;
+  /** The activity of an Asset, Liability, or Equity account in the statement of cash flows. Null for a cash account. */
+  cashFlow?: Activity | null;
   currency: string;
 };
 
@@ -1113,7 +1172,7 @@ export async function rangeSums(
   const [chart, sums, documentLines] = await db.batch<ChartRow | SumRow | DocumentEntryLine>([
     db.prepare(`
       SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
-        account.classification, books.currency
+        account.classification, account.section, account.cash_flow AS cashFlow, books.currency
       FROM books LEFT JOIN accounts AS account ON (? = 0 OR account.classification IN ('revenue', 'expense'))
       WHERE books.id = 1 ORDER BY account.name COLLATE NOCASE, account.id
     `).bind(Number(profitOnly)),
@@ -1141,7 +1200,13 @@ export async function rangeSums(
     `).bind(...params.values),
     ...cash,
   ]);
-  const rows = chart.results as ChartRow[];
+  // Each account takes its section, and each Balance Sheet account its activity. A P&L account has no activity.
+  const rows = (chart.results as ChartRow[]).map((row): ChartRow => {
+    if (row.accountId === null) return row;
+    const { cashFlow: _stored, ...account } = row;
+    const placed = { ...account, section: sectionOf(row) };
+    return isProfit(row.classification) ? placed : { ...placed, cashFlow: activityOf(row) };
+  });
   const first = rows[0];
   if (!first) throw new LedgerError("Configure the Books before running reports.", 409);
   // The cash basis reports unapplied payments on two accounts of its own, in name order with the chart.
@@ -1218,6 +1283,34 @@ export async function reportTotals(
   return totals;
 }
 
+/**
+ * The subtotals of a multi-step P&L from the section of each account:
+ * operating revenue less cost of sales is the gross profit, less operating
+ * expenses is the operating income, plus other income and less other
+ * expenses is the net profit. An account with no section is operating.
+ */
+export function profitSections(accounts: { classification: string; section: string | null; signedAmount: string }[]) {
+  const sum = (kind: string, section: string) => accounts
+    .filter((account) => account.classification === kind && account.section === section)
+    .reduce((total, { signedAmount }) => total + BigInt(signedAmount), 0n);
+  const operatingRevenue = -sum("revenue", "operating");
+  const costOfSales = sum("expense", "cost_of_sales");
+  const operatingExpenses = sum("expense", "operating");
+  const otherIncome = -sum("revenue", "other");
+  const otherExpenses = sum("expense", "other");
+  const grossProfit = operatingRevenue - costOfSales;
+  const operatingIncome = grossProfit - operatingExpenses;
+  return {
+    operatingRevenue: operatingRevenue.toString(),
+    costOfSales: costOfSales.toString(),
+    grossProfit: grossProfit.toString(),
+    operatingExpenses: operatingExpenses.toString(),
+    operatingIncome: operatingIncome.toString(),
+    otherIncome: otherIncome.toString(),
+    otherExpenses: otherExpenses.toString(),
+  };
+}
+
 export async function getProfitAndLoss(
   db: D1Database, { from, to, basis = "accrual" }: z.infer<typeof profitAndLossSchema> & { basis?: Basis },
 ) {
@@ -1227,6 +1320,7 @@ export async function getProfitAndLoss(
     currency, basis, from, to, accounts,
     revenue: (-totals.revenue).toString(),
     expenses: totals.expense.toString(),
+    ...profitSections(accounts),
     netProfit: (-totals.revenue - totals.expense).toString(),
   };
 }
@@ -1249,10 +1343,19 @@ export async function getBalanceSheets(db: D1Database, dates: string[], basis: B
     const year = sums[2 * index + 1];
     const earnings = -totals.revenue - totals.expense;
     const currentYearEarnings = -year.totals.revenue - year.totals.expense;
+    const part = (kind: string, sections: string[]) => accounts
+      .filter((account) => account.classification === kind && sections.includes(account.section ?? ""))
+      .reduce((total, { signedAmount }) => total + BigInt(signedAmount), 0n);
     return {
       currency, basis, asOf,
       accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
+      // The classified Balance Sheet: an account with no section is current. Cash is part of the current assets.
+      cash: part("asset", ["cash"]).toString(),
+      currentAssets: part("asset", ["cash", "current"]).toString(),
+      noncurrentAssets: part("asset", ["noncurrent"]).toString(),
       assets: totals.asset.toString(),
+      currentLiabilities: (-part("liability", ["current"])).toString(),
+      noncurrentLiabilities: (-part("liability", ["noncurrent"])).toString(),
       liabilities: (-totals.liability).toString(),
       postedEquity: (-totals.equity).toString(),
       fiscalYearStart: yearStarts[index],
@@ -1269,6 +1372,79 @@ export async function getBalanceSheet(
 ) {
   const [sheet] = await getBalanceSheets(db, [asOf], basis);
   return sheet;
+}
+
+export const cashFlowSchema = z.object({ from: z.iso.date(), to: z.iso.date() });
+
+/** The day before a day. */
+function dayBefore(day: string) {
+  const value = new Date(day + "T00:00:00.000Z");
+  value.setUTCDate(value.getUTCDate() - 1);
+  return value.toISOString().slice(0, 10);
+}
+
+/**
+ * The statement of cash flows of a date range by the indirect method, on the
+ * accrual basis. Cash is the accounts with the section cash. Each other
+ * Asset, Liability, and Equity account explains part of the change in cash:
+ * the opposite of the change of its signed balance, in the activity of the
+ * account. The operating activities start from the net profit. The three
+ * activities add up to the change in cash, since each entry balances.
+ * See docs/decisions/financial-statements.md.
+ */
+export async function getCashFlow(db: D1Database, { from, to }: z.infer<typeof cashFlowSchema>) {
+  checkDateRange(from, to);
+  const [start, end, period] = await rangeTotals(db, [
+    { from: null, to: dayBefore(from), profitOnly: false },
+    { from: null, to, profitOnly: false },
+    { from, to, profitOnly: true },
+  ]);
+  if (!end.accounts.some(({ section }) => section === "cash")) {
+    throw new LedgerError(
+      "The Books name no cash account. Give each bank and cash account the section cash with configure_books, and the other accounts their section.",
+      409,
+    );
+  }
+  const before = new Map(start.accounts.map(({ accountId, signedAmount }) => [accountId, BigInt(signedAmount)]));
+  const netProfit = -period.totals.revenue - period.totals.expense;
+  let cashAtStart = 0n;
+  let cashAtEnd = 0n;
+  const items: Record<Activity, { accountId: string; accountName: string; classification: string; amount: string }[]> =
+    { operating: [], investing: [], financing: [] };
+  const totals: Record<Activity, bigint> = { operating: netProfit, investing: 0n, financing: 0n };
+  for (const account of end.accounts) {
+    if (isProfit(account.classification)) continue;
+    const opening = before.get(account.accountId) ?? 0n;
+    const closing = BigInt(account.signedAmount);
+    if (account.section === "cash") {
+      cashAtStart += opening;
+      cashAtEnd += closing;
+      continue;
+    }
+    // A debit to an account that is not cash uses cash, and a credit provides it.
+    const effect = opening - closing;
+    const activity = account.cashFlow ?? "operating";
+    totals[activity] += effect;
+    if (effect !== 0n) {
+      items[activity].push({
+        accountId: account.accountId, accountName: account.accountName, classification: account.classification,
+        amount: effect.toString(),
+      });
+    }
+  }
+  const netChange = totals.operating + totals.investing + totals.financing;
+  if (netChange !== cashAtEnd - cashAtStart) throw new Error("The cash flows do not add up to the change in cash.");
+  return {
+    currency: end.currency, basis: "accrual" as const, method: "indirect" as const, from, to,
+    operating: { netProfit: netProfit.toString(), adjustments: items.operating, total: totals.operating.toString() },
+    investing: { items: items.investing, total: totals.investing.toString() },
+    financing: { items: items.financing, total: totals.financing.toString() },
+    netChange: netChange.toString(),
+    cashAtStart: cashAtStart.toString(),
+    cashAtEnd: cashAtEnd.toString(),
+    cashAccounts: end.accounts.filter(({ section }) => section === "cash")
+      .map(({ accountId, accountName, signedAmount }) => ({ accountId, accountName, amount: signedAmount })),
+  };
 }
 
 export const trialBalanceSchema = z.object({ asOf: z.iso.date() });

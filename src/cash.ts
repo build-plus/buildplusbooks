@@ -39,12 +39,14 @@ export const unappliedAccounts = {
 		accountName: 'Unapplied Cash Payment Income',
 		normalBalance: 'credit',
 		classification: 'revenue',
+		section: 'operating',
 	},
 	bill: {
 		accountId: 'cash-basis:unapplied-bill-payment-expense',
 		accountName: 'Unapplied Cash Bill Payment Expense',
 		normalBalance: 'debit',
 		classification: 'expense',
+		section: 'operating',
 	},
 } as const
 

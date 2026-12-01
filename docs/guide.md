@@ -58,8 +58,21 @@ The account class stays fixed after its first posting. The currency and its
 scale stay fixed after the first posting.
 
 Each account in `accounts` is added or replaced as a whole, and other accounts
-stay. The exceptions are `reconcile`, `reconcileFrom`, and
-`reconcileOpeningBalance`: an account that leaves one out keeps its value. Set
+stay. The exceptions are `section`, `cashFlow`, `reconcile`, `reconcileFrom`, and
+`reconcileOpeningBalance`: an account that leaves one out keeps its value.
+
+`section` puts an account in a part of its statement. An Asset account is
+`cash`, `current`, or `noncurrent`. A Liability account is `current` or
+`noncurrent`. A Revenue account is `operating` or `other`. An Expense account
+is `cost_of_sales`, `operating`, or `other`. With no section, an Asset or
+Liability account is current and a Revenue or Expense account is operating.
+The statement of cash flows needs at least one `cash` account. `cashFlow`
+(`operating`, `investing`, or `financing`) names the activity of an Asset,
+Liability, or Equity account in that statement when the section does not
+give it, such as `operating` for accumulated depreciation. `null` removes
+either one. Both can change after the account is in use. See the
+[statements decision](./decisions/financial-statements.md).
+ Set
 `"reconcile": true` on a bank or card account to require a current
 reconciliation of it before each close. Set `reconcileFrom` to the day the
 reconciliation of the account starts, such as the day the account opens, and
@@ -89,7 +102,7 @@ values and removes none. `requiredCoding` replaces the full list of rules.
   "payableAccountId": "payables",
   "customerCreditAccountId": "customer-credits",
   "accounts": [
-    { "id": "cash", "name": "Checking", "normalBalance": "debit", "classification": "asset" },
+    { "id": "cash", "name": "Checking", "normalBalance": "debit", "classification": "asset", "section": "cash" },
     { "id": "receivables", "name": "Receivables", "normalBalance": "debit", "classification": "asset" },
     { "id": "sales-tax", "name": "Sales Tax Payable", "normalBalance": "credit", "classification": "liability" },
     { "id": "payables", "name": "Payables", "normalBalance": "credit", "classification": "liability" },
@@ -152,7 +165,8 @@ with its key. Their last four characters still show.
 - Bills: `save_bill`, `get_bill`, `list_bills`, `approve_bill`, `void_bill`,
   `record_bill_payment`.
 - Reports: `get_profit_and_loss({from,to})`, `get_balance_sheet({asOf})`,
-  `get_trial_balance({asOf})`, `get_account_ledger({accountId,from,to})`,
+  `get_cash_flow({from,to})`, `get_trial_balance({asOf})`,
+  `get_account_ledger({accountId,from,to})`,
   `get_receivables_aging({asOf})`, `get_payables_aging({asOf})`. The P&L
   also groups by a dimension or by Contact and compares periods. The
   Balance Sheet compares dates. See [Reports](#reports).
@@ -218,6 +232,19 @@ from one column to another and leaves the total. With `codingAsOf`, each line
 shows the value it had at that time. An entry recorded after that time shows
 the coding it was posted with. `codingAsOf` changes only the coding, never the
 entries, dates, or amounts that a report includes.
+
+The plain P&L, and each period of `compareWith`, gives the steps of a
+multi-step statement from the section of each account: `operatingRevenue`,
+`costOfSales`, `grossProfit`, `operatingExpenses`, `operatingIncome`,
+`otherIncome`, and `otherExpenses`. The Balance Sheet gives `cash`,
+`currentAssets`, `noncurrentAssets`, `currentLiabilities`, and
+`noncurrentLiabilities`. Each account row shows its `section`.
+
+`get_cash_flow` is the statement of cash flows of a date range by the
+indirect method, on the accrual basis. It starts from the net profit, lists
+the change of each account that is not cash under its activity, and ends with
+the cash at the start and the end. A positive amount provides cash. Each
+account shows its net change of the range.
 
 `get_balance_sheet` takes `compareWith` as a list of dates and `difference`.
 Each date column is the Balance Sheet of that date, with its own retained
@@ -565,8 +592,9 @@ basis.
 | `journal` | `from`, `to` | One row for each Journal Line: entry number and ID, posting and event date, memo, Contact, line number, account, debit, credit, a `coding_<dimension>` column for each dimension, source, and the grant that posted it |
 | `general-ledger` | `from`, `to` | For each account: an `opening` row with the balance before `from`, a `line` row for each line with the balance after it, and a `closing` row with the debits, credits, and balance at `to`. Balances are debit positive |
 | `trial-balance` | `asOf` | Each account in the debit or credit column, a `retained_earnings` row, and the totals. Revenue and Expense accounts hold the fiscal year of `asOf`, and the `retained_earnings` row holds the profit of the earlier fiscal years |
-| `profit-and-loss` | `from`, `to` | Each Revenue and Expense account, the totals, and the net profit. Revenue shows credits as positive and expenses show debits as positive, so each section adds up to its total |
-| `balance-sheet` | `asOf` | Assets, liabilities, and equity with retained earnings and the earnings of the fiscal year. Assets show debits as positive, liabilities and equity show credits as positive |
+| `profit-and-loss` | `from`, `to` | Each Revenue and Expense account with its `subsection`, the totals, `subtotal` rows for the gross profit and the operating income, and the net profit. Revenue shows credits as positive and expenses show debits as positive, so each section adds up to its total |
+| `balance-sheet` | `asOf` | Assets, liabilities, and equity with retained earnings and the earnings of the fiscal year, the `subsection` of each account, and `subtotal` rows for current and noncurrent assets and liabilities. Assets show debits as positive, liabilities and equity show credits as positive |
+| `cash-flow` | `from`, `to` | The statement of cash flows by the indirect method: the net profit, each account under its activity, the total of each activity, the net change, and the cash at the start and the end. A positive amount provides cash |
 | `receivables-aging`, `payables-aging` | `asOf`, today by default | Each open Invoice or Bill with its balance in the column of its bucket, the totals, the unapplied credit of each customer, the control account balance, and the part that no document explains |
 
 The report files start with a `row_type` column, such as `account` or
@@ -586,6 +614,7 @@ July, `2026` is 2025-07-01 to 2026-06-30. The zip holds one folder,
 | File | Holds |
 | --- | --- |
 | `trial-balance.csv`, `profit-and-loss.csv`, `balance-sheet.csv` | The reports of the year and at its last day, on the accrual basis |
+| `cash-flow.csv` | The statement of cash flows of the year, when an account of the Books has the section `cash` |
 | `cash-basis-profit-and-loss.csv`, `cash-basis-balance-sheet.csv` | On the cash basis only: the P&L and the Balance Sheet on the cash basis |
 | `general-ledger.csv` | Each account through the year, as in the CSV export. It keeps each account from the first entry, so a Revenue account opens with the revenue of the earlier years |
 | `receivables-aging.csv`, `payables-aging.csv` | The open documents at the last day |

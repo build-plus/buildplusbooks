@@ -29,6 +29,7 @@ Books. Agents load the
 - [Invoice Lines that defer revenue](./decisions/contract-liabilities.md)
 - [Write-offs against an allowance for credit losses](./decisions/credit-loss-allowance.md)
 - [Cash-basis reports from the accrual Journal](./decisions/cash-basis-reports.md)
+- [Sections of the statements and the statement of cash flows](./decisions/financial-statements.md)
 - [Exports and the year-end package](./decisions/exports.md)
 
 Each decision records one accepted choice and its reasons. If the choice

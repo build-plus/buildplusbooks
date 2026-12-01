@@ -12,6 +12,7 @@ import {
 	dayIn,
 	getBalanceSheet,
 	getBooksConfig,
+	getCashFlow,
 	getLedgerBalances,
 	getProfitAndLoss,
 	getTrialBalance,
@@ -32,12 +33,12 @@ import { CountingSink, type ExportSink, type FileWriter } from './zip'
 const date = z.iso.date()
 
 export const csvReports = [
-	'journal', 'general-ledger', 'trial-balance', 'profit-and-loss', 'balance-sheet', 'receivables-aging', 'payables-aging',
+	'journal', 'general-ledger', 'trial-balance', 'profit-and-loss', 'balance-sheet', 'cash-flow', 'receivables-aging', 'payables-aging',
 ] as const
 export type CsvReport = (typeof csvReports)[number]
 
 export const exportCsvSchema = z.strictObject({
-	report: z.enum(csvReports).describe('journal and general-ledger take from and to. profit-and-loss takes from and to. trial-balance and balance-sheet take asOf. The aging reports take an optional asOf, today by default.'),
+	report: z.enum(csvReports).describe('journal and general-ledger take from and to. profit-and-loss and cash-flow take from and to. trial-balance and balance-sheet take asOf. The aging reports take an optional asOf, today by default.'),
 	from: date.optional(),
 	to: date.optional(),
 	asOf: date.optional(),
@@ -407,6 +408,7 @@ async function writeGeneralLedger(
 type TrialBalance = Awaited<ReturnType<typeof getTrialBalance>>
 type ProfitAndLoss = Awaited<ReturnType<typeof getProfitAndLoss>>
 type BalanceSheet = Awaited<ReturnType<typeof getBalanceSheet>>
+type CashFlow = Awaited<ReturnType<typeof getCashFlow>>
 type ReceivablesAging = Awaited<ReturnType<typeof getReceivablesAging>>
 type PayablesAging = Awaited<ReturnType<typeof getPayablesAging>>
 
@@ -427,47 +429,94 @@ async function writeTrialBalance(file: FileWriter, report: TrialBalance, scale: 
 	return { rows: report.accounts.length + 2 }
 }
 
-/** Revenue shows a credit as positive and expenses a debit, so each section adds up to its total. */
+/**
+ * Revenue shows a credit as positive and expenses a debit, so each section
+ * adds up to its total. The subsection of an account is its part of a
+ * multi-step P&L, and the subtotal rows give the steps.
+ */
 async function writeProfitAndLoss(file: FileWriter, report: ProfitAndLoss, scale: number) {
 	const { money } = amounts(scale)
 	let rows = 0
-	let out = header(['row_type', 'section', 'account_id', 'account', 'amount'])
-	for (const [section, label, sign, total] of [
-		['revenue', 'Total revenue', -1n, report.revenue],
-		['expense', 'Total expenses', 1n, report.expenses],
-	] as const) {
-		for (const account of report.accounts.filter(({ classification }) => classification === section)) {
-			out += row(['account', section, text(account.accountId), text(account.accountName), money(BigInt(account.signedAmount) * sign)])
-			rows++
-		}
-		out += row(['total', section, '', label, money(total)])
+	let out = header(['row_type', 'section', 'subsection', 'account_id', 'account', 'amount'])
+	const line = (type: string, section: string, label: string, amount: string) => {
+		out += row([type, section, '', '', label, money(amount)])
 		rows++
 	}
-	out += row(['total', 'net_profit', '', 'Net profit', money(report.netProfit)])
+	for (const [section, label, sign, total, order] of [
+		['revenue', 'Total revenue', -1n, report.revenue, ['operating', 'other']],
+		['expense', 'Total expenses', 1n, report.expenses, ['cost_of_sales', 'operating', 'other']],
+	] as const) {
+		// The accounts of a subsection stay together, in name order.
+		for (const subsection of order) {
+			for (const account of report.accounts.filter((account) => account.classification === section && account.section === subsection)) {
+				out += row(['account', section, subsection, text(account.accountId), text(account.accountName), money(BigInt(account.signedAmount) * sign)])
+				rows++
+			}
+		}
+		line('total', section, label, total)
+	}
+	line('subtotal', 'operating_revenue', 'Operating revenue', report.operatingRevenue)
+	line('subtotal', 'cost_of_sales', 'Cost of sales', report.costOfSales)
+	line('subtotal', 'gross_profit', 'Gross profit', report.grossProfit)
+	line('subtotal', 'operating_expenses', 'Operating expenses', report.operatingExpenses)
+	line('subtotal', 'operating_income', 'Operating income', report.operatingIncome)
+	line('subtotal', 'other_income', 'Other income', report.otherIncome)
+	line('subtotal', 'other_expenses', 'Other expenses', report.otherExpenses)
+	line('total', 'net_profit', 'Net profit', report.netProfit)
 	await file.write(out)
-	return { rows: rows + 1 }
+	return { rows }
+}
+
+/** The statement of cash flows: the net profit, each account that explains part of the change in cash, and the cash at both ends. */
+async function writeCashFlow(file: FileWriter, report: CashFlow, scale: number) {
+	const { money } = amounts(scale)
+	let rows = 0
+	let out = header(['row_type', 'section', 'account_id', 'account', 'amount'])
+	const line = (type: string, section: string, label: string, amount: string, accountId = '') => {
+		out += row([type, section, text(accountId), text(label), money(amount)])
+		rows++
+	}
+	line('net_profit', 'operating', 'Net profit', report.operating.netProfit)
+	for (const item of report.operating.adjustments) line('account', 'operating', item.accountName, item.amount, item.accountId)
+	line('total', 'operating', 'Net cash from operating activities', report.operating.total)
+	for (const item of report.investing.items) line('account', 'investing', item.accountName, item.amount, item.accountId)
+	line('total', 'investing', 'Net cash from investing activities', report.investing.total)
+	for (const item of report.financing.items) line('account', 'financing', item.accountName, item.amount, item.accountId)
+	line('total', 'financing', 'Net cash from financing activities', report.financing.total)
+	line('total', 'net_change', 'Net change in cash', report.netChange)
+	line('cash', 'start', `Cash at the start of ${report.from}`, report.cashAtStart)
+	line('cash', 'end', `Cash at the end of ${report.to}`, report.cashAtEnd)
+	await file.write(out)
+	return { rows }
 }
 
 /** Assets show a debit as positive, liabilities and equity a credit, so each section adds up to its total. */
 async function writeBalanceSheet(file: FileWriter, report: BalanceSheet, scale: number) {
 	const { money } = amounts(scale)
 	let rows = 0
-	let out = header(['row_type', 'section', 'account_id', 'account', 'amount'])
-	const section = (name: 'asset' | 'liability' | 'equity', sign: bigint) => {
-		for (const account of report.accounts.filter(({ classification }) => classification === name)) {
-			out += row(['account', name, text(account.accountId), text(account.accountName), money(BigInt(account.signedAmount) * sign)])
-			rows++
+	let out = header(['row_type', 'section', 'subsection', 'account_id', 'account', 'amount'])
+	// The accounts of a subsection stay together, in name order: cash, then current, then noncurrent.
+	const section = (name: 'asset' | 'liability' | 'equity', sign: bigint, order: (string | null)[]) => {
+		for (const subsection of order) {
+			for (const account of report.accounts.filter((account) => account.classification === name && account.section === subsection)) {
+				out += row(['account', name, subsection ?? '', text(account.accountId), text(account.accountName), money(BigInt(account.signedAmount) * sign)])
+				rows++
+			}
 		}
 	}
 	const line = (type: string, name: string, label: string, amount: string) => {
-		out += row([type, name, '', text(label), money(amount)])
+		out += row([type, name, '', '', text(label), money(amount)])
 		rows++
 	}
-	section('asset', 1n)
+	section('asset', 1n, ['cash', 'current', 'noncurrent'])
+	line('subtotal', 'current_assets', 'Current assets', report.currentAssets)
+	line('subtotal', 'noncurrent_assets', 'Noncurrent assets', report.noncurrentAssets)
 	line('total', 'asset', 'Total assets', report.assets)
-	section('liability', -1n)
+	section('liability', -1n, ['current', 'noncurrent'])
+	line('subtotal', 'current_liabilities', 'Current liabilities', report.currentLiabilities)
+	line('subtotal', 'noncurrent_liabilities', 'Noncurrent liabilities', report.noncurrentLiabilities)
 	line('total', 'liability', 'Total liabilities', report.liabilities)
-	section('equity', -1n)
+	section('equity', -1n, [null])
 	line('earnings', 'equity', `Retained earnings (before ${report.fiscalYearStart})`, report.retainedEarnings)
 	line('earnings', 'equity', `Current year earnings (from ${report.fiscalYearStart})`, report.currentYearEarnings)
 	line('total', 'equity', 'Total equity', report.equity)
@@ -753,6 +802,13 @@ export async function exportCsv(db: D1Database, input: z.infer<typeof exportCsvS
 		const profit = await getProfitAndLoss(db, { ...range(), basis })
 		summary = { basis, from: profit.from, to: profit.to, revenue: profit.revenue, expenses: profit.expenses, netProfit: profit.netProfit }
 		write = (file) => writeProfitAndLoss(file, profit, scale)
+	} else if (report === 'cash-flow') {
+		const flow = await getCashFlow(db, range())
+		summary = {
+			basis: flow.basis, from: flow.from, to: flow.to, operating: flow.operating.total, investing: flow.investing.total,
+			financing: flow.financing.total, netChange: flow.netChange, cashAtStart: flow.cashAtStart, cashAtEnd: flow.cashAtEnd,
+		}
+		write = (file) => writeCashFlow(file, flow, scale)
 	} else if (report === 'balance-sheet') {
 		const sheet = await getBalanceSheet(db, { asOf: asOf(), basis })
 		summary = { basis, asOf: sheet.asOf, assets: sheet.assets, liabilities: sheet.liabilities, equity: sheet.equity }
@@ -820,16 +876,18 @@ export async function yearEndPackage(
 			basis === 'cash' ? getProfitAndLoss(db, { from, to, basis }) : null,
 			basis === 'cash' ? getBalanceSheet(db, { asOf: to, basis }) : null,
 		])
+		// The statement of cash flows needs the cash accounts of the chart. Without them the package leaves it out.
+		const cashFlow = config.accounts.some(({ section }) => section === 'cash') ? await getCashFlow(db, { from, to }) : null
 		const closedThrough = config.closedThrough
 		const close = closedThrough && closedThrough >= to
 			? await getCloseStatus(db, {})
 			: await getCloseStatus(db, { periodEnd: to })
-		return { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close }
+		return { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close }
 	})
 	const count = await lineCount(db, from, to, through)
 	checkSize(count.lines, `Fiscal year ${input.fiscalYear}`)
 	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold) })
-	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close } = reports
+	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
 	const today = dayIn(books.timeZone)
 	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
 	const folder = `year-end-${input.fiscalYear}/`
@@ -846,6 +904,9 @@ export async function yearEndPackage(
 	await add('trial-balance.csv', `Trial balance at the end of ${to}: Revenue and Expense accounts for the fiscal year, and the profit of earlier years as retained earnings.`, (file) => writeTrialBalance(file, trial, scale))
 	await add('profit-and-loss.csv', `Profit and loss from ${from} to ${to}.`, (file) => writeProfitAndLoss(file, profit, scale))
 	await add('balance-sheet.csv', `Balance Sheet at the end of ${to}.`, (file) => writeBalanceSheet(file, sheet, scale))
+	if (cashFlow) {
+		await add('cash-flow.csv', `Statement of cash flows from ${from} to ${to} by the indirect method, on the accrual basis.`, (file) => writeCashFlow(file, cashFlow, scale))
+	}
 	if (cashProfit && cashSheet) {
 		await add('cash-basis-profit-and-loss.csv', `Profit and loss from ${from} to ${to} on the cash basis: Invoice revenue and Bill costs count when paid.`,
 			(file) => writeProfitAndLoss(file, cashProfit, scale))
@@ -912,6 +973,12 @@ export async function yearEndPackage(
 			passed: profit.netProfit === sheet.currentYearEarnings,
 			detail: `Net profit ${profit.netProfit}, current year earnings ${sheet.currentYearEarnings}.`,
 		},
+		...cashFlow ? [{
+			check: 'cash_flow_matches_balance_sheet',
+			passed: cashFlow.cashAtEnd === sheet.cash && BigInt(cashFlow.cashAtEnd) - BigInt(cashFlow.cashAtStart) === BigInt(cashFlow.netChange)
+				&& cashFlow.operating.netProfit === profit.netProfit,
+			detail: `Cash at the end ${cashFlow.cashAtEnd}, cash of the Balance Sheet ${sheet.cash}, net change ${cashFlow.netChange}, net profit ${cashFlow.operating.netProfit}.`,
+		}] : [],
 		...cashProfit && cashSheet ? [
 			{
 				check: 'cash_basis_balance_sheet_balances',
@@ -973,6 +1040,12 @@ export async function yearEndPackage(
 			balanceSheet: {
 				assets: sheet.assets, liabilities: sheet.liabilities, equity: sheet.equity,
 				retainedEarnings: sheet.retainedEarnings, currentYearEarnings: sheet.currentYearEarnings,
+			},
+			...cashFlow && {
+				cashFlow: {
+					operating: cashFlow.operating.total, investing: cashFlow.investing.total, financing: cashFlow.financing.total,
+					netChange: cashFlow.netChange, cashAtStart: cashFlow.cashAtStart, cashAtEnd: cashFlow.cashAtEnd,
+				},
 			},
 			receivablesAging: { total: receivables.totals.total, unlinkedBalance: receivables.unlinkedBalance },
 			payablesAging: { total: payables.totals.total, unlinkedBalance: payables.unlinkedBalance },
@@ -1036,6 +1109,10 @@ function readme(manifest: {
 		'',
 		'Notes',
 		'- CSV amounts are plain decimals. Debit and credit columns hold positive amounts.',
+		'- The subsection column of the P&L and the Balance Sheet is the section of each account in the Books settings. An account with no section is operating in the P&L and current in the Balance Sheet. Check the sections before you rely on a subtotal.',
+		files.some(({ name }) => name === 'cash-flow.csv')
+			? '- cash-flow.csv is the statement of cash flows by the indirect method. A positive amount provides cash and a negative amount uses it. Each account shows the net change of the year.'
+			: '- The package has no statement of cash flows: no account of the Books has the section cash.',
 		'- trial-balance.csv holds each Revenue and Expense account for the fiscal year only. The profit of earlier years is the retained_earnings row. general-ledger.csv keeps each account from the first entry.',
 		'- In the P&L, revenue shows credits as positive and expenses show debits as positive. In the Balance Sheet, assets show debits as positive and liabilities and equity show credits as positive.',
 		`- contacts-paid.csv lists ${manifest.contactsPaid.contacts} Contacts paid ${money(manifest.contactsPaid.threshold)} or more. A payment is a credit to an Asset account on an entry that names the Contact. Card payments are left out, as they are reported on Form 1099-K. Review each Contact before you file.`,

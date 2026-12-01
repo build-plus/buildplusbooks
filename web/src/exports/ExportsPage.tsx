@@ -17,6 +17,7 @@ const REPORTS: Report[] = [
 	{ id: 'trial-balance', label: 'Trial balance', dates: 'asOf' },
 	{ id: 'profit-and-loss', label: 'Profit and loss', dates: 'range', basis: true },
 	{ id: 'balance-sheet', label: 'Balance Sheet', dates: 'asOf', basis: true },
+	{ id: 'cash-flow', label: 'Statement of cash flows', dates: 'range' },
 	{ id: 'receivables-aging', label: 'Receivables aging', dates: 'asOf' },
 	{ id: 'payables-aging', label: 'Payables aging', dates: 'asOf' },
 ]

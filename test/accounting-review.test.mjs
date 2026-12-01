@@ -130,3 +130,106 @@ test('An Invoice Line credits a contract liability until the revenue is earned',
 	assert.equal(cashSheet.assets, BigInt(cashSheet.liabilities) + BigInt(cashSheet.equity) + '')
 	assert.equal(cashSheet.accounts.find(({ accountId }) => accountId === 'receivables').amount, '0')
 })
+
+test('The sections of the accounts give the classified Balance Sheet, the multi-step P&L, and the statement of cash flows', async (t) => {
+	const { url, owner, post } = await books(t)
+	// Without a cash account the statement of cash flows has nothing to explain.
+	await owner.refused('get_cash_flow', { from: '2026-01-01', to: '2026-12-31' }, /no cash account/)
+	// A section fits the class of its account, and a cash account has no activity.
+	const cash = chart.find(({ id }) => id === 'cash')
+	await owner.refused('configure_books', { accounts: [{ ...cash, section: 'operating' }] }, /does not fit the class/)
+	await owner.refused('configure_books', { accounts: [{ ...cash, section: 'cash', cashFlow: 'investing' }] }, /does not fit the class/)
+	const sections = {
+		cash: { section: 'cash' }, equipment: { section: 'noncurrent' }, loan: { section: 'noncurrent' },
+		materials: { section: 'cost_of_sales' }, 'interest-income': { section: 'other' }, interest: { section: 'other' },
+		// The allowance is a current asset by default. Deferred revenue is a current liability by default.
+	}
+	const config = await owner.call('configure_books', { accounts: chart.map((item) => ({ ...item, ...sections[item.id] })) })
+	assert.equal(config.accounts.find(({ id }) => id === 'cash').section, 'cash')
+	assert.equal('section' in config.accounts.find(({ id }) => id === 'rent'), false)
+	// A save that leaves the section out keeps it, and the change log has the change.
+	await owner.call('configure_books', { accounts: [{ ...cash, name: 'Checking account' }] })
+	assert.equal((await owner.call('get_books_config')).accounts.find(({ id }) => id === 'cash').section, 'cash')
+	const { changes } = await owner.call('list_changes', { entityType: 'books' })
+	assert.equal(changes.at(-2).after.accounts.cash.section, 'cash')
+
+	// The year before: capital, and a profit of 50.00 that is retained earnings in 2026.
+	await post('2025-12-01', [line('cash', '100000'), line('capital', '-100000')])
+	await post('2025-12-15', [line('cash', '5000'), line('sales', '-5000')])
+	// 2026: sales on credit, materials on credit, rent, a loan, equipment, interest, and a collection.
+	await post('2026-02-01', [line('receivables', '80000'), line('sales', '-80000')])
+	await post('2026-02-05', [line('materials', '30000'), line('payables', '-30000')])
+	await post('2026-02-10', [line('rent', '12000'), line('cash', '-12000')])
+	await post('2026-03-01', [line('cash', '200000'), line('loan', '-200000')])
+	await post('2026-03-05', [line('equipment', '150000'), line('cash', '-150000')])
+	await post('2026-03-31', [line('interest', '1000'), line('cash', '-1000')])
+	await post('2026-04-01', [line('cash', '300'), line('interest-income', '-300')])
+	await post('2026-04-15', [line('cash', '50000'), line('receivables', '-50000')])
+	await post('2026-05-01', [line('loan', '20000'), line('cash', '-20000')])
+
+	const year = { from: '2026-01-01', to: '2026-12-31' }
+	const profit = await owner.call('get_profit_and_loss', year)
+	assert.deepEqual({
+		operatingRevenue: profit.operatingRevenue, costOfSales: profit.costOfSales, grossProfit: profit.grossProfit,
+		operatingExpenses: profit.operatingExpenses, operatingIncome: profit.operatingIncome,
+		otherIncome: profit.otherIncome, otherExpenses: profit.otherExpenses, netProfit: profit.netProfit,
+	}, {
+		operatingRevenue: '80000', costOfSales: '30000', grossProfit: '50000', operatingExpenses: '12000',
+		operatingIncome: '38000', otherIncome: '300', otherExpenses: '1000', netProfit: '37300',
+	})
+	assert.deepEqual([profit.revenue, profit.expenses], ['80300', '43000'])
+	assert.equal(profit.accounts.find(({ accountId }) => accountId === 'materials').section, 'cost_of_sales')
+
+	const sheet = await owner.call('get_balance_sheet', { asOf: '2026-12-31' })
+	assert.deepEqual({
+		cash: sheet.cash, currentAssets: sheet.currentAssets, noncurrentAssets: sheet.noncurrentAssets, assets: sheet.assets,
+		currentLiabilities: sheet.currentLiabilities, noncurrentLiabilities: sheet.noncurrentLiabilities, liabilities: sheet.liabilities,
+		equity: sheet.equity,
+	}, {
+		cash: '172300', currentAssets: '202300', noncurrentAssets: '150000', assets: '352300',
+		currentLiabilities: '30000', noncurrentLiabilities: '180000', liabilities: '210000', equity: '142300',
+	})
+
+	const flow = await owner.call('get_cash_flow', year)
+	const items = (list) => list.map(({ accountId, amount }) => [accountId, amount])
+	assert.deepEqual([flow.method, flow.operating.netProfit, flow.operating.total], ['indirect', '37300', '37300'])
+	// The receivables use 300.00 of cash and the payables provide 300.00.
+	assert.deepEqual(items(flow.operating.adjustments).sort(), [['payables', '30000'], ['receivables', '-30000']])
+	assert.deepEqual([items(flow.investing.items), flow.investing.total], [[['equipment', '-150000']], '-150000'])
+	assert.deepEqual([items(flow.financing.items), flow.financing.total], [[['loan', '180000']], '180000'])
+	assert.deepEqual([flow.cashAtStart, flow.netChange, flow.cashAtEnd], ['105000', '67300', '172300'])
+	assert.equal(flow.cashAtEnd, sheet.cash)
+	// The year before: the capital is financing, and the profit is operating.
+	const before = await owner.call('get_cash_flow', { from: '2025-01-01', to: '2025-12-31' })
+	assert.deepEqual([before.operating.total, before.financing.total, before.cashAtStart, before.cashAtEnd], ['5000', '100000', '0', '105000'])
+
+	// cashFlow moves an account to another activity: depreciation is an operating adjustment, not an investing inflow.
+	await owner.call('configure_books', { accounts: [
+		account('depreciation', 'Depreciation', 'expense', 'debit'),
+		account('accumulated-depreciation', 'Accumulated Depreciation', 'asset', 'credit', { section: 'noncurrent', cashFlow: 'operating' }),
+	] })
+	await post('2026-12-31', [line('depreciation', '15000'), line('accumulated-depreciation', '-15000')])
+	const after = await owner.call('get_cash_flow', year)
+	assert.deepEqual([after.operating.netProfit, after.operating.total, after.investing.total, after.cashAtEnd], ['22300', '37300', '-150000', '172300'])
+	assert.ok(after.operating.adjustments.some(({ accountId, amount }) => accountId === 'accumulated-depreciation' && amount === '15000'))
+
+	// The CSV files hold the same steps, and the year-end package has the statement and checks it.
+	const csv = async (args) => (await owner.call('export_csv', args)).csv.split('\r\n').map((row) => row.split(','))
+	const cell = (rows, type, section) => rows.find(([rowType, rowSection]) => rowType === type && rowSection === section).at(-1)
+	const profitCsv = await csv({ report: 'profit-and-loss', ...year })
+	assert.deepEqual([cell(profitCsv, 'subtotal', 'gross_profit'), cell(profitCsv, 'subtotal', 'operating_income'), cell(profitCsv, 'total', 'net_profit')],
+		['500.00', '230.00', '223.00'])
+	assert.deepEqual(profitCsv.find(([, , , id]) => id === 'materials').slice(0, 3), ['account', 'expense', 'cost_of_sales'])
+	const sheetCsv = await csv({ report: 'balance-sheet', asOf: '2026-12-31' })
+	assert.deepEqual([cell(sheetCsv, 'subtotal', 'current_assets'), cell(sheetCsv, 'subtotal', 'noncurrent_assets'), cell(sheetCsv, 'subtotal', 'noncurrent_liabilities')],
+		['2023.00', '1350.00', '1800.00'])
+	const flowCsv = await csv({ report: 'cash-flow', ...year })
+	assert.deepEqual([cell(flowCsv, 'total', 'operating'), cell(flowCsv, 'total', 'investing'), cell(flowCsv, 'total', 'financing'), cell(flowCsv, 'cash', 'end')],
+		['373.00', '-1500.00', '1800.00', '1723.00'])
+	const { manifest } = await owner.call('export_year_end_package', { fiscalYear: 2026, threshold: '0' })
+	assert.ok(manifest.files.some(({ name }) => name === 'cash-flow.csv'))
+	assert.deepEqual(manifest.checks.filter(({ passed }) => !passed), [])
+	assert.ok(manifest.checks.some(({ check }) => check === 'cash_flow_matches_balance_sheet'))
+	assert.equal(manifest.totals.cashFlow.netChange, '67300')
+	assert.equal((await fetch(url + '/exports/csv/cash-flow?from=2026-01-01&to=2026-12-31', { headers: { Authorization: 'Bearer ' + agentToken } })).status, 200)
+})
