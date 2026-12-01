@@ -4,8 +4,10 @@ import { currentActor, hasRole } from './actor'
 import { getBillPayable } from './bills'
 import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
+import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
 
 const label = z.string().trim().min(1).max(128)
+const scenarioRef = z.string().min(1).max(64)
 /** The text of a statement CSV. */
 export const statementCsvSchema = z.string().min(1).max(150_000)
 /** The columns of a statement CSV. */
@@ -37,6 +39,11 @@ export const importBankCsvSchema = z.object({
 		replaceJournalEntryId: label.optional(),
 		/** Post or match a row again after a reversal of its entry. A new statement row replaces the old one. */
 		repostReversed: z.boolean().optional(),
+		/**
+		 * Post the row to an account outside a statement rule of a custom scenario. Name the scenario, or each
+		 * scenario, whose rule the owner agreed to break for this row.
+		 */
+		acceptScenarioMismatch: z.union([scenarioRef, z.array(scenarioRef).min(1).max(10)]).optional(),
 	})).max(5).optional(),
 }).superRefine(({ mode, rows }, ctx) => {
 	if (mode === 'post' && !rows?.length) {
@@ -175,6 +182,18 @@ type ValidRow = {
 }
 
 type PreviewRow = ValidRow | { rowNumber: number; error: string }
+
+/** A statement rule of a custom scenario that covers a row, with the accounts that the row can post to. */
+type RowRule = { scenarioId: string; title: string; allowedAccountIds: string[] }
+
+/** A selected row posts to an account outside the rules of these scenarios. */
+class ScenarioMismatchError extends LedgerError {
+	constructor(offsetAccountId: string, public readonly rules: RowRule[]) {
+		super(rules.map(({ scenarioId, allowedAccountIds }) =>
+			`The statement rule of scenario ${scenarioId} sends this row to ${allowedAccountIds.join(' or ')}, not ${offsetAccountId}.`).join(' ')
+			+ ' Post it to an allowed account. To post it as selected, get the approval of the owner and set acceptScenarioMismatch to the scenario ID.', 409)
+	}
+}
 
 function importedCandidate(kind: 'duplicate' | 'correction', row: ImportedRow): Candidate {
 	return {
@@ -391,14 +410,22 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 		occurrences.set(row.rowFingerprint, row.occurrence)
 	}
 	await classifyRows(db, input.accountId, fingerprint, valid)
+	// The statement rules of the custom scenarios that cover each row: the accounts that the owner confirmed for it.
+	const rules = await statementRules(db, input.accountId)
+	const rulesOf = (row: ValidRow): RowRule[] => rules
+		.filter(({ check }) => ruleCovers(check, { bankDate: row.postingDate, description: row.description }))
+		.map(({ scenarioId, title, check }) => ({ scenarioId, title, allowedAccountIds: check.allowedAccountIds }))
 	if (input.mode === 'preview') return { currency: books.currency, fingerprint, rows: preview.map((row) => {
 		if ('error' in row) return row
 		const { sourceKey, bankIdentity, previous, ...visible } = row
-		return { ...visible, hasBankId: Boolean(bankIdentity) }
+		const scenarioRules = rulesOf(row)
+		return { ...visible, hasBankId: Boolean(bankIdentity), ...(scenarioRules.length ? { scenarioRules } : {}) }
 	}) }
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
 	const outcomes = []
+	// The scenarios with a rule for a row that this call linked to the Journal. Each one runs after the rows.
+	const touched = new Set<string>()
 	for (const selection of input.rows ?? []) {
 		const row = byNumber.get(selection.rowNumber)
 		try {
@@ -440,6 +467,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				}
 				row.status = 'already_posted'
 				row.journalEntryId = match.journalEntryId
+				for (const { scenarioId } of rulesOf(row)) touched.add(scenarioId)
 				outcomes.push({ rowNumber: row.rowNumber, status: reposted ? 'rematched' : 'matched', journalEntryId: match.journalEntryId })
 				continue
 			}
@@ -477,6 +505,12 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			if (!receipt && !payment && controlAccounts(books).includes(offsetAccountId) && !hasRole(currentActor(), 'accountant')) {
 				throw new LedgerError(controlAccountError, 403)
 			}
+			// A row of a statement rule posts to an account of the rule, unless the request names the scenario to break.
+			const rowRules = rulesOf(row)
+			const accepted = [selection.acceptScenarioMismatch ?? []].flat()
+			const mismatched = rowRules.filter(({ scenarioId, allowedAccountIds }) =>
+				!allowedAccountIds.includes(offsetAccountId) && !accepted.includes(scenarioId))
+			if (mismatched.length) throw new ScenarioMismatchError(offsetAccountId, mismatched)
 			// The part of a receipt above the balance due of its Invoice is a credit of the customer.
 			const excess = receipt && amount > receivableDue ? amount - receivableDue : 0n
 			const document = selection.invoiceId
@@ -505,6 +539,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				: await postJournalEntry(db, journal, options)
 			row.status = 'already_posted'
 			row.journalEntryId = entry.id
+			for (const { scenarioId } of rowRules) touched.add(scenarioId)
 			outcomes.push({
 				rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entry.id,
 				...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
@@ -514,10 +549,13 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			outcomes.push({
 				rowNumber: selection.rowNumber, status: 'needs_review', error: error.message,
 				candidates: row && 'candidates' in row ? row.candidates : [],
+				...(error instanceof ScenarioMismatchError ? { scenarioRules: error.rules } : {}),
 			})
 		}
 	}
-	return { currency: books.currency, fingerprint, rows: outcomes }
+	// The scenarios of the rows that posted run against the Books, and each run is recorded.
+	const scenarioRuns = touched.size ? (await runAccountingScenarios(db, 'import', [...touched])).scenarios : []
+	return { currency: books.currency, fingerprint, rows: outcomes, ...(scenarioRuns.length ? { scenarioRuns } : {}) }
 }
 
 export const markDuplicateStatementRowSchema = z.strictObject({

@@ -1,4 +1,4 @@
-import { BookOpen, Download, FileText, LogOut, PanelLeft, ReceiptText, Settings, Users, X } from 'lucide-react'
+import { BookOpen, ClipboardCheck, Download, FileText, LogOut, PanelLeft, ReceiptText, Settings, Users, X } from 'lucide-react'
 import { createContext, Fragment, type ReactNode, use, useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
@@ -104,6 +104,16 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 						</NavLink>
 					</li>
 				))}
+				{/* The Worker renders the scenarios page itself, so this link leaves the app. */}
+				<li>
+					<a
+						href="/ledger/scenarios"
+						className="text-muted-foreground hover:bg-accent/70 hover:text-foreground flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors"
+					>
+						<ClipboardCheck className="size-4 shrink-0" strokeWidth={1.75} />
+						Scenarios
+					</a>
+				</li>
 			</ul>
 			<div className="mt-auto border-t px-4 py-3">
 				<VersionNotice />

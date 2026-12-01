@@ -148,7 +148,7 @@ Entry 8. 2026-02-04. Bank CSV row 3. Posted by Owner token of the deployment.
 
 ## Close a period
 
-A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end. The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
+A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end, each custom scenario of the Books passes. The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
 
 December closes first. A draft Invoice dated January 25 holds the January close. January closes after the draft moves to February. Then the closed period refuses each action below.
 
@@ -611,6 +611,98 @@ The database keeps each statement balance and each reconciliation without the Wo
 | Delete the statement balances | `DELETE FROM bank_statement_balances` | bank_statement_balance_fixed |
 | Move the reconcile start of an account that a reconciliation starts from | `UPDATE accounts SET reconcile_from = '2026-06-01' WHERE id = 'company-card'` | account_reconcile_start_used |
 | Reopen the reconciliation with no reason | `UPDATE bank_reconciliations SET reopened_at = '2026-05-01T00:00:00.000Z', reopened_by = 'root', reopen_reason = '' WHERE reopened_at IS NULL` | reconciliation_fixed |
+
+## Keep a rule of the Books as a scenario
+
+A custom scenario holds a treatment that the owner confirmed: the rule in plain language, who confirmed it and when, and the checks that prove it against the Journal. The scenarios above prove the Ledger code. A custom scenario proves one set of Books against its own records. This section uses a second set of Books, Rulebook Studio, so its entry numbers start at 1.
+
+| Field | Value |
+| --- | --- |
+| Scenario | `member-transfers` |
+| Title | Transfers to the member are guaranteed payments |
+| Rule | Transfers to the account ending 3495 are guaranteed payments to the member. |
+| Rationale | The operating agreement pays the member a fixed amount each month for services. It is not a draw of capital. |
+| Confirmed | Dana Whitfield on 2026-02-02 |
+| Tags | classification, member |
+
+| Check | Kind | Expected |
+| --- | --- | --- |
+| Each transfer to the account ending 3495 is a guaranteed payment | Statement rule | Rows with "chk 3495" go to guaranteed-payments, and at least 2 rows match |
+| Guaranteed payments of January | Account activity | 2000.00 |
+| Checking agrees with the January statement | Account balance | 2950.00 |
+
+A statement rule reads each statement row of the account whose description has one of its texts, in any case. The other side of the row must be an allowed account. The rule also covers a row that is imported after the scenario is saved. The agent of the owner imports these rows of the checking statement:
+
+| Bank date | Description | Amount | Posted to |
+| --- | --- | --- | --- |
+| 2026-01-05 | Member contribution | 5000.00 | capital |
+| 2026-01-15 | Online transfer to CHK 3495 | -1000.00 | guaranteed-payments |
+| 2026-01-20 | ONLINE TRANSFER TO CHK 3495 | -1000.00 | supplies |
+| 2026-01-25 | Cloud Host subscription | -50.00 | software |
+| 2026-02-10 | Online transfer to CHK 3495 | -500.00 | supplies |
+| 2026-02-12 | Online Transfer to Chk 3495 | -700.00 | guaranteed-payments |
+| 2026-02-14 | Paper and toner | -30.00 | supplies |
+
+To move an imported amount, the agent posts a corrective entry between the two accounts with the source `reclass` and the ID of the imported entry. The imported entry stays in place and lists the corrective entry in `reclassedBy`. The statement rule adds the lines of the corrective entry to the other side of the row.
+
+### The transfer of January 20 as imported
+
+The agent sends the row to Office Supplies. The statement rule lists the row.
+
+Entry 3. 2026-01-20. Bank CSV row 4. Posted by Agent of the owner.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Operating Checking |  | 1000.00 | Bank CSV row 4 |  |
+| Office Supplies | 1000.00 |  | Bank CSV row 4 |  |
+
+### Move the transfer to Guaranteed Payments
+
+The corrective entry has the source reclass and names the imported entry, which stays in place.
+
+Entry 5. 2026-01-31. Reclass of Entry 3. Posted by Agent of the owner.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Guaranteed Payments | 1000.00 |  | Reclass of Entry 3 |  |
+| Office Supplies |  | 1000.00 | Reclass of Entry 3 |  |
+
+Each run below reads the Journal at a later step. Each run of a scenario tool, a close, or an import is recorded with its grant and its results. A read of the page in the browser records nothing.
+
+| Step | Scenario | Rows of the rule | Rows outside the rule | Rows needed | January guaranteed payments | Checking on January 31 | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| The second transfer is in Office Supplies | Revision 1 | 2 | 1 | At least 2 | 1000.00 | 2950.00 | Fail |
+| After the reclass | Revision 1 | 2 | 0 | At least 2 | 2000.00 | 2950.00 | Pass |
+| A later transfer is imported to Office Supplies | Revision 1 | 4 | 1 | At least 2 | 2000.00 | 2950.00 | Fail |
+| After the reclass of the later transfer | Revision 1 | 4 | 0 | At least 2 | 2000.00 | 2950.00 | Pass |
+| The rule asks for at least ten rows | Revision 2 | 4 | 0 | At least 10 | 2000.00 | 2950.00 | Fail |
+| The rule asks for at least two rows again | Revision 3 | 4 | 0 | At least 2 | 2000.00 | 2950.00 | Pass |
+
+The import names the scenario for each row that a statement rule covers, and refuses a row that posts to another account unless the request names the scenario in `acceptScenarioMismatch`. A close runs each custom scenario in the check `scenarios_pass`. January closes with the failed scenario accepted, and the close record keeps the failed scenario: `member-transfers`. The note of the close is "The owner moves the February transfer next week". February closes after the second reclass with each scenario passing.
+
+| Action | Response of the Worker |
+| --- | --- |
+| Save a statement rule that names an account outside the chart | The chart of accounts has no account guaranteed-payment. Use the account IDs of get_books_config. |
+| Post a reclass that names no posted entry | The source reclass names missing-entry, which is not a posted Journal Entry. Give the ID of the entry whose amount this entry moves. |
+| Post a reclass dated before the entry that it corrects | A reclass posts on or after the date of the entry that it corrects, 2026-01-20. |
+| Import the transfer of February 10 to Office Supplies | The statement rule of scenario member-transfers sends this row to guaranteed-payments, not supplies. Post it to an allowed account. To post it as selected, get the approval of the owner and set acceptScenarioMismatch to the scenario ID. |
+| Close January while a scenario fails | The period cannot close. These checks failed: scenarios_pass. Read them with get_close_status. Resolve them or close with acceptFailedChecks. |
+
+Each save of a scenario keeps its revision, and each recorded run stays. The database refuses a change to either without the Worker, and a reclass that names no posted entry.
+
+| Attempt | Statement | Response of the database |
+| --- | --- | --- |
+| Change the definition of a revision of a scenario | `UPDATE accounting_scenario_revisions SET definition = '{}'` | scenario_revision_fixed |
+| Delete the revisions of a scenario | `DELETE FROM accounting_scenario_revisions` | scenario_revision_fixed |
+| Add a revision that the scenario does not have | `INSERT INTO accounting_scenario_revisions (scenario_id, revision, definition, saved_at, saved_by) VALUES ('member-transfers', 9, '{}', '2026-03-01T00:00:00.000Z', 'root')` | scenario_revision_invalid |
+| Change a scenario and keep its revision number | `UPDATE accounting_scenarios SET title = 'Direct' WHERE id = 'member-transfers'` | scenario_revision_invalid |
+| Delete a scenario | `DELETE FROM accounting_scenarios WHERE id = 'member-transfers'` | scenario_revision_fixed |
+| Change the result of a recorded run | `UPDATE accounting_scenario_runs SET passed = 1` | scenario_run_fixed |
+| Delete the recorded runs | `DELETE FROM accounting_scenario_runs` | scenario_run_fixed |
+| Record a run as a grant with no access | `INSERT INTO accounting_scenario_runs (scenario_id, revision, ran_at, ran_by, started_by, passed, results) VALUES ('member-transfers', 1, '2026-03-01T00:00:00.000Z', 'nobody', 'mcp', 1, '[]')` | scenario_run_actor_invalid |
+| Post a reclass that names no posted entry | `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, source_type, source_id) VALUES ('direct-reclass', '2026-03-10', 'direct-reclass', 'direct', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'root', 'reclass', 'missing-entry'); INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES ('direct-reclass-a', 'direct-reclass', 1, 'supplies', 100, 'reclass', 'missing-entry'), ('direct-reclass-b', 'direct-reclass', 2, 'software', -100, 'reclass', 'missing-entry'); UPDATE journal_entries SET posted = 1, sequence = (SELECT MAX(sequence) + 1 FROM journal_entries) WHERE id = 'direct-reclass'` | reclass_target_invalid |
+
+The page `/ledger/scenarios` shows each custom scenario with its rule, its confirmation, and the result of each check at the time of the request. It lists the rows that break a statement rule, prints as a document, and has a Markdown file at `/ledger/scenarios.md`. It shows this document only with `?bundled=1`.
 
 ## Back up the database
 

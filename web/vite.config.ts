@@ -18,6 +18,6 @@ export default defineConfig({
 		assetsDir: 'ledger/assets',
 	},
 	server: {
-		proxy: { '/ledger/api': proxy, '/ledger/login': proxy, '/ledger/logout': proxy },
+		proxy: { '/ledger/api': proxy, '/ledger/login': proxy, '/ledger/logout': proxy, '/ledger/scenarios': proxy },
 	},
 })

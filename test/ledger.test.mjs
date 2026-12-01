@@ -101,6 +101,444 @@ function line(accountId, amount, lineCoding) {
 	return { accountId, amount, coding: lineCoding }
 }
 
+/** The D1 export of the database of a Worker: one SQL file with the schema, the triggers, and each row. */
+async function exportSql(storage) {
+	const project = join(storage, 'export')
+	await mkdir(join(project, '.wrangler'), { recursive: true })
+	await symlink(storage, join(project, '.wrangler', 'state'))
+	const config = join(project, 'wrangler.json')
+	await writeFile(config, JSON.stringify({
+		name: 'ledger-export', compatibility_date: '2026-11-29',
+		d1_databases: [{ binding: 'DB', database_name: 'build-plus-ledger' }],
+	}))
+	const file = join(storage, 'backup.sql')
+	const exported = spawnSync(wrangler, ['d1', 'export', 'DB', '--local', '--config', config, '--output', file], { env: localEnv, encoding: 'utf8' })
+	assert.equal(exported.status, 0, exported.stdout + exported.stderr)
+	return readFile(file, 'utf8')
+}
+
+/**
+ * The rulebook of a second set of Books: a custom scenario holds a treatment
+ * that the owner confirmed, and a statement rule checks each statement row
+ * against it. These Books are synthetic and apart from the Books of the test
+ * below, so its Journal and its Beancount file stay as they are. The result
+ * goes in the scenario document.
+ */
+async function scenarioRulebook(t) {
+	// This Worker counts the D1 statements of each request.
+	const { url, storage } = await startWorker(t, { script: 'test/count-queries.ts' })
+	async function connect(token) {
+		const mcp = new Client({ name: 'ledger-rulebook-test', version: '0.1.0' })
+		await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+			requestInit: { headers: { Authorization: 'Bearer ' + token } },
+		}))
+		t.after(() => mcp.close())
+		return {
+			async call(name, args = {}) {
+				const result = await mcp.callTool({ name, arguments: args })
+				assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+				return result.structuredContent.result
+			},
+			async refused(name, args, expected) {
+				const result = await mcp.callTool({ name, arguments: args })
+				assert.equal(result.isError, true, name + ' was accepted: ' + result.content[0]?.text)
+				assert.match(result.content[0].text, expected)
+				return result.content[0].text
+			},
+		}
+	}
+	const owner = await connect(agentToken)
+	await owner.call('configure_books', {
+		name: 'Rulebook Studio', currency: 'USD', timeZone: 'UTC',
+		accounts: [
+			account('checking', 'Operating Checking', 'asset', 'debit'),
+			account('capital', 'Member Capital', 'equity', 'credit'),
+			account('guaranteed-payments', 'Guaranteed Payments', 'expense', 'debit'),
+			account('supplies', 'Office Supplies', 'expense', 'debit'),
+			account('software', 'Software', 'expense', 'debit'),
+		],
+	})
+	const grant = (name, kind, role) => owner.call('grant_access', { name, kind, role })
+	const grants = {
+		accountant: await grant('Agent of the owner', 'agent', 'accountant'),
+		viewer: await grant('Outside accountant', 'person', 'viewer'),
+	}
+	const agent = await connect(grants.accountant.token)
+	const viewer = await connect(grants.viewer.token)
+
+	const rulebook = { statementRows: [], entries: [], references: [], runs: [], refusals: [], guards: [], close: null }
+	const refuse = async (who, action, name, args, expected) => {
+		rulebook.refusals.push([action, await who.refused(name, args, expected)])
+	}
+	const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+	const statement = (rows) => ({ accountId: 'checking', mapping, csv: 'Date,Details,Amount\n' + rows.map((row) => row.join(',')).join('\n') })
+	const id = 'member-transfers'
+	const rule = {
+		kind: 'statement_rule', label: 'Each transfer to the account ending 3495 is a guaranteed payment',
+		accountId: 'checking', match: { descriptionIncludes: ['chk 3495'] }, allowedAccountIds: ['guaranteed-payments'], minRows: 2,
+	}
+	const scenario = {
+		id,
+		title: 'Transfers to the member are guaranteed payments',
+		rule: 'Transfers to the account ending 3495 are guaranteed payments to the member.',
+		rationale: 'The operating agreement pays the member a fixed amount each month for services. It is not a draw of capital.',
+		confirmedBy: 'Dana Whitfield',
+		confirmedOn: '2026-02-02',
+		tags: ['classification', 'member'],
+		checks: [
+			rule,
+			{ kind: 'account_activity', label: 'Guaranteed payments of January', accountId: 'guaranteed-payments', from: '2026-01-01', to: '2026-01-31', expected: '200000' },
+			{ kind: 'account_balance', label: 'Checking agrees with the January statement', accountId: 'checking', asOf: '2026-01-31', expected: '295000' },
+		],
+	}
+	/** Runs the scenario, checks the result of each check, and keeps a row for the document. */
+	async function run(step, expected, who = viewer) {
+		const result = await who.call('run_accounting_scenario', { id })
+		assert.deepEqual(result.results.map(({ passed }) => passed), expected, step)
+		assert.equal(result.passed, expected.every(Boolean), step)
+		rulebook.runs.push({ step, result })
+		return result
+	}
+	let january, wrongEntryId
+
+	await t.test('A scenario keeps the rule, its confirmation, and its checks', async () => {
+		// The January statement. The agent sends the second transfer to Office Supplies by mistake.
+		const rows = [
+			['2026-01-05', 'Member contribution', '5000.00', 'capital'],
+			['2026-01-15', 'Online transfer to CHK 3495', '-1000.00', 'guaranteed-payments'],
+			['2026-01-20', 'ONLINE TRANSFER TO CHK 3495', '-1000.00', 'supplies'],
+			['2026-01-25', 'Cloud Host subscription', '-50.00', 'software'],
+		]
+		january = await agent.call('import_bank_csv', {
+			...statement(rows.map((row) => row.slice(0, 3))), mode: 'post',
+			rows: rows.map(([, , , offsetAccountId], index) => ({ rowNumber: index + 2, offsetAccountId })),
+		})
+		assert.deepEqual(january.rows.map(({ status }) => status), ['posted', 'posted', 'posted', 'posted'])
+		// No scenario has a rule yet, so the import names none.
+		assert.equal(january.scenarioRuns, undefined)
+		wrongEntryId = january.rows[2].journalEntryId
+		rulebook.statementRows.push(...rows.map(([date, description, amount, accountId]) => [date, description, amount.replace('.', ''), accountId]))
+
+		// A scenario saved with the fields of the first release stays valid, and takes the new fields later.
+		const plain = await agent.call('upsert_accounting_scenario', {
+			id: 'january-software', title: 'Software cost of January',
+			checks: [{ kind: 'profit_and_loss', from: '2026-01-01', to: '2026-01-31', metric: 'expenses', expected: '205000' }],
+		})
+		assert.deepEqual([plain.revision, plain.tags, plain.rule, plain.confirmedBy, plain.checks[0].label], [1, [], undefined, undefined, undefined])
+
+		await viewer.refused('upsert_accounting_scenario', scenario, /role accountant/)
+		await agent.refused('upsert_accounting_scenario', { ...scenario, confirmedOn: undefined }, /Give confirmedBy with confirmedOn/)
+		await refuse(agent, 'Save a statement rule that names an account outside the chart', 'upsert_accounting_scenario',
+			{ ...scenario, checks: [{ ...rule, allowedAccountIds: ['guaranteed-payment'] }] }, /has no account guaranteed-payment\./)
+		const saved = await agent.call('upsert_accounting_scenario', scenario)
+		assert.deepEqual(
+			[saved.revision, saved.rule, saved.rationale, saved.confirmedBy, saved.confirmedOn, saved.tags, saved.updatedBy],
+			[1, scenario.rule, scenario.rationale, 'Dana Whitfield', '2026-02-02', ['classification', 'member'], grants.accountant.grant.id],
+		)
+		assert.deepEqual(saved.checks, scenario.checks)
+		// The same definition again changes nothing.
+		assert.equal((await agent.call('upsert_accounting_scenario', scenario)).revision, 1)
+		assert.deepEqual((await viewer.call('list_accounting_scenarios')).scenarios.map(({ id: listed, tags, revision }) => [listed, tags, revision]),
+			[['january-software', [], 1], [id, ['classification', 'member'], 1]])
+	})
+
+	await t.test('A statement rule fails for a row sent to another account and passes after a reclass', async () => {
+		// The rule finds both transfers in any case, and the one in Office Supplies breaks it.
+		const first = await run('The second transfer is in Office Supplies', [false, false, true])
+		assert.deepEqual(first.results[0].actual, { rows: 2, violations: 1, violatingRows: [{
+			bankDate: '2026-01-20', description: 'ONLINE TRANSFER TO CHK 3495', amount: '-100000', entryId: wrongEntryId,
+			sequence: 3, counterparts: [{ accountId: 'supplies', amount: '100000' }],
+		}] })
+		assert.equal(first.results[1].actual, '100000')
+
+		// The corrective entry names the imported entry, which stays in place.
+		const reclass = (more) => ({
+			postingDate: '2026-01-31', idempotencyKey: 'reclass-january-transfer', memo: 'Move the transfer of January 20 to Guaranteed Payments',
+			source: { type: 'reclass', id: wrongEntryId },
+			lines: [line('guaranteed-payments', '100000'), line('supplies', '-100000')], ...more,
+		})
+		await refuse(agent, 'Post a reclass that names no posted entry', 'post_journal_entry',
+			reclass({ source: { type: 'reclass', id: 'missing-entry' } }), /not a posted Journal Entry/)
+		await refuse(agent, 'Post a reclass dated before the entry that it corrects', 'post_journal_entry',
+			reclass({ postingDate: '2026-01-19' }), /on or after the date of the entry that it corrects, 2026-01-20/)
+		const moved = await agent.call('post_journal_entry', reclass())
+		assert.deepEqual(moved.source, { type: 'reclass', id: wrongEntryId })
+		assert.deepEqual(moved.lines.map(({ source }) => source), [moved.source, moved.source])
+		const original = await viewer.call('get_journal_entry', { entryId: wrongEntryId })
+		assert.deepEqual(original.reclassedBy, [{ id: moved.id, sequence: moved.sequence, postingDate: '2026-01-31' }])
+		assert.equal(original.reversedByEntryId, null)
+		assert.deepEqual(moved.reclassedBy, [])
+		rulebook.entries.push(
+			{ title: 'The transfer of January 20 as imported', explanation: 'The agent sends the row to Office Supplies. The statement rule lists the row.', entry: original },
+			{ title: 'Move the transfer to Guaranteed Payments', explanation: 'The corrective entry has the source reclass and names the imported entry, which stays in place.', entry: moved },
+		)
+		rulebook.references.push([wrongEntryId, 'of Entry ' + original.sequence], [original.source.id, 'row 4'])
+		await run('After the reclass', [true, true, true])
+		// The browser shows the link on the first entry.
+		const cookie = (await fetch(url + '/ledger/login', {
+			redirect: 'manual', method: 'POST', headers: { Origin: url }, body: new URLSearchParams({ token: viewToken }),
+		})).headers.get('set-cookie').split(';')[0]
+		const read = async (entryId) => (await fetch(url + '/ledger/api/entries/' + entryId, { headers: { Cookie: cookie } })).json()
+		assert.deepEqual((await read(wrongEntryId)).reclassedBy, [{ id: moved.id, sequence: moved.sequence, postingDate: '2026-01-31' }])
+		assert.deepEqual((await read(moved.id)).document, { kind: 'reclass', id: wrongEntryId, label: String(original.sequence) })
+
+		// A reversal of the reclass takes the row back to Office Supplies, and a new reclass moves it again.
+		const undone = await agent.call('reverse_journal_entry', { entryId: moved.id, postingDate: '2026-01-31', idempotencyKey: 'undo-reclass' })
+		assert.deepEqual((await viewer.call('run_accounting_scenario', { id })).results.map(({ passed }) => passed), [false, false, true])
+		await agent.call('post_journal_entry', reclass({ idempotencyKey: 'reclass-january-transfer-again' }))
+		assert.deepEqual((await viewer.call('run_accounting_scenario', { id })).results.map(({ passed }) => passed), [true, true, true])
+		void undone
+	})
+
+	await t.test('An import refuses a row outside a statement rule unless the request accepts the mismatch', async () => {
+		const february = statement([['2026-02-10', 'Online transfer to CHK 3495', '-500.00'], ['2026-02-12', 'Online Transfer to Chk 3495', '-700.00'], ['2026-02-14', 'Paper and toner', '-30.00']])
+		// The preview names the scenario and its accounts for each row of the rule, and for no other row.
+		const preview = await viewer.call('import_bank_csv', { ...february, mode: 'preview' })
+		const named = [{ scenarioId: id, title: scenario.title, allowedAccountIds: ['guaranteed-payments'] }]
+		assert.deepEqual(preview.rows.map(({ scenarioRules }) => scenarioRules), [named, named, undefined])
+		const post = (rows) => agent.call('import_bank_csv', { ...february, mode: 'post', rows })
+		const stopped = await post([{ rowNumber: 2, offsetAccountId: 'supplies' }, { rowNumber: 4, offsetAccountId: 'supplies' }])
+		assert.deepEqual(stopped.rows.map(({ status }) => status), ['needs_review', 'posted'])
+		assert.match(stopped.rows[0].error, /scenario member-transfers sends this row to guaranteed-payments, not supplies/)
+		assert.deepEqual(stopped.rows[0].scenarioRules, named)
+		// Only a row of a rule that posted runs the scenario.
+		assert.equal(stopped.scenarioRuns, undefined)
+		rulebook.refusals.push(['Import the transfer of February 10 to Office Supplies', stopped.rows[0].error])
+		// Another scenario ID does not accept the mismatch.
+		assert.equal((await post([{ rowNumber: 2, offsetAccountId: 'supplies', acceptScenarioMismatch: 'january-software' }])).rows[0].status, 'needs_review')
+		const accepted = await post([{ rowNumber: 2, offsetAccountId: 'supplies', acceptScenarioMismatch: id }, { rowNumber: 3, offsetAccountId: 'guaranteed-payments' }])
+		assert.deepEqual(accepted.rows.map(({ status }) => status), ['posted', 'posted'])
+		// The scenario runs after the post, and its run is recorded.
+		assert.deepEqual(accepted.scenarioRuns.map(({ id: ran, passed, failedChecks }) => [ran, passed, failedChecks.map(({ index, kind }) => [index, kind])]),
+			[[id, false, [[0, 'statement_rule']]]])
+		rulebook.statementRows.push(
+			['2026-02-10', 'Online transfer to CHK 3495', '-50000', 'supplies'],
+			['2026-02-12', 'Online Transfer to Chk 3495', '-70000', 'guaranteed-payments'],
+			['2026-02-14', 'Paper and toner', '-3000', 'supplies'],
+		)
+		// The rule covers a row that is imported after it was saved.
+		const later = await run('A later transfer is imported to Office Supplies', [false, true, true])
+		assert.deepEqual([later.results[0].actual.rows, later.results[0].actual.violatingRows.map(({ bankDate }) => bankDate)], [4, ['2026-02-10']])
+		rulebook.februaryEntryId = accepted.rows[0].journalEntryId
+	})
+
+	await t.test('A failed scenario stops a close, and an accepted close records it', async () => {
+		const review = (await agent.call('get_close_status', { periodEnd: '2026-01-31' })).review
+		assert.deepEqual(review.checks.at(-1), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		assert.equal(review.checksPass, false)
+		await refuse(agent, 'Close January while a scenario fails', 'close_period', { periodEnd: '2026-01-31' }, /These checks failed: scenarios_pass/)
+		const count = async () => (await database((db) => db.prepare("SELECT COUNT(*) AS runs FROM accounting_scenario_runs WHERE started_by = 'close'").get())).runs
+		// A close that is refused, and a review of a close, record no run.
+		assert.equal(await count(), 0)
+		const closed = await agent.call('close_period', { periodEnd: '2026-01-31', acceptFailedChecks: true, note: 'The owner moves the February transfer next week' })
+		assert.deepEqual(closed.checks.at(-1), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		// Each scenario keeps the run of the close.
+		assert.deepEqual(await database((db) => db.prepare(`
+			SELECT scenario_id AS scenario, revision, ran_by AS ranBy, passed, ran_at = (SELECT closed_at FROM period_closes) AS atClose
+			FROM accounting_scenario_runs WHERE started_by = 'close' ORDER BY scenario_id
+		`).all().map((row) => ({ ...row }))), [
+			{ scenario: 'january-software', revision: 1, ranBy: grants.accountant.grant.id, passed: 1, atClose: 1 },
+			{ scenario: id, revision: 1, ranBy: grants.accountant.grant.id, passed: 0, atClose: 1 },
+		])
+		rulebook.close = closed
+
+		// The agent moves the transfer of February with a reclass, and February closes with each scenario passing.
+		const moved = await agent.call('post_journal_entry', {
+			postingDate: '2026-02-10', idempotencyKey: 'reclass-february-transfer', memo: 'Move the transfer of February 10 to Guaranteed Payments',
+			source: { type: 'reclass', id: rulebook.februaryEntryId },
+			lines: [line('guaranteed-payments', '50000'), line('supplies', '-50000')],
+		})
+		assert.equal(moved.sequence > 0, true)
+		await run('After the reclass of the later transfer', [true, true, true])
+		const february = await agent.call('close_period', { periodEnd: '2026-02-28' })
+		assert.deepEqual(february.checks.at(-1), { check: 'scenarios_pass', passed: true, count: 0, amount: '0', scenarioIds: [] })
+		assert.equal(await count(), 4)
+	})
+
+	await t.test('Each save of a scenario keeps its revision, and a rule fails with too few rows', async () => {
+		// The owner expects at least ten transfers by now. The rule has four rows, so it fails with no row outside it.
+		const strict = { ...scenario, confirmedOn: '2026-03-02', checks: [{ ...rule, minRows: 10 }, ...scenario.checks.slice(1)] }
+		await agent.refused('upsert_accounting_scenario', strict, /current revision/)
+		assert.equal((await agent.call('upsert_accounting_scenario', { ...strict, expectedRevision: 1 })).revision, 2)
+		const few = await run('The rule asks for at least ten rows', [false, true, true])
+		assert.deepEqual(few.results[0].actual, { rows: 4, violations: 0, violatingRows: [] })
+		assert.equal((await agent.call('upsert_accounting_scenario', { ...scenario, confirmedOn: '2026-03-02', expectedRevision: 2 })).revision, 3)
+		await run('The rule asks for at least two rows again', [true, true, true])
+
+		// One call runs each scenario and records each run.
+		const all = await viewer.call('run_accounting_scenarios')
+		assert.deepEqual([all.scenarioCount, all.passedCount, all.failedScenarioIds], [2, 2, []])
+		assert.deepEqual(all.scenarios.map(({ id: ran, revision, passed, failedChecks }) => [ran, revision, passed, failedChecks]),
+			[['january-software', 1, true, []], [id, 3, true, []]])
+		assert.deepEqual(await database((db) => db.prepare(`
+			SELECT started_by AS startedBy, COUNT(*) AS runs FROM accounting_scenario_runs GROUP BY started_by ORDER BY started_by
+		`).all().map((row) => ({ ...row }))), [{ startedBy: 'close', runs: 4 }, { startedBy: 'import', runs: 1 }, { startedBy: 'mcp', runs: 10 }])
+		// The change log names what each save changed.
+		const changes = (await viewer.call('list_changes', { entityType: 'accounting_scenario', entityId: id })).changes
+		assert.deepEqual(changes.map(({ action, before }) => [action, before && Object.keys(before).sort()]),
+			[['update', ['checks', 'revision']], ['update', ['checks', 'confirmedOn', 'revision']], ['create', null]])
+		assert.deepEqual([changes.at(-1).after.rule, changes.at(-1).after.tags], [scenario.rule, ['classification', 'member']])
+	})
+
+	await t.test('The scenarios page shows each rule and its results to a signed-in reader, and writes nothing', async () => {
+		// The page needs a session. Sign-in opens it.
+		const signedOut = await fetch(url + '/ledger/scenarios?bundled=1')
+		assert.equal(signedOut.status, 200)
+		const form = await signedOut.text()
+		assert.match(form, /name="next" value="\/ledger\/scenarios\?bundled=1"/)
+		assert.equal(form.includes(scenario.title), false)
+		assert.equal((await (await fetch(url + '/ledger/scenarios.md')).text()).includes(scenario.title), false)
+		// The outside accountant signs in with the token of a viewer grant.
+		const login = await fetch(url + '/ledger/login', {
+			redirect: 'manual', method: 'POST', headers: { Origin: url },
+			body: new URLSearchParams({ token: grants.viewer.token, next: '/ledger/scenarios?bundled=1' }),
+		})
+		assert.deepEqual([login.status, login.headers.get('location')], [303, '/ledger/scenarios?bundled=1'])
+		const cookie = login.headers.get('set-cookie').split(';')[0]
+		const get = (path) => fetch(url + path, { headers: { Cookie: cookie } })
+		const tableCounts = () => database((db) => Object.fromEntries(
+			db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name").all()
+				.map(({ name }) => [name, db.prepare(`SELECT COUNT(*) AS rows FROM "${name}"`).get().rows])))
+		const before = await tableCounts()
+		assert.equal(before.accounting_scenario_revisions, 4)
+
+		const response = await get('/ledger/scenarios')
+		assert.equal(response.status, 200)
+		// The page costs a few D1 statements and about one for each check, so Books with many checks stay within the limit of a request.
+		assert.ok(Number(response.headers.get('x-d1-statements')) <= 12, 'The scenarios page ran ' + response.headers.get('x-d1-statements') + ' D1 statements.')
+		assert.match(response.headers.get('content-type'), /^text\/html/)
+		// The page has no script, and its policy allows none.
+		assert.match(response.headers.get('content-security-policy'), /^default-src 'none'; style-src 'unsafe-inline';/)
+		const page = await response.text()
+		assert.equal(/<script/i.test(page), false)
+		for (const text of [
+			'Scenarios of Rulebook Studio', 'All amounts are in USD.', 'The Books are closed through 2026-02-28.', '2 of 2 scenarios pass',
+			scenario.title, scenario.rule, scenario.rationale, 'Dana Whitfield on 2026-03-02', 'Revision 3, saved by Agent of the owner'.replace('Revision ', ''),
+			rule.label, 'Other side in Guaranteed Payments', 'Software cost of January', '@media print',
+		]) assert.equal(page.includes(text), true, text)
+		// The scenarios are in the section of their first tag, and a scenario with no tag is last.
+		assert.deepEqual([...page.matchAll(/<h2>([^<]+)<\/h2>/g)].map((match) => match[1]), ['classification', 'No tag'])
+		// The bundled scenarios show only when the reader asks for them.
+		assert.equal(page.includes('<h2>Bundled scenarios</h2>'), false)
+		assert.equal(page.includes('Issue, collect, and reverse'), false)
+		const withBundled = await (await get('/ledger/scenarios?bundled=1')).text()
+		const version = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
+		for (const text of ['<h2>Bundled scenarios</h2>', '<code>npm test</code> checks them against a temporary database', 'version ' + version, 'Issue, collect, and reverse', scenario.title]) {
+			assert.equal(withBundled.includes(text), true, text)
+		}
+		assert.equal(/<script/i.test(withBundled), false)
+
+		// The Markdown file has the same checks and results as the page.
+		const file = await get('/ledger/scenarios.md')
+		assert.match(file.headers.get('content-type'), /^text\/markdown/)
+		const markdown = await file.text()
+		assert.match(markdown, /^# Scenarios of Rulebook Studio\n/)
+		assert.match(markdown, /Checked against the Journal on \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\./)
+		assert.equal(markdown.includes('**2 of 2 scenarios pass.**'), true)
+		const unescape = (text) => text.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+		const checksOfPage = (html) => [...html.matchAll(/<tr>(<td.*?)<\/tr>/g)].map((match) =>
+			[...match[1].matchAll(/<td[^>]*>(.*?)<\/td>/g)].map((cell) => unescape(cell[1].replace(/<br><a .*?<\/a>/, '').replaceAll('<br>', '; ').replace(/<[^>]+>/g, ''))))
+		const checksOfFile = (text) => text.split('\n').filter((row) => /^\| (?!Check \||Bank date \||---)/.test(row))
+			.map((row) => row.slice(2, -2).split(' | '))
+		assert.deepEqual(checksOfPage(page), checksOfFile(markdown))
+		assert.deepEqual(checksOfFile(markdown).map((cells) => [cells[0], cells[4]]), [
+			[rule.label, 'Pass'], ['Guaranteed payments of January', 'Pass'], ['Checking agrees with the January statement', 'Pass'],
+			['Expenses from 2026-01-01 through 2026-01-31', 'Pass'],
+		])
+		assert.deepEqual(checksOfFile(markdown)[0].slice(1, 4), ['Statement rule', 'Other side in Guaranteed Payments; At least 2 rows', '4 rows; 0 outside the rule'])
+		assert.deepEqual(checksOfFile(markdown)[2].slice(1, 4), ['Account balance', '2,950.00', '2,950.00'])
+		assert.equal((await (await get('/ledger/scenarios.md?bundled=1')).text()).includes('### Issue, collect, and reverse'), true)
+
+		// One scenario shows its revisions and its recorded runs.
+		const one = await (await get('/ledger/scenarios?scenario=' + id)).text()
+		assert.equal(one.includes('Software cost of January'), false)
+		for (const text of ['1 of 1 scenario passes', '<h2>Revisions</h2>', 'Changed the checks', 'Changed the confirmed on, checks', 'First revision', '<h2>Recorded runs</h2>', 'Period close', 'Statement import', 'Scenario tool', 'Outside accountant']) {
+			assert.equal(one.includes(text), true, text)
+		}
+		assert.equal((await get('/ledger/scenarios?scenario=no-such-scenario')).status, 404)
+		// A request with another method is refused, and the view token reads the page too.
+		assert.equal((await fetch(url + '/ledger/scenarios', { method: 'POST', headers: { Cookie: cookie, Origin: url } })).status, 405)
+
+		// A failed rule lists its rows on the page and in the file. The page reads the Books at each request.
+		const march = await agent.call('import_bank_csv', {
+			...statement([['2026-03-05', 'Transfer to CHK 3495 <March>', '-250.00']]), mode: 'post',
+			rows: [{ rowNumber: 2, offsetAccountId: 'software', acceptScenarioMismatch: [id] }],
+		})
+		assert.deepEqual(march.rows.map(({ status }) => status), ['posted'])
+		const counted = await tableCounts()
+		const failing = await (await get('/ledger/scenarios')).text()
+		for (const text of ['1 of 2 scenarios pass', 'Rows outside the rule', 'Transfer to CHK 3495 &lt;March&gt;', '-250.00', 'Software 250.00', `href="/ledger?entry=${march.rows[0].journalEntryId}&amp;period=all"`]) {
+			assert.equal(failing.includes(text), true, text)
+		}
+		assert.equal(failing.includes('<March>'), false)
+		const failingFile = await (await get('/ledger/scenarios.md')).text()
+		assert.deepEqual(checksOfPage(failing), checksOfFile(failingFile))
+		assert.equal(failingFile.includes('| 2026-03-05 | Transfer to CHK 3495 <March> | -250.00 |'), true)
+
+		// No GET of the page wrote a row in any table.
+		assert.deepEqual(await tableCounts(), counted)
+		assert.deepEqual({ ...counted, journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0 },
+			{ ...before, journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0 })
+	})
+
+	await t.test('The database keeps each revision and each run of a scenario without the Worker', async () => {
+		const attempts = [
+			['Change the definition of a revision of a scenario', `UPDATE accounting_scenario_revisions SET definition = '{}'`, /scenario_revision_fixed/],
+			['Delete the revisions of a scenario', 'DELETE FROM accounting_scenario_revisions', /scenario_revision_fixed/],
+			['Add a revision that the scenario does not have', `INSERT INTO accounting_scenario_revisions (scenario_id, revision, definition, saved_at, saved_by) VALUES ('member-transfers', 9, '{}', '2026-03-01T00:00:00.000Z', 'root')`, /scenario_revision_invalid/],
+			['Change a scenario and keep its revision number', `UPDATE accounting_scenarios SET title = 'Direct' WHERE id = 'member-transfers'`, /scenario_revision_invalid/],
+			['Delete a scenario', `DELETE FROM accounting_scenarios WHERE id = 'member-transfers'`, /scenario_revision_fixed/],
+			['Change the result of a recorded run', 'UPDATE accounting_scenario_runs SET passed = 1', /scenario_run_fixed/],
+			['Delete the recorded runs', 'DELETE FROM accounting_scenario_runs', /scenario_run_fixed/],
+			['Record a run as a grant with no access', `INSERT INTO accounting_scenario_runs (scenario_id, revision, ran_at, ran_by, started_by, passed, results) VALUES ('member-transfers', 1, '2026-03-01T00:00:00.000Z', 'nobody', 'mcp', 1, '[]')`, /scenario_run_actor_invalid|FOREIGN KEY constraint failed/],
+			['Post a reclass that names no posted entry', `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, source_type, source_id) VALUES ('direct-reclass', '2026-03-10', 'direct-reclass', 'direct', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'root', 'reclass', 'missing-entry'); INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES ('direct-reclass-a', 'direct-reclass', 1, 'supplies', 100, 'reclass', 'missing-entry'), ('direct-reclass-b', 'direct-reclass', 2, 'software', -100, 'reclass', 'missing-entry'); UPDATE journal_entries SET posted = 1, sequence = (SELECT MAX(sequence) + 1 FROM journal_entries) WHERE id = 'direct-reclass'`, /reclass_target_invalid/],
+		]
+		await database((db) => {
+			for (const [action, sql, expected] of attempts) {
+				db.exec('BEGIN')
+				let response = 'accepted'
+				try {
+					db.exec(sql)
+				} catch (error) {
+					response = error.message
+				} finally {
+					db.exec('ROLLBACK')
+				}
+				assert.match(response, expected, action)
+				rulebook.guards.push([action, sql, response.match(expected)[0]])
+			}
+		})
+		// The Worker still saves and runs after the attempts.
+		assert.equal((await viewer.call('run_accounting_scenario', { id: 'january-software' })).passed, true)
+
+		// A backup holds each scenario, revision, and run, and the restored database keeps them the same way.
+		const restored = new DatabaseSync(':memory:')
+		restored.exec(await exportSql(storage))
+		const content = (db) => JSON.stringify([
+			'SELECT * FROM accounting_scenarios ORDER BY id',
+			'SELECT * FROM accounting_scenario_revisions ORDER BY scenario_id, revision',
+			'SELECT * FROM accounting_scenario_runs ORDER BY id',
+			"SELECT id, entity_id, action, before, after FROM change_log WHERE entity_type = 'accounting_scenario' ORDER BY id",
+		].map((query) => db.prepare(query).all()))
+		assert.equal(content(restored), await database(content))
+		assert.equal(restored.prepare('SELECT COUNT(*) AS revisions FROM accounting_scenario_revisions').get().revisions, 4)
+		assert.throws(() => restored.exec('DELETE FROM accounting_scenario_runs'), /scenario_run_fixed/)
+		assert.deepEqual(restored.prepare('PRAGMA foreign_key_check').all(), [])
+		restored.close()
+	})
+
+	/** Opens the D1 file of the Worker with SQLite for one read or one set of attempts. */
+	async function database(use) {
+		const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+		try {
+			return use(db)
+		} finally {
+			db.close()
+		}
+	}
+	return rulebook
+}
+
 // Each step below sends the requests of an agent to one Worker with one D1
 // database. A later step reads the records of an earlier step. The last step
 // compares docs/accounting-scenarios.md with the results.
@@ -156,6 +594,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	const reconciliation = { runs: [], refusals: [], guards: [], entries: [], references: [] }
 	const close = { refusals: [] }
 	const guards = []
+	let rulebook
 
 	await t.test('Only the agent token opens the tools', async () => {
 		assert.equal((await fetch(url + '/mcp', { method: 'POST' })).status, 401)
@@ -460,6 +899,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual(close.december.checks.map(({ check, passed }) => [check, passed]), [
 			['journal_balances', true], ['draft_invoices', true], ['draft_bills', true],
 			['receivables_match_invoices', true], ['payables_match_bills', true], ['bank_accounts_reconciled', true],
+			['scenarios_pass', true],
 		])
 		assert.deepEqual(close.december.snapshot, {
 			currency: 'USD', periodStart: null, periodEnd: '2025-12-31', entryCount: 2, periodEntryCount: 2,
@@ -1120,19 +1560,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	await t.test('A database export holds the Books and their guards', async () => {
 		// The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row.
 		// A local export reads the state next to its Wrangler configuration, so the test gives it one.
-		const project = join(storage, 'export')
-		await mkdir(join(project, '.wrangler'), { recursive: true })
-		await symlink(storage, join(project, '.wrangler', 'state'))
-		const config = join(project, 'wrangler.json')
-		await writeFile(config, JSON.stringify({
-			name: 'ledger-export', compatibility_date: '2026-11-29',
-			d1_databases: [{ binding: 'DB', database_name: 'build-plus-ledger' }],
-		}))
-		const file = join(storage, 'backup.sql')
-		const exported = spawnSync(wrangler, ['d1', 'export', 'DB', '--local', '--config', config, '--output', file], { env: localEnv, encoding: 'utf8' })
-		assert.equal(exported.status, 0, exported.stdout + exported.stderr)
 		const restored = new DatabaseSync(':memory:')
-		restored.exec(await readFile(file, 'utf8'))
+		restored.exec(await exportSql(storage))
 		const live = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
 		const content = (database) => JSON.stringify([
 			'SELECT sequence, posting_date, memo, posted_by FROM journal_entries ORDER BY sequence',
@@ -1931,6 +2360,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		}
 	})
 
+	await t.test('A custom scenario keeps a rule of the Books and guards the import and the close', async (step) => {
+		rulebook = await scenarioRulebook(step)
+	})
+
 	await t.test('The scenario documents match the Journal and reports of the Worker', async () => {
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
@@ -1974,7 +2407,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		])
 		await checkScenarioDocument({
 			sales, invoice: issued, profitReports, balanceSheets, references, close, guards, voided, access, bills, settlement, statements, bank,
-			reconciliation,
+			reconciliation, rulebook,
 			csv: {
 				payments,
 				first: { label: 'First export', rows: matched.rows },
@@ -2156,6 +2589,68 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual((await viewer.call('list_changes', { grantId: clerkId, from: '2000-01-01', to: '2000-12-31' })).changes, [])
 	})
 
+})
+
+// Migration 0015 gives a scenario saved before it the new columns with no
+// value, and its current revision as the first row of the revision table.
+test('The migration of the scenario rulebook keeps each saved scenario and starts its revisions', async () => {
+	const directory = new URL('../migrations/', import.meta.url)
+	const names = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort()
+	const database = new DatabaseSync(':memory:')
+	const migrate = async (name) => {
+		database.exec('BEGIN')
+		database.exec(await readFile(new URL(name, directory), 'utf8'))
+		database.exec('COMMIT')
+	}
+	for (const name of names.filter((name) => name < '0015')) await migrate(name)
+	const checks = JSON.stringify([{ kind: 'balance_sheet', asOf: '2025-12-31', metric: 'assets', expected: '12000' }])
+	// Two saves before the migration: the scenario is at revision 2.
+	database.prepare(`
+		INSERT INTO accounting_scenarios (id, title, checks, revision, updated_at, updated_by)
+		VALUES ('year-end-totals', 'Totals at the year end', ?, 1, '2026-01-02T00:00:00.000Z', 'root')
+	`).run(checks)
+	database.exec("UPDATE accounting_scenarios SET title = 'Totals of 2025', revision = 2, updated_at = '2026-01-03T00:00:00.000Z'")
+	// An entry with the source reclass from before the migration stays as it is.
+	database.exec(`
+		INSERT INTO accounts (id, name, normal_balance, classification) VALUES ('cash', 'Checking', 'debit', 'asset'), ('fees', 'Fees', 'debit', 'expense');
+		INSERT INTO books (id, name, currency, currency_scale) VALUES (1, 'Migration Books', 'USD', 2);
+	`)
+	const post = (id, sequence, source) => database.exec(`
+		INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, source_type, source_id)
+			VALUES ('${id}', date('now'), '${id}', 'direct', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'root', ${source ? `'reclass', '${source}'` : 'NULL, NULL'});
+		INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES
+			('${id}-1', '${id}', 1, 'cash', 100, ${source ? `'reclass', '${source}'` : 'NULL, NULL'}),
+			('${id}-2', '${id}', 2, 'fees', -100, ${source ? `'reclass', '${source}'` : 'NULL, NULL'});
+		UPDATE journal_entries SET posted = 1, sequence = ${sequence} WHERE id = '${id}';
+	`)
+	post('imported', 1)
+	post('moved', 2, 'imported')
+
+	await migrate('0015_scenario_guardrails.sql')
+	for (const name of names.filter((name) => name > '0015_scenario_guardrails.sql')) await migrate(name)
+	assert.deepEqual({ ...database.prepare('SELECT title, checks, rule, rationale, confirmed_by, confirmed_on, tags, revision FROM accounting_scenarios').get() },
+		{ title: 'Totals of 2025', checks, rule: null, rationale: null, confirmed_by: null, confirmed_on: null, tags: '[]', revision: 2 })
+	const revisions = () => database.prepare('SELECT revision, definition, saved_at, saved_by FROM accounting_scenario_revisions ORDER BY revision').all()
+		.map(({ definition, ...row }) => ({ ...row, definition: JSON.parse(definition) }))
+	const definition = { title: 'Totals of 2025', rule: null, rationale: null, confirmedBy: null, confirmedOn: null, tags: [], checks: JSON.parse(checks) }
+	assert.deepEqual(revisions(), [{ revision: 2, definition, saved_at: '2026-01-03T00:00:00.000Z', saved_by: 'root' }])
+	// The next save is revision 3, with the words of the rule.
+	database.exec(`
+		UPDATE accounting_scenarios SET rule = 'The year-end totals agree with the filed return.', tags = '["close"]', revision = 3,
+			updated_at = '2026-03-01T00:00:00.000Z'
+	`)
+	assert.deepEqual(revisions().map(({ revision, definition: saved }) => [revision, saved.rule, saved.tags]),
+		[[2, null, []], [3, 'The year-end totals agree with the filed return.', ['close']]])
+	assert.deepEqual(JSON.parse(database.prepare('SELECT after FROM change_log ORDER BY id DESC LIMIT 1').get().after),
+		{ rule: 'The year-end totals agree with the filed return.', tags: ['close'], revision: 3 })
+	assert.throws(() => database.exec("UPDATE accounting_scenarios SET title = 'Other', revision = 5"), /scenario_revision_invalid/)
+	assert.throws(() => database.exec("INSERT OR REPLACE INTO accounting_scenarios (id, title, checks, revision, updated_at, updated_by) VALUES ('year-end-totals', 'Other', '[]', 1, '2026-03-02T00:00:00.000Z', 'root')"), /scenario_revision_fixed/)
+	// The entries of before stay, and a new reclass names a posted entry.
+	assert.equal(database.prepare("SELECT COUNT(*) AS entries FROM journal_entries WHERE source_type = 'reclass' AND posted = 1").get().entries, 1)
+	post('moved-again', 3, 'imported')
+	assert.throws(() => post('moved-nowhere', 4, 'no-entry'), /reclass_target_invalid/)
+	assert.deepEqual(database.prepare('PRAGMA foreign_key_check').all(), [])
+	database.close()
 })
 
 // A deployment from the Deploy to Cloudflare button has no LEDGER_TAX_KEY.

@@ -184,7 +184,8 @@ copy.
   Balance Sheet compares dates. See [Reports](#reports).
 - Exports: `export_csv`, `export_year_end_package`. See
   [Export the Books](#export-the-books).
-- Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
+- Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`,
+  `run_accounting_scenarios`. See [Custom accounting scenarios](#custom-accounting-scenarios).
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows, and
   posts a row again after a reversal of its entry. `mark_duplicate_statement_row` records a row
   imported twice.
@@ -445,7 +446,22 @@ flags the other statement row for review and retains its original link.
 
 A statement row keeps its link for good. To move an imported amount to
 another account, post a Journal Entry between the two accounts and leave
-the imported entry in place. After a reversal of an imported entry, the
+the imported entry in place. Give that entry the source
+`{"type": "reclass", "id": "<entry ID>"}` with the ID of the imported entry.
+The Worker accepts the source only for a posted entry, and the new entry is
+not dated before it. `get_journal_entry` then lists the corrective entry in
+`reclassedBy` on the imported entry, and the browser shows *Reclassed by*.
+
+A statement rule of a [custom scenario](#custom-accounting-scenarios) names
+the accounts that the rows of one kind go to. The preview lists each rule
+that covers a row in `scenarioRules`, with its `allowedAccountIds`. A
+selected row that posts to another account is refused, and the refusal names
+the scenario. To post the row anyway, get the approval of the owner and set
+`"acceptScenarioMismatch": "<scenario ID>"` on the row. After a post, the
+Worker runs each scenario with a rule for a posted row, records the run, and
+returns the results in `scenarioRuns`.
+
+After a reversal of an imported entry, the
 preview shows its row as `reversed_transaction`. Set `"repostReversed": true`
 on the row to post it again or to match it to another line: a new statement
 row replaces the old one, and the old one stays for review. This also moves
@@ -577,7 +593,10 @@ payable account with no Invoice or Bill as their source net to zero. It
 also checks that each account with `reconcile` and no `reconcileFrom` after
 the period end has a reconciliation that covers the period end: it starts on or before the day after it, ends on or
 after it, and nothing dated through the period end changed after it
-(`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
+(`bank_accounts_reconciled`). It runs each
+[custom scenario](#custom-accounting-scenarios) of the Books, and a scenario
+that fails is in `scenarioIds` of the check `scenarios_pass`. Books with no
+custom scenario pass it. `get_close_status({periodEnd})` runs the checks and writes nothing. A
 failed check stops the close unless the request sets `acceptFailedChecks` and
 gives its reason in `note`. No close accepts a Journal that does not balance.
 
@@ -590,7 +609,9 @@ a failed check needs an owner. Only an owner changes the setting. See
 [Dual control](./decisions/access-and-attribution.md#dual-control).
 
 The close record keeps the result of each check, the Balance Sheet totals at
-the period end, and the profit of the period. `reopen_period` reopens the
+the period end, and the profit of the period. It keeps the IDs of the
+scenarios that failed, and each scenario keeps a run record of the close.
+`reopen_period` reopens the
 latest close and needs a reason. The record stays, and the next close writes a
 new one. The Balance Sheet reports cumulative profit in Equity, so a close
 posts no closing entry. The trial balance shows each Revenue and Expense
@@ -746,39 +767,103 @@ also return a database to a recent point in time.
 
 ## Custom accounting scenarios
 
-Use a custom scenario to preserve a result from your own accounting work.
-For example, check the profit of a closed month or the lines of a posted
-transfer. A custom scenario stays in the D1 database of your Books. Its run
-reads those records. The bundled scenarios still use a temporary database.
+A custom scenario is a rule of your Books: a treatment that the owner
+confirmed, in plain language, with the checks that prove it against the
+Journal. Use one for a classification, such as *transfers to the account
+ending 3495 are guaranteed payments*, and for an agreed total, such as the
+profit of a closed month. A custom scenario stays in the D1 database of your
+Books, and its run reads those records. The bundled scenarios still use a
+temporary database.
+[Example with a statement rule](./accounting-scenarios.md#keep-a-rule-of-the-books-as-a-scenario)
 
-Give an agent with the Accountant role the expectations to save. For a new
-scenario, call `upsert_accounting_scenario` with an ID, title, and checks.
+Give an agent with the Accountant role the rule to save. For a new scenario,
+call `upsert_accounting_scenario` with an ID, a title, and 1 to 50 checks.
 
 ```json
 {
-  "id": "january-close",
-  "title": "January close",
+  "id": "member-transfers",
+  "title": "Transfers to the member are guaranteed payments",
+  "rule": "Transfers to the account ending 3495 are guaranteed payments to the member.",
+  "rationale": "The operating agreement pays the member a fixed amount each month.",
+  "confirmedBy": "Dana Whitfield",
+  "confirmedOn": "2026-02-02",
+  "tags": ["classification"],
   "checks": [
     {
-      "kind": "profit_and_loss",
+      "kind": "statement_rule",
+      "label": "Each transfer to the account ending 3495 is a guaranteed payment",
+      "accountId": "checking",
+      "match": { "descriptionIncludes": ["chk 3495"], "from": "2026-01-01" },
+      "allowedAccountIds": ["guaranteed-payments"],
+      "minRows": 2
+    },
+    {
+      "kind": "account_activity",
+      "label": "Guaranteed payments of 2026",
+      "accountId": "guaranteed-payments",
       "from": "2026-01-01",
-      "to": "2026-01-31",
-      "metric": "netProfit",
-      "expected": "8000"
+      "to": "2026-12-31",
+      "expected": "2400000"
     }
   ]
 }
 ```
 
-Amounts are integer strings in the Books' minor units. Report checks cover
-P&L and Balance Sheet totals. A Journal Entry check takes an `entryId` and
-an `expected` object with `postingDate` and the ordered `lines`. Each line
-has an `accountId` and an `amount`.
+`rule`, `rationale`, `confirmedBy` with `confirmedOn`, and `tags` are
+optional. `confirmedBy` is the person who approved the rule. The grant that
+saved the revision is recorded apart. Each check takes an optional `label`
+that says what it proves. Amounts are integer strings in the minor units of
+the Books, and debits are positive.
 
-A Viewer can list scenarios and run one by ID. The run returns expected
-and actual values, including each failure. To revise a scenario, send its
-current revision as `expectedRevision` and include every check to keep.
-Investigate failures before you change the expectations.
+| Kind | Fields | The check passes when |
+| --- | --- | --- |
+| `statement_rule` | `accountId`, `match`, `allowedAccountIds`, `minRows` | Each matching statement row has its other side in an allowed account, and at least `minRows` rows match |
+| `account_activity` | `accountId`, `from`, `to`, `expected` | The net amount of the lines of the account in the dates is `expected` |
+| `account_balance` | `accountId`, `asOf`, `expected` | The balance of the account from the first entry through the date is `expected` |
+| `profit_and_loss` | `from`, `to`, `metric`, `expected`, `basis` | The P&L total is `expected` |
+| `balance_sheet` | `asOf`, `metric`, `expected`, `basis` | The Balance Sheet total is `expected` |
+| `journal_entry` | `entryId`, `expected` | The entry has the `postingDate` and the ordered `lines` of `expected` |
+
+A statement rule is the guardrail for a classification. It reads each
+statement row linked to a line of `accountId` whose description has one of
+`match.descriptionIncludes`. The match ignores the case of the letters A to
+Z and uses no patterns. `match.from` and `match.to` limit the bank dates. The
+other side of a row is each other line of its Journal Entry, plus the lines of
+each entry that names that entry with the source `reclass`. Each account with
+a net amount must be in `allowedAccountIds`. The rule covers rows that are
+imported later, so it fails on the day an import sends a matching row to
+another account. A failed rule lists each row that breaks it, at most 50, with
+its bank date, description, amount, entry, and net other side. A row that a
+later row replaced, a row recorded as a duplicate, and a row whose entry is
+reversed are not rows of the rule. Pin one Journal Entry with `journal_entry`
+only for a single decision, since a pinned entry says nothing about the next
+row.
+
+A Viewer lists scenarios and runs them. `run_accounting_scenario({id})`
+returns the expected and actual value of each check.
+`run_accounting_scenarios()` runs each scenario and returns a summary with
+the failed checks. Each run of these tools, of a close, and of a statement
+import is recorded with its grant, the revision, and the results. To revise a
+scenario, send its current revision as `expectedRevision` and include every
+check to keep. The Books keep each revision. Investigate a failure before you
+change an expectation, and change it only with the approval of the owner.
+
+### The scenarios page
+
+`<worker-url>/ledger/scenarios` shows each custom scenario to a person who is
+signed in to the browser Ledger: its rule, rationale, confirmation, revision,
+and the result of each check against the Journal at the time of the request.
+The scenarios are in sections by their first tag. A failed statement rule
+lists its rows, and a Journal Entry check links to the entry. The page has no
+script and writes nothing, and a read records no run. Print it for a PDF, or
+attach the Markdown file at `/ledger/scenarios.md`, which has the same
+results and the time of the run. `?scenario=<id>` shows one scenario with its
+revisions and its latest 20 recorded runs. `?bundled=1` adds the
+[bundled scenarios](./accounting-scenarios.md), which prove the Ledger code
+and not your Books.
+
+To share the page with an accountant, grant a person the viewer role with
+`grant_access` and give them the token. They sign in at `/ledger` with it.
 
 ## Verification
 
@@ -829,7 +914,8 @@ are later work.
 
 Open `<worker-url>/ledger` and sign in with the view token or the token of a
 grant. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
-the Exports, and the Settings, and it collapses with the button in the header or ⌘B. The details
+the Exports, the Settings, and a link to the
+[scenarios page](#the-scenarios-page), and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
 
 The Ledger states its view in a sentence, such as *Journal Entries of Acme,

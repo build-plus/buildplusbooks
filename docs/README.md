@@ -10,8 +10,9 @@ Books. Agents load the
   bank CSV import, period close, exports and the year-end package, backups,
   custom scenarios, and verification.
 - [Accounting scenarios](./accounting-scenarios.md) shows the Journal Entries,
-  reports, period closes, access grants, Bills, Invoice settlements, and
-  database refusals from a test that runs the Worker against local D1.
+  reports, period closes, access grants, Bills, Invoice settlements, a custom
+  scenario with a statement rule, and database refusals from a test that runs
+  the Worker against local D1.
 - [accounting-scenarios.beancount](./accounting-scenarios.beancount) holds the
   same Journal and the reported balances for a check with Beancount.
 - [Report validation](./report-validation.md) checks the reports against

@@ -11,37 +11,91 @@ import {
 	profitAndLossSchema,
 } from './core'
 
+/**
+ * Custom scenarios: the rulebook of the agent of one set of Books. A scenario
+ * states a rule in plain language, says who confirmed it, and checks the rule
+ * against the Journal with the functions that answer the MCP requests. Each
+ * save keeps its revision, and each run of a tool, a close, or an import
+ * keeps its results. See migrations/0015_scenario_guardrails.sql.
+ */
+
 const scenarioId = z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
 const amount = z.string().regex(/^(0|-?[1-9][0-9]{0,39})$/, 'Use an exact integer string in minor units.')
-const line = z.strictObject({ accountId: z.string().trim().min(1).max(160), amount })
+const accountId = z.string().trim().min(1).max(160)
+const line = z.strictObject({ accountId, amount })
+const longText = z.string().trim().min(1).max(2000)
+const date = z.iso.date()
+/** What a check proves, for the reader of the scenarios page. */
+const label = z.string().trim().min(1).max(200).optional()
 
 const scenarioCheck = z.discriminatedUnion('kind', [
 	profitAndLossSchema.extend({
 		kind: z.literal('profit_and_loss'),
+		label,
 		metric: z.enum(['revenue', 'expenses', 'netProfit']),
 		expected: amount,
 		basis: basisSchema.optional(),
 	}).strict().refine(({ from, to }) => from <= to, 'Use an end date on or after the start date.'),
 	balanceSheetSchema.extend({
 		kind: z.literal('balance_sheet'),
+		label,
 		metric: z.enum(['assets', 'liabilities', 'equity', 'retainedEarnings', 'currentYearEarnings']),
 		expected: amount,
 		basis: basisSchema.optional(),
 	}).strict(),
 	getJournalEntrySchema.extend({
 		kind: z.literal('journal_entry'),
-		expected: z.strictObject({ postingDate: z.iso.date(), lines: z.array(line).min(2).max(200) }),
+		label,
+		expected: z.strictObject({ postingDate: date, lines: z.array(line).min(2).max(200) }),
 	}).strict(),
+	// The signed net amount of the lines of one account in a date range. Debits are positive.
+	z.strictObject({
+		kind: z.literal('account_activity'), label, accountId, from: date, to: date, expected: amount,
+	}).refine(({ from, to }) => from <= to, 'Use an end date on or after the start date.'),
+	// The signed balance of one account from the first entry through a date.
+	z.strictObject({ kind: z.literal('account_balance'), label, accountId, asOf: date, expected: amount }),
+	// Each statement row of an account that matches goes to one of the allowed accounts.
+	z.strictObject({
+		kind: z.literal('statement_rule'),
+		label,
+		/** The Ledger account of the statement. */
+		accountId,
+		match: z.strictObject({
+			/** A row matches when its description has one of these, in any case. */
+			descriptionIncludes: z.array(z.string().trim().min(1).max(200)).min(1).max(20),
+			/** The bank dates of the rows, inclusive. */
+			from: date.optional(),
+			to: date.optional(),
+		}).refine(({ from, to }) => !from || !to || from <= to, 'Use an end date on or after the start date.'),
+		/** The accounts that the other side of a matching row can have, after each reclass. */
+		allowedAccountIds: z.array(accountId).min(1).max(50),
+		/** The check fails with fewer matching rows, so a rule that matches nothing does not pass in silence. */
+		minRows: z.number().int().min(0).max(1_000_000).optional(),
+	}),
 ])
+type ScenarioCheck = z.infer<typeof scenarioCheck>
+export type StatementRule = Extract<ScenarioCheck, { kind: 'statement_rule' }>
 
-const checks = z.array(scenarioCheck).min(1).max(20)
+const checks = z.array(scenarioCheck).min(1).max(50)
+const tags = z.array(z.string().trim().min(1).max(40)).max(10)
 export const upsertAccountingScenarioSchema = z.strictObject({
 	id: scenarioId,
 	title: z.string().trim().min(1).max(160),
+	/** The treatment in plain language. */
+	rule: longText.optional(),
+	/** Why the treatment is right. */
+	rationale: longText.optional(),
+	/** The person who approved the rule, and the date. The grant that saves the revision is recorded apart. */
+	confirmedBy: z.string().trim().min(1).max(200).optional(),
+	confirmedOn: date.optional(),
+	/** Short labels. The scenarios page groups by the first one. */
+	tags: tags.optional(),
 	checks,
 	expectedRevision: z.number().int().min(0).safe().default(0),
-})
+}).refine(({ confirmedBy, confirmedOn }) => (confirmedBy === undefined) === (confirmedOn === undefined),
+	'Give confirmedBy with confirmedOn.')
 export const runAccountingScenarioSchema = z.strictObject({ id: scenarioId })
+export const runAccountingScenariosSchema = z.strictObject({})
 export const listAccountingScenariosSchema = z.strictObject({
 	after: scenarioId.optional(),
 	limit: z.number().int().min(1).max(50).default(20),
@@ -50,47 +104,85 @@ export const listAccountingScenariosSchema = z.strictObject({
 type StoredScenario = {
 	id: string
 	title: string
+	rule: string | null
+	rationale: string | null
+	confirmedBy: string | null
+	confirmedOn: string | null
+	tags: string
 	checks: string
 	revision: number
 	updatedAt: string
 	updatedBy: string
 }
 
-const fields = 'id, title, checks, revision, updated_at AS updatedAt, updated_by AS updatedBy'
+const fields = `id, title, rule, rationale, confirmed_by AS confirmedBy, confirmed_on AS confirmedOn, tags, checks,
+	revision, updated_at AS updatedAt, updated_by AS updatedBy`
 const maySave = `EXISTS (
 	SELECT 1 FROM access_grants WHERE id = ? AND revoked_at IS NULL AND role IN ('accountant', 'owner')
 )`
 
-function definition({ checks: data, ...row }: StoredScenario) {
-	return { ...row, checks: checks.parse(JSON.parse(data)) }
+function definition({ checks: data, tags: labels, rule, rationale, confirmedBy, confirmedOn, ...row }: StoredScenario) {
+	return {
+		...row,
+		...(rule === null ? {} : { rule }),
+		...(rationale === null ? {} : { rationale }),
+		...(confirmedBy === null ? {} : { confirmedBy }),
+		...(confirmedOn === null ? {} : { confirmedOn }),
+		tags: tags.parse(JSON.parse(labels)),
+		checks: checks.parse(JSON.parse(data)),
+	}
 }
+export type Scenario = ReturnType<typeof definition>
 
 function getScenario(db: D1Database, id: string) {
 	return db.prepare(`SELECT ${fields} FROM accounting_scenarios WHERE id = ?`).bind(id).first<StoredScenario>()
 }
 
-export async function upsertAccountingScenario(
-	db: D1Database, { id, title, checks: assertions, expectedRevision }: z.infer<typeof upsertAccountingScenarioSchema>,
-) {
-	const data = JSON.stringify(assertions)
+/** Each account that a check of the new kinds names is in the chart, so a mistyped ID does not pass in silence. */
+async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
+	const ids = [...new Set(assertions.flatMap((check) => {
+		if (check.kind === 'account_activity' || check.kind === 'account_balance') return [check.accountId]
+		return check.kind === 'statement_rule' ? [check.accountId, ...check.allowedAccountIds] : []
+	}))]
+	if (!ids.length) return
+	const { results } = await db.prepare('SELECT id FROM accounts WHERE id IN (SELECT value FROM json_each(?))')
+		.bind(JSON.stringify(ids)).all<{ id: string }>()
+	const known = new Set(results.map(({ id }) => id))
+	const missing = ids.filter((id) => !known.has(id))
+	if (missing.length) {
+		throw new LedgerError(`The chart of accounts has no account ${missing.join(', ')}. Use the account IDs of get_books_config.`)
+	}
+}
+
+export async function upsertAccountingScenario(db: D1Database, input: z.infer<typeof upsertAccountingScenarioSchema>) {
+	const { id, title, expectedRevision } = input
+	await checkAccounts(db, input.checks)
+	const data = JSON.stringify(input.checks)
+	// The words of the rule, in the order of their columns.
+	const words = [input.rule ?? null, input.rationale ?? null, input.confirmedBy ?? null, input.confirmedOn ?? null, JSON.stringify(input.tags ?? [])]
 	const actor = currentActor().id
 	const now = new Date().toISOString()
 	const change = expectedRevision === 0
 		? db.prepare(`
-			INSERT INTO accounting_scenarios (id, title, checks, revision, updated_at, updated_by)
-			SELECT ?, ?, ?, 1, ?, ? WHERE ${maySave}
-			ON CONFLICT(id) DO NOTHING RETURNING ${fields}
-		`).bind(id, title, data, now, actor, actor)
-		: db.prepare(`
-			UPDATE accounting_scenarios SET title = ?, checks = ?, revision = revision + 1, updated_at = ?, updated_by = ?
-			WHERE id = ? AND revision = ? AND (title != ? OR checks != ?) AND ${maySave}
+			INSERT INTO accounting_scenarios (id, title, checks, rule, rationale, confirmed_by, confirmed_on, tags, revision, updated_at, updated_by)
+			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10
+			WHERE ${maySave.replace('?', '?10')} AND NOT EXISTS (SELECT 1 FROM accounting_scenarios WHERE id = ?1)
 			RETURNING ${fields}
-		`).bind(title, data, now, actor, id, expectedRevision, title, data, actor)
+		`).bind(id, title, data, ...words, now, actor)
+		: db.prepare(`
+			UPDATE accounting_scenarios SET title = ?2, checks = ?3, rule = ?4, rationale = ?5, confirmed_by = ?6, confirmed_on = ?7,
+				tags = ?8, revision = revision + 1, updated_at = ?9, updated_by = ?10
+			WHERE id = ?1 AND revision = ?11 AND ${maySave.replace('?', '?10')}
+				AND json_array(title, checks, rule, rationale, confirmed_by, confirmed_on, tags) != json_array(?2, ?3, ?4, ?5, ?6, ?7, ?8)
+			RETURNING ${fields}
+		`).bind(id, title, data, ...words, now, actor, expectedRevision)
 	const saved = await change.first<StoredScenario>()
 	if (saved) return definition(saved)
 
+	// A save with the definition that the Books hold changes nothing and returns it.
 	const existing = await getScenario(db, id)
-	if (existing?.title === title && existing.checks === data) return definition(existing)
+	if (existing && JSON.stringify([existing.title, existing.checks, existing.rule, existing.rationale, existing.confirmedBy, existing.confirmedOn, existing.tags])
+		=== JSON.stringify([title, data, ...words])) return definition(existing)
 	throw new LedgerError('The scenario or its access changed. Read its current revision before saving.', 409)
 }
 
@@ -98,38 +190,280 @@ export async function listAccountingScenarios(
 	db: D1Database, { after, limit }: z.infer<typeof listAccountingScenariosSchema>,
 ) {
 	const { results } = await db.prepare(`
-		SELECT id, title, revision, updated_at AS updatedAt
+		SELECT id, title, tags, revision, updated_at AS updatedAt
 		FROM accounting_scenarios WHERE id > ? ORDER BY id LIMIT ?
-	`).bind(after ?? '', limit + 1).all<Omit<StoredScenario, 'checks' | 'updatedBy'>>()
-	const scenarios = results.slice(0, limit)
+	`).bind(after ?? '', limit + 1).all<Pick<StoredScenario, 'id' | 'title' | 'tags' | 'revision' | 'updatedAt'>>()
+	const scenarios = results.slice(0, limit).map((row) => ({ ...row, tags: tags.parse(JSON.parse(row.tags)) }))
 	return { scenarios, nextAfter: results.length > limit ? scenarios.at(-1)?.id : null }
 }
 
-async function readActual(db: D1Database, check: z.infer<typeof scenarioCheck>) {
+/** The signed net amount of the posted lines of an account from `from` (or the first entry) through `to`. */
+async function accountNet(db: D1Database, account: string, from: string | null, to: string) {
+	// SQLite sums the millions and the rest apart, so the sum cannot overflow.
+	const row = await db.prepare(`
+		SELECT CAST(COALESCE(SUM(line.amount / 1000000), 0) AS TEXT) AS high, CAST(COALESCE(SUM(line.amount % 1000000), 0) AS TEXT) AS low
+		FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
+		WHERE line.account_id = ?1 AND entry.posted = 1 AND (?2 IS NULL OR entry.posting_date >= ?2) AND entry.posting_date <= ?3
+	`).bind(account, from, to).first<{ high: string; low: string }>()
+	return (BigInt(row?.high ?? 0) * 1_000_000n + BigInt(row?.low ?? 0)).toString()
+}
+
+/** A statement row that breaks a rule, with the accounts that hold its other side after each reclass. */
+export type RuleViolation = {
+	bankDate: string
+	description: string
+	amount: string
+	entryId: string
+	sequence: number
+	counterparts: { accountId: string; amount: string }[]
+}
+/** The most rows that a result lists. `violations` counts each one. */
+const violationLimit = 50
+
+/** A lower-case copy with the rule of SQLite, which changes only A to Z, so the importer and the check agree. */
+const lower = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+
+/** Whether a statement row with this bank date and description is a row of the rule. */
+export function ruleCovers({ match }: StatementRule, row: { bankDate: string; description: string }) {
+	if ((match.from && row.bankDate < match.from) || (match.to && row.bankDate > match.to)) return false
+	const description = lower(row.description)
+	return match.descriptionIncludes.some((part) => description.includes(lower(part)))
+}
+
+/**
+ * The statement rows of the rule and the ones that break it. A row counts
+ * while its entry stands: a row that a later row replaced, a row recorded as
+ * a duplicate, and a row whose entry is reversed are out. The other side of a
+ * row is each other line of its entry, plus the lines of each entry that
+ * names that entry with the source `reclass`, and of the reversal of such an
+ * entry. A line that another statement row of the account links is the
+ * statement side of that row, so it is no part of the other side. Each
+ * account with a net amount must be in the allowed list.
+ */
+async function readStatementRule(db: D1Database, check: StatementRule) {
+	const row = await db.prepare(`
+		WITH RECURSIVE matched AS (
+			SELECT row.id, row.bank_date, row.description, row.amount, row.journal_entry_id, row.journal_line_id
+			FROM bank_import_rows AS row
+			WHERE row.account_id = ?1 AND (?2 IS NULL OR row.bank_date >= ?2) AND (?3 IS NULL OR row.bank_date <= ?3)
+				AND EXISTS (SELECT 1 FROM json_each(?4) AS part WHERE instr(lower(row.description), lower(part.value)) > 0)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
+					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)
+		),
+		chain(row_id, entry_id) AS (
+			SELECT id, journal_entry_id FROM matched
+			UNION
+			SELECT chain.row_id, reclass.id FROM chain JOIN journal_entries AS reclass
+				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
+			UNION
+			SELECT chain.row_id, reversal.id FROM chain JOIN journal_entries AS reversal
+				ON reversal.reverses_entry_id = chain.entry_id AND reversal.posted = 1
+		),
+		net AS (
+			SELECT chain.row_id, line.account_id, SUM(line.amount) AS amount
+			FROM chain JOIN matched ON matched.id = chain.row_id
+			JOIN journal_lines AS line ON line.entry_id = chain.entry_id
+			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = ?1)
+			GROUP BY chain.row_id, line.account_id HAVING SUM(line.amount) != 0
+		),
+		broken AS (SELECT DISTINCT row_id FROM net WHERE account_id NOT IN (SELECT value FROM json_each(?5)))
+		SELECT (SELECT COUNT(*) FROM matched) AS rows, (SELECT COUNT(*) FROM broken) AS violations,
+			(SELECT json_group_array(json(item)) FROM (
+				SELECT json_object('bankDate', matched.bank_date, 'description', matched.description, 'amount', matched.amount,
+					'entryId', matched.journal_entry_id,
+					'sequence', (SELECT sequence FROM journal_entries WHERE id = matched.journal_entry_id),
+					'counterparts', (SELECT json_group_array(json_object('accountId', account_id, 'amount', CAST(amount AS TEXT)))
+						FROM (SELECT account_id, amount FROM net WHERE net.row_id = matched.id ORDER BY account_id))) AS item
+				FROM matched WHERE matched.id IN (SELECT row_id FROM broken) ORDER BY matched.bank_date, matched.id LIMIT ${violationLimit}
+			)) AS violatingRows
+	`).bind(
+		check.accountId, check.match.from ?? null, check.match.to ?? null,
+		JSON.stringify(check.match.descriptionIncludes), JSON.stringify(check.allowedAccountIds),
+	).first<{ rows: number; violations: number; violatingRows: string }>()
+	if (!row) throw new Error('The statement rule query returned no data.')
+	return { rows: row.rows, violations: row.violations, violatingRows: JSON.parse(row.violatingRows) as RuleViolation[] }
+}
+
+/** The actual value of a check in the Books and whether it is the expected one. */
+async function readCheck(db: D1Database, check: ScenarioCheck) {
+	const compare = (expected: unknown, actual: unknown) => ({ actual, passed: JSON.stringify(expected) === JSON.stringify(actual) })
 	switch (check.kind) {
 		case 'profit_and_loss':
-			return (await getProfitAndLoss(db, check))[check.metric]
+			return compare(check.expected, (await getProfitAndLoss(db, check))[check.metric])
 		case 'balance_sheet':
-			return (await getBalanceSheet(db, check))[check.metric]
+			return compare(check.expected, (await getBalanceSheet(db, check))[check.metric])
 		case 'journal_entry': {
 			try {
 				const entry = await getJournalEntry(db, check.entryId)
-				return { postingDate: entry.postingDate, lines: entry.lines.map(({ accountId, amount }) => ({ accountId, amount })) }
+				return compare(check.expected, {
+					postingDate: entry.postingDate, lines: entry.lines.map(({ accountId, amount }) => ({ accountId, amount })),
+				})
 			} catch (error) {
-				if (error instanceof LedgerError && error.status === 404) return null
+				if (error instanceof LedgerError && error.status === 404) return compare(check.expected, null)
 				throw error
 			}
+		}
+		case 'account_activity':
+			return compare(check.expected, await accountNet(db, check.accountId, check.from, check.to))
+		case 'account_balance':
+			return compare(check.expected, await accountNet(db, check.accountId, null, check.asOf))
+		case 'statement_rule': {
+			const actual = await readStatementRule(db, check)
+			return { actual, passed: actual.violations === 0 && actual.rows >= (check.minRows ?? 0) }
 		}
 	}
 }
 
-export async function runAccountingScenario(db: D1Database, { id }: z.infer<typeof runAccountingScenarioSchema>) {
+async function evaluate(db: D1Database, scenario: Scenario) {
+	const results = await Promise.all(scenario.checks.map(async (check) => ({ check, ...await readCheck(db, check) })))
+	return { scenario, passed: results.every(({ passed }) => passed), results }
+}
+export type ScenarioRun = Awaited<ReturnType<typeof evaluate>>
+
+/** What started a recorded run: a scenario tool, a close, or a statement import. */
+export type RunStart = 'mcp' | 'close' | 'import'
+
+/**
+ * The statements that record runs for the grant of the request. With
+ * `closeId`, a run is recorded only when that close is in the Books, so the
+ * statements go in the batch of the close.
+ */
+export function recordRuns(db: D1Database, runs: ScenarioRun[], startedBy: RunStart, ranAt: string, closeId: string | null = null) {
+	const actor = currentActor().id
+	return runs.map(({ scenario, passed, results }) => db.prepare(`
+		INSERT INTO accounting_scenario_runs (scenario_id, revision, ran_at, ran_by, started_by, passed, results)
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE ?8 IS NULL OR EXISTS (SELECT 1 FROM period_closes WHERE id = ?8)
+	`).bind(
+		scenario.id, scenario.revision, ranAt, actor, startedBy, passed ? 1 : 0,
+		JSON.stringify(results.map(({ passed: checkPassed, actual }) => ({ passed: checkPassed, actual }))), closeId,
+	))
+}
+
+async function saveRuns(db: D1Database, runs: ScenarioRun[], startedBy: RunStart, ranAt: string) {
+	if (!runs.length) return
+	try {
+		await db.batch(recordRuns(db, runs, startedBy, ranAt))
+	} catch (error) {
+		if (error instanceof Error && error.message.includes('scenario_run_actor_invalid')) {
+			throw new LedgerError('Your access cannot record a scenario run.', 403)
+		}
+		throw error
+	}
+}
+
+/** Checks one scenario against the Books and records the run. */
+export async function runAccountingScenario(db: D1Database, { id }: z.infer<typeof runAccountingScenarioSchema>, startedBy: RunStart = 'mcp') {
 	const stored = await getScenario(db, id)
 	if (!stored) throw new LedgerError('Accounting scenario not found.', 404)
-	const scenario = definition(stored)
-	const results = await Promise.all(scenario.checks.map(async (check) => {
-		const actual = await readActual(db, check)
-		return { check, actual, passed: JSON.stringify(check.expected) === JSON.stringify(actual) }
-	}))
-	return { scenario, passed: results.every(({ passed }) => passed), results }
+	const run = await evaluate(db, definition(stored))
+	const ranAt = new Date().toISOString()
+	await saveRuns(db, [run], startedBy, ranAt)
+	return { ...run, ranAt }
+}
+
+/**
+ * Checks each custom scenario against the Books, in the order of the IDs, and
+ * writes nothing. With `ids`, only those scenarios. The scenarios page and
+ * the review of a close read it.
+ */
+export async function checkAccountingScenarios(db: D1Database, ids?: string[]) {
+	const { results } = ids
+		? await db.prepare(`SELECT ${fields} FROM accounting_scenarios WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`)
+			.bind(JSON.stringify(ids)).all<StoredScenario>()
+		: await db.prepare(`SELECT ${fields} FROM accounting_scenarios ORDER BY id`).all<StoredScenario>()
+	const runs: ScenarioRun[] = []
+	// One scenario at a time, so the Books with many scenarios do not open each query at once.
+	for (const stored of results) runs.push(await evaluate(db, definition(stored)))
+	return runs
+}
+
+/** A short account of runs: each scenario with its result and the checks that failed. */
+export function summarizeRuns(runs: ScenarioRun[], ranAt: string) {
+	return {
+		ranAt,
+		scenarioCount: runs.length,
+		passedCount: runs.filter(({ passed }) => passed).length,
+		failedScenarioIds: runs.filter(({ passed }) => !passed).map(({ scenario }) => scenario.id),
+		scenarios: runs.map(({ scenario, passed, results }) => ({
+			id: scenario.id,
+			title: scenario.title,
+			revision: scenario.revision,
+			passed,
+			failedChecks: results.flatMap(({ check, actual, passed: checkPassed }, index) => checkPassed ? [] : [{
+				index, kind: check.kind, ...(check.label ? { label: check.label } : {}),
+				...('expected' in check ? { expected: check.expected } : {}), actual,
+			}]),
+		})),
+	}
+}
+
+/** Checks each custom scenario against the Books and records each run. */
+export async function runAccountingScenarios(db: D1Database, startedBy: RunStart = 'mcp', ids?: string[]) {
+	const runs = await checkAccountingScenarios(db, ids)
+	const ranAt = new Date().toISOString()
+	await saveRuns(db, runs, startedBy, ranAt)
+	return summarizeRuns(runs, ranAt)
+}
+
+/** The statement rules of the scenarios for one statement account, for the importer. */
+export async function statementRules(db: D1Database, account: string) {
+	const { results } = await db.prepare(`
+		SELECT id, title, checks FROM accounting_scenarios WHERE instr(checks, '"statement_rule"') > 0 ORDER BY id
+	`).all<Pick<StoredScenario, 'id' | 'title' | 'checks'>>()
+	return results.flatMap(({ id, title, checks: data }) => checks.parse(JSON.parse(data))
+		.filter((check): check is StatementRule => check.kind === 'statement_rule' && check.accountId === account)
+		.map((check) => ({ scenarioId: id, title, check })))
+}
+
+/** The parts of a definition that a revision can change, in the order that the page names them. */
+const definitionParts = ['title', 'rule', 'rationale', 'confirmedBy', 'confirmedOn', 'tags', 'checks'] as const
+
+/**
+ * The revisions of a scenario, latest first, each with the parts that it
+ * changed, and its latest recorded runs. A scenario saved before the revision
+ * table has its revisions from the migration on.
+ */
+export async function readScenarioHistory(db: D1Database, id: string) {
+	const [revisions, runs] = await db.batch<Record<string, unknown>>([
+		db.prepare(`
+			SELECT revision.revision, revision.definition, revision.saved_at AS savedAt,
+				(SELECT name FROM access_grants WHERE id = revision.saved_by) AS savedBy
+			FROM accounting_scenario_revisions AS revision WHERE revision.scenario_id = ? ORDER BY revision.revision DESC LIMIT 101
+		`).bind(id),
+		db.prepare(`
+			SELECT run.revision, run.ran_at AS ranAt, run.started_by AS startedBy, run.passed,
+				(SELECT name FROM access_grants WHERE id = run.ran_by) AS ranBy,
+				(SELECT COUNT(*) FROM json_each(run.results) WHERE json_extract(value, '$.passed') = 0) AS failedChecks
+			FROM accounting_scenario_runs AS run WHERE run.scenario_id = ? ORDER BY run.id DESC LIMIT 20
+		`).bind(id),
+	])
+	const rows = revisions!.results as { revision: number; definition: string; savedAt: string; savedBy: string | null }[]
+	const parts = (row: { definition: string }) => JSON.parse(row.definition) as Record<string, unknown>
+	return {
+		revisions: rows.slice(0, 100).map((row, index) => {
+			const earlier = rows[index + 1]
+			const [now, before] = [parts(row), earlier ? parts(earlier) : null]
+			return {
+				revision: row.revision,
+				savedAt: row.savedAt,
+				savedBy: row.savedBy ?? 'Unknown access',
+				// The first revision that the table holds has no revision to compare with.
+				changed: before && earlier.revision === row.revision - 1
+					? definitionParts.filter((part) => JSON.stringify(now[part] ?? null) !== JSON.stringify(before[part] ?? null))
+					: null,
+			}
+		}),
+		runs: (runs!.results as { revision: number; ranAt: string; startedBy: RunStart; passed: number; ranBy: string | null; failedChecks: number }[])
+			.map((run) => ({ ...run, passed: run.passed === 1, ranBy: run.ranBy ?? 'Unknown access' })),
+	}
+}
+
+/** The name of each grant that saved one of the scenarios. */
+export async function scenarioGrantNames(db: D1Database) {
+	const { results } = await db.prepare(`
+		SELECT id, name FROM access_grants WHERE id IN (SELECT updated_by FROM accounting_scenarios)
+	`).all<{ id: string; name: string }>()
+	return new Map(results.map(({ id, name }) => [id, name]))
 }

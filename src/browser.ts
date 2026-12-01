@@ -95,7 +95,7 @@ const sourceLabel = (table: string) => `CASE
 	WHEN ${table}.source_type IN ('invoice', 'invoice_payment', 'invoice_credit', 'invoice_write_off')
 		THEN (SELECT number FROM invoices WHERE id = ${table}.source_id)
 	WHEN ${table}.source_type IN ('bill', 'bill_payment') THEN (SELECT number FROM bills WHERE id = ${table}.source_id)
-	WHEN ${table}.source_type = 'reversal'
+	WHEN ${table}.source_type IN ('reversal', 'reclass')
 		THEN (SELECT CAST(sequence AS TEXT) FROM journal_entries WHERE id = ${table}.source_id)
 	WHEN ${table}.source_type = 'customer_credit' THEN (SELECT name FROM contacts WHERE id = ${table}.source_id)
 END`
@@ -105,6 +105,7 @@ function documentOf(type: string | null, id: string | null, label: string | null
 	if (['invoice', 'invoice_payment', 'invoice_credit', 'invoice_write_off'].includes(type)) return { kind: 'invoice', id, label }
 	if (type === 'bill' || type === 'bill_payment') return { kind: 'bill', id, label }
 	if (type === 'reversal') return { kind: 'entry', id, label }
+	if (type === 'reclass') return { kind: 'reclass', id, label }
 	if (type === 'customer_credit') return { kind: 'contact', id, label }
 	if (type === 'bank_csv') return { kind: 'bank', id, label: null }
 	return { kind: 'other', id, type, label: null }
@@ -398,6 +399,7 @@ export async function readEntry(db: D1Database, entryId: string): Promise<EntryD
 		contactName: (contact!.results[0]?.name as string | undefined) ?? null,
 		reversesEntryId: entry.reversesEntryId,
 		reversedByEntryId: entry.reversedByEntryId,
+		reclassedBy: entry.reclassedBy,
 		postedBy: { id: entry.postedBy.id, name: entry.postedBy.name ?? 'Unknown access' },
 		document: entryDocument(labelOf.get('entry') ?? null, lines.map((line) => line.document)),
 		lines,

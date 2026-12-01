@@ -111,8 +111,10 @@ import {
 import {
 	listAccountingScenarios, listAccountingScenariosSchema,
 	runAccountingScenario, runAccountingScenarioSchema,
+	runAccountingScenarios, runAccountingScenariosSchema,
 	upsertAccountingScenario, upsertAccountingScenarioSchema,
 } from './scenarios'
+import { readScenarioPage, renderScenarioMarkdown, renderScenarioPage, scenarioPageQuery } from './scenario-page'
 import { sealJournal, sealJournalSchema, verifyJournal, verifyJournalSchema } from './seal'
 import {
 	browserSettingsSchema,
@@ -152,6 +154,7 @@ const agentInstructions = [
 	'Correct a posted entry with reverse_journal_entry. No tool deletes a posted entry or edits its accounts, amounts, dates, or sources. recode_journal_entry changes its coding and records each change.',
 	'No entry posts on or before the closed-through date. Post a late event in the open period with its event date.',
 	'Before a close, reconcile each account marked reconcile through the period end with record_statement_balance and reconcile_account.',
+	'The custom scenarios hold the treatments that the owner confirmed. Run run_accounting_scenarios after each import and before each close, and change no expectation without the approval of the owner.',
 	'The Worker serves the full agent skill at /skill.md.',
 	`This deployment runs version ${VERSION}. get_books_config returns it with the address of the latest published release; when a later release exists, tell the owner of the Books.`,
 ].join(' ')
@@ -439,7 +442,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
 	}))
 	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change), and reportBasis (accrual or cash: the basis the owner files taxes on, which agents pass to reports). Account classes are fixed after posting. Set reconcile on a bank or card account to require a current reconciliation before each close; an account that leaves out reconcile keeps its value. Give each account its section for the classified Balance Sheet, the multi-step P&L, and the statement of cash flows: an Asset is cash, current, or noncurrent; a Liability is current or noncurrent; a Revenue account is operating or other; an Expense account is cost_of_sales, operating, or other. cashFlow overrides the activity of an account in the statement of cash flows, such as operating for accumulated depreciation.', configureBooksSchema, (args) => configureBooks(db, args))
-	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive. A line on the receivable, payable, or customer credit account of the Books needs the role accountant: use the tools of the Invoice or the Bill.', postJournalEntrySchema, (args) => {
+	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive. A line on the receivable, payable, or customer credit account of the Books needs the role accountant: use the tools of the Invoice or the Bill. To move an amount of a posted entry to another account, post an entry between the two accounts with the source { type: reclass, id: the ID of that entry }, dated on or after that entry.', postJournalEntrySchema, (args) => {
 		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
 		const sources = [args.source, ...args.lines.map((line) => line.source)]
 		if (sources.some((source) => source && balanceSources.includes(source.type)) && !hasRole(actor, 'accountant')) {
@@ -451,7 +454,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('accountant', 'review_journal_entries', 'Record your review of posted Journal Entries: you checked the accounts, the amounts, the dates, and the support of each one. A review is permanent. The grant that posted an entry does not review it. With the dualControl setting of the Books, a close checks that each manual entry of the period has a review: get_close_status with periodEnd lists the entries that wait in the manual_entries_reviewed check.', reviewJournalEntriesSchema, (args) => reviewJournalEntries(db, args))
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
-	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
+	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it. reversedByEntryId names its reversal, and reclassedBy lists the entries with the source reclass that move its amounts to another account.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
 	tool('viewer', 'get_profit_and_loss', 'Read the P&L for an inclusive date range, on the accrual basis (the default) or with basis cash. The plain report and each period of compareWith also give the steps from the section of each account: operatingRevenue, costOfSales, grossProfit, operatingExpenses, operatingIncome, otherIncome, otherExpenses. Pass the reportBasis of get_books_config unless the user asks for the other basis. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. With groupBy dimension or compareWith, each account lists its column amounts in amounts, in the order of columns. With groupBy contact, each row in contacts lists the accounts of that Contact. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines. A cash-basis report has no ledgerFilter.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
 	tool('viewer', 'get_balance_sheet', 'Read the Balance Sheet through the given date, on the accrual basis (the default) or with basis cash. Pass the reportBasis of get_books_config unless the user asks for the other basis. On the cash basis, Invoices, Bills, and customer credits leave no receivable, payable, or customer credit balance, and the tax and asset lines of a document count as it is paid. Equity shows retained earnings and the earnings of the fiscal year. The section of each account gives cash, currentAssets, noncurrentAssets, currentLiabilities, and noncurrentLiabilities. Optional: compareWith for a column per earlier or later date, and difference.', balanceSheetReportSchema, (args) => getBalanceSheetReport(db, args))
 	tool('viewer', 'get_cash_flow', 'Read the statement of cash flows of an inclusive date range by the indirect method, on the accrual basis: the net profit, the change of each account that is not cash in its activity (operating, investing, or financing), the net change in cash, and the cash at the start and the end. A positive amount provides cash. It needs at least one account with the section cash. Each account shows its net change, so read get_account_ledger for the gross amounts of an investing or financing account.', cashFlowSchema, (args) => getCashFlow(db, args))
@@ -511,18 +514,19 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
 	tool('bookkeeper', 'void_bill', 'Void an approved Bill with no payments. Posts the reversal of its approval entry on postingDate.', voidBillSchema, (args) => voidBill(db, args))
 	tool('bookkeeper', 'record_bill_payment', 'Record a payment of a Bill from an Asset account. A lower amount is a partial payment.', recordBillPaymentSchema, (args) => recordBillPayment(db, args))
-	tool('accountant', 'upsert_accounting_scenario', 'Save the expected results for a private accounting scenario. Use expectedRevision 0 for a new ID and the current revision to update a scenario.', upsertAccountingScenarioSchema, (args) => upsertAccountingScenario(db, args))
+	tool('accountant', 'upsert_accounting_scenario', 'Save a custom scenario: a treatment that the owner confirmed, with the checks that prove it against these Books. Give the rule and the rationale in plain language, confirmedBy and confirmedOn from the answer of the owner, and tags (the scenarios page groups by the first). Each check takes a label and one kind. statement_rule is the guardrail for a classification: each statement row of accountId whose description has one of match.descriptionIncludes, in any case and within the optional bank dates match.from and match.to, must have its other side in allowedAccountIds after each reclass, and at least minRows rows must match. account_activity checks the signed net amount of the lines of an account from from through to, and account_balance its signed balance at asOf, with debits positive. profit_and_loss and balance_sheet check one report total. journal_entry pins the date and lines of one entry. A scenario holds 1 to 50 checks. Use expectedRevision 0 for a new ID and the current revision to update a scenario. Each revision is kept.', upsertAccountingScenarioSchema, (args) => upsertAccountingScenario(db, args))
 	tool('viewer', 'list_accounting_scenarios', 'List custom scenarios saved in these Books. Use nextAfter as after to fetch more.', listAccountingScenariosSchema, (args) => listAccountingScenarios(db, args))
-	tool('viewer', 'run_accounting_scenario', 'Check a saved private scenario against the current Books. Read each expected and actual result. This tool writes nothing.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args))
-	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
+	tool('viewer', 'run_accounting_scenario', 'Check a saved custom scenario against the current Books. Read each expected and actual result. A failed statement_rule lists the statement rows that break it, at most 50, with the accounts that hold their other side. The run is recorded with your grant. It changes nothing else.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args), false)
+	tool('viewer', 'run_accounting_scenarios', 'Check each custom scenario against the current Books and read a summary: how many pass, the IDs of the scenarios that fail, and each failed check with its expected and actual values. Run it after each statement import and before each close. Each run is recorded with your grant. It changes nothing else. The same results are on the page /ledger/scenarios for a person.', runAccountingScenariosSchema, () => runAccountingScenarios(db), false)
+	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. A preview row that a statement rule of a custom scenario covers lists it in scenarioRules with its allowedAccountIds. A selected row that posts to another account is refused with the scenario ID, unless the owner approves and the row sets acceptScenarioMismatch to that ID. After a post, scenarioRuns gives the result of each scenario with a rule for a posted row. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
 		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
 		}
 		return importBankCsv(db, args)
 	}, false)
 	tool('viewer', 'list_changes', 'List the change records of Contacts, Invoices, Bills, the Books settings and chart, and accounting scenarios, latest first. Each record names the grant, the time, the action, and the old and new values of the fields that changed. Filter by entityType, entityId, grantId, and an inclusive UTC date range. Use the returned cursor for the next page. Postings are in the Journal.', listChangesSchema, (args) => listChanges(db, args))
-	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing.', closeStatusSchema, (args) => getCloseStatus(db, args))
-	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true, with the reason in note. No close accepts a Journal that does not balance. With the dualControl setting, a close with failed checks needs an owner. Reconcile each account marked reconcile through periodEnd first.', closePeriodSchema, (args) => closePeriod(db, args))
+	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing. The scenarios_pass check runs each custom scenario and lists the ones that fail in scenarioIds.', closeStatusSchema, (args) => getCloseStatus(db, args))
+	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true, with the reason in note. No close accepts a Journal that does not balance. With the dualControl setting, a close with failed checks needs an owner. Reconcile each account marked reconcile through periodEnd first. A custom scenario that fails stops the close in the scenarios_pass check: the close record keeps the IDs of the failed scenarios, and each scenario keeps a run record of the close.', closePeriodSchema, (args) => closePeriod(db, args))
 	tool('accountant', 'reopen_period', 'Reopen the latest closed period with a reason. The close record stays for review.', reopenPeriodSchema, (args) => reopenPeriod(db, args))
 	tool('bookkeeper', 'seal_journal', 'Seal the entries posted after the latest seal: store a SHA-256 hash of them, chained to the seal before. A later change to a sealed entry that went around the Worker shows in verify_journal. Seal after each period close and before a year-end package. One call seals at most 20,000 entries: call again while unsealedEntries is above zero. Give the owner the hash of the seal to keep outside the Books.', sealJournalSchema, (args) => sealJournal(db, args))
 	tool('viewer', 'verify_journal', 'Compute each seal of the Journal again from the posted entries and compare it with the stored hash. verified is true when each sealed entry is as it was sealed. failures lists each seal that differs. Entries after the latest seal are not covered: unsealedEntries counts them. Compare latestSeal.hash with the copy that the owner keeps.', verifyJournalSchema, () => verifyJournal(db))
@@ -671,6 +675,30 @@ async function serveBearerExport(request: Request, url: URL, env: Env) {
 	return serveExport(env, url, actor, '/exports/')
 }
 
+/** The scenarios page and its Markdown file. The Worker renders them with no script. */
+const scenarioPaths = /^\/ledger\/scenarios(?:\.md)?$/
+
+/**
+ * The scenarios page, or its Markdown file: each custom scenario with the
+ * result of its checks at the time of the request. It writes nothing.
+ */
+async function serveScenarios(url: URL, env: Env) {
+	const model = await readScenarioPage(env.DB, scenarioPageQuery(url))
+	// A link to a scenario that the Books do not have.
+	const status = model.selected && !model.scenarioCount ? 404 : 200
+	if (url.pathname.endsWith('.md')) {
+		return new Response(renderScenarioMarkdown(model), {
+			status,
+			headers: {
+				...securityHeaders,
+				'Content-Type': 'text/markdown; charset=utf-8',
+				'Content-Disposition': `inline; filename="scenarios-${model.ranAt.slice(0, 10)}.md"`,
+			},
+		})
+	}
+	return html(renderScenarioPage(model), status)
+}
+
 /** The pages of the browser app. Each one opens the same app, which reads the path. */
 const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports)?\/?$/
 
@@ -749,6 +777,7 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 		return serveApi(url, env, session.actor)
 	}
 	if (!session) return html(renderLogin({ next: url.pathname + url.search }))
+	if (scenarioPaths.test(url.pathname)) return serveScenarios(url, env)
 	return appPage(url, env)
 }
 
@@ -757,7 +786,8 @@ function ledgerPage(next: string | null, url: URL) {
 	if (!next || !next.startsWith('/ledger')) return '/ledger'
 	try {
 		const target = new URL(next, url)
-		return target.origin === url.origin && appPaths.test(target.pathname) ? target.pathname + target.search : '/ledger'
+		return target.origin === url.origin && (appPaths.test(target.pathname) || scenarioPaths.test(target.pathname))
+			? target.pathname + target.search : '/ledger'
 	} catch {
 		return '/ledger'
 	}
@@ -774,7 +804,7 @@ export default {
 				if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)
 				return await env.ASSETS.fetch(request)
 			}
-			if (appPaths.test(url.pathname) || ['/ledger/login', '/ledger/logout'].includes(url.pathname)
+			if (appPaths.test(url.pathname) || scenarioPaths.test(url.pathname) || ['/ledger/login', '/ledger/logout'].includes(url.pathname)
 				|| url.pathname.startsWith('/ledger/api/')) {
 				return await serveBrowser(request, url, env)
 			}

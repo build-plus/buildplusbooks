@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { currentActor, hasRole } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, manualEntrySql, reportTotals } from './core'
 import { unreconciledAccounts } from './reconcile'
+import { checkAccountingScenarios, recordRuns } from './scenarios'
 
 /**
  * The close of a period of the Books. A close locks the Journal through its
@@ -24,7 +25,7 @@ export const reopenPeriodSchema = z.object({ periodEnd: date, reason: text })
 const checkSchema = z.object({
 	check: z.enum([
 		'journal_balances', 'draft_invoices', 'draft_bills', 'receivables_match_invoices', 'payables_match_bills',
-		'bank_accounts_reconciled', 'manual_entries_reviewed',
+		'bank_accounts_reconciled', 'manual_entries_reviewed', 'scenarios_pass',
 	]),
 	passed: z.boolean(),
 	/** The number of items that wait. */
@@ -35,6 +36,8 @@ const checkSchema = z.object({
 	accountIds: z.array(z.string()).optional(),
 	/** The entries that fail the check, at most 100. */
 	entryIds: z.array(z.string()).optional(),
+	/** The custom scenarios that fail the check. */
+	scenarioIds: z.array(z.string()).optional(),
 })
 const snapshotSchema = z.object({
 	currency: z.string(),
@@ -135,9 +138,11 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		unlinkedReceivables: string; unlinkedPayables: string; unreconciledAccounts: string
 	}>()
 	if (!counts) throw new Error('The close review query returned no data.')
-	const [sheet, period] = await Promise.all([
+	const [sheet, period, scenarioRuns] = await Promise.all([
 		reportTotals(db, null, periodEnd, false),
 		reportTotals(db, periodStart, periodEnd, true),
+		// Each custom scenario of the Books: the rules that the owner confirmed. It passes with no scenario.
+		checkAccountingScenarios(db),
 	])
 	const { asset, liability, equity, revenue, expense } = sheet.totals
 	const difference = asset + liability + equity + revenue + expense
@@ -180,6 +185,11 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 			entryIds: unreviewed.entryIds,
 		})
 	}
+	const failedScenarios = scenarioRuns.filter(({ passed }) => !passed).map(({ scenario }) => scenario.id)
+	checks.push({
+		check: 'scenarios_pass', passed: failedScenarios.length === 0, count: failedScenarios.length, amount: '0',
+		scenarioIds: failedScenarios,
+	})
 	const snapshot: z.infer<typeof snapshotSchema> = {
 		currency: sheet.currency,
 		periodStart,
@@ -193,7 +203,7 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		expenses: period.totals.expense.toString(),
 		netProfit: (-period.totals.revenue - period.totals.expense).toString(),
 	}
-	return { checks, snapshot, unreconciledAccounts: counts.unreconciledAccounts, dualControl: Boolean(counts.dualControl) }
+	return { checks, snapshot, scenarioRuns, unreconciledAccounts: counts.unreconciledAccounts, dualControl: Boolean(counts.dualControl) }
 }
 
 /** The current day in the time zone of the Books. */
@@ -226,7 +236,7 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
 		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
 	}
 	// The state of the bank accounts is for the close insert, not for the reader.
-	const { unreconciledAccounts: _state, dualControl: _dual, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough)
+	const { unreconciledAccounts: _state, dualControl: _dual, scenarioRuns: _runs, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough)
 	return {
 		...status,
 		review: {
@@ -241,8 +251,9 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
  * Closes the Books through `periodEnd`. The period end is after the current
  * closed-through date and before the current UTC day. A failed check stops
  * the close unless the caller accepts it. The record keeps the result of each
- * check and the totals at the close. A second call for the closed-through
- * date returns its record.
+ * check and the totals at the close, and each custom scenario keeps a run
+ * record of the close. A second call for the closed-through date returns its
+ * record.
  */
 export async function closePeriod(db: D1Database, input: z.infer<typeof closePeriodSchema>) {
 	const { periodEnd } = input
@@ -258,7 +269,7 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 	const { day, timeZone } = await today(db)
 	if (periodEnd >= day) throw notEnded(periodEnd, timeZone)
 
-	const { checks, snapshot, unreconciledAccounts: reconciliationState, dualControl } = await reviewPeriod(db, periodEnd, closedThrough)
+	const { checks, snapshot, scenarioRuns, unreconciledAccounts: reconciliationState, dualControl } = await reviewPeriod(db, periodEnd, closedThrough)
 	const failed = checks.filter(({ passed }) => !passed).map(({ check }) => check)
 	if (failed.length && !input.acceptFailedChecks) {
 		throw new LedgerError(
@@ -279,18 +290,21 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 		}
 	}
 	const id = crypto.randomUUID()
+	const closedAt = new Date().toISOString()
 	try {
-		const result = await db.prepare(`
+		const [result] = await db.batch([db.prepare(`
 			INSERT INTO period_closes (id, period_end, closed_at, note, checks, snapshot, closed_by)
 			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?8
 			WHERE (SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?2) = ?7
 				-- A reconciliation, a reopen, a statement balance, or a statement row can change the bank check after the review.
 				AND (${unreconciledAccounts('?2')}) IS ?9
 		`).bind(
-			id, periodEnd, new Date().toISOString(), input.note ?? null,
+			id, periodEnd, closedAt, input.note ?? null,
 			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id, reconciliationState,
-		).run()
-		if (!result.meta.changes) {
+		),
+		// The run of each scenario at the close, recorded only with the close.
+		...recordRuns(db, scenarioRuns, 'close', closedAt, id)])
+		if (!result!.meta.changes) {
 			throw new LedgerError('A Journal Entry, a statement row, or a reconciliation changed during the close. Run the close again.', 409)
 		}
 	} catch (error) {

@@ -108,6 +108,8 @@ export function documentLabel(document: DocumentRef | null) {
 			return `Bill ${document.label ?? ''}`.trim()
 		case 'entry':
 			return document.label ? `Reversal of #${document.label}` : 'Reversal'
+		case 'reclass':
+			return document.label ? `Reclass of #${document.label}` : 'Reclass'
 		case 'contact':
 			return document.label ? `Credit of ${document.label}` : 'Customer credit'
 		case 'bank':
@@ -123,7 +125,7 @@ export function documentHref(document: DocumentRef | null) {
 	if (document.kind === 'invoice') return `/invoices/${encodeURIComponent(document.id)}`
 	if (document.kind === 'bill') return `/payables/${encodeURIComponent(document.id)}`
 	if (document.kind === 'contact') return `/contacts/${encodeURIComponent(document.id)}`
-	if (document.kind === 'entry') return `/?${new URLSearchParams({ period: 'all', entry: document.id })}`
+	if (document.kind === 'entry' || document.kind === 'reclass') return `/?${new URLSearchParams({ period: 'all', entry: document.id })}`
 	return null
 }
 

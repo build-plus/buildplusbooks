@@ -106,7 +106,9 @@ revision triggers refuse a save over a later revision, so the old values in the
 record are the values the save replaced. configure_books has no revision. Its
 change record compares the settings with those the Worker read and stops the
 batch when they differ. Triggers on accounting_scenarios write their records
-in the database.
+in the database. They also write each revision of a scenario with its full
+definition, and the database keeps each recorded run of a scenario with its
+grant. A revision and a run have no update and no delete.
 
 A change record is permanent. The database refuses its update and its delete,
 and refuses a record whose grant has no access or a lower role: a bookkeeper

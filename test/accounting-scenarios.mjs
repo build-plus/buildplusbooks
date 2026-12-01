@@ -26,6 +26,7 @@ const sourceTypes = {
 	invoice_line: 'Invoice Line',
 	invoice_payment: 'Payment for Invoice',
 	invoice_write_off: 'Write-off of Invoice',
+	reclass: 'Reclass',
 	reversal: 'Reversal',
 }
 
@@ -70,6 +71,28 @@ const checkNames = {
 	receivables_match_invoices: 'the receivable lines with no Invoice net to zero',
 	payables_match_bills: 'the payable lines with no Bill net to zero',
 	bank_accounts_reconciled: 'each account marked to reconcile has a current reconciliation through the period end',
+	scenarios_pass: 'each custom scenario of the Books passes',
+}
+
+const scenarioCheckKinds = {
+	statement_rule: 'Statement rule',
+	account_activity: 'Account activity',
+	account_balance: 'Account balance',
+}
+
+/** What a check of the rulebook scenario expects, in words. */
+function expectedOf(check) {
+	if (check.kind !== 'statement_rule') return dollars(check.expected)
+	return 'Rows with ' + check.match.descriptionIncludes.map((part) => '"' + part + '"').join(' or ') + ' go to '
+		+ check.allowedAccountIds.join(', ') + ', and at least ' + check.minRows + ' rows match'
+}
+
+function rulebookRunRow({ step, result }) {
+	const [rule, activity, balance] = result.results
+	return [
+		step, 'Revision ' + result.scenario.revision, rule.actual.rows, rule.actual.violations, 'At least ' + rule.check.minRows,
+		dollars(activity.actual), dollars(balance.actual), result.passed ? 'Pass' : 'Fail',
+	]
 }
 
 const findings = (items) => items.map(({ code }) => code.replaceAll('_', ' ')).join(', ') || 'None'
@@ -102,7 +125,10 @@ const side = (amount) => amount === '0' ? '' : dollars(amount)
 
 const code = (text) => '`' + text.replaceAll('|', '\\|') + '`'
 
-export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation }) {
+export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation, rulebook }) {
+	const ruleScenario = rulebook.runs[0].result.scenario
+	const rulebookReferences = new Map(rulebook.references)
+	const failedAtClose = rulebook.close.checks.find(({ check }) => check === 'scenarios_pass')
 	const january = balanceSheets.find(({ asOf }) => asOf === '2026-01-31')
 	const balanceRows = january.accounts.map(({ accountName, classification, amount }) => [
 		accountName, classification, dollars(amount),
@@ -225,6 +251,27 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		table(['Action', 'Response of the Worker'], reconciliation.refusals),
 		'The database keeps each statement balance and each reconciliation without the Worker.',
 		table(['Attempt', 'Statement', 'Response of the database'], reconciliation.guards.map(([action, sql, response]) => [action, code(sql), response])),
+		'## Keep a rule of the Books as a scenario',
+		'A custom scenario holds a treatment that the owner confirmed: the rule in plain language, who confirmed it and when, and the checks that prove it against the Journal. The scenarios above prove the Ledger code. A custom scenario proves one set of Books against its own records. This section uses a second set of Books, Rulebook Studio, so its entry numbers start at 1.',
+		table(['Field', 'Value'], [
+			['Scenario', code(ruleScenario.id)], ['Title', ruleScenario.title], ['Rule', ruleScenario.rule], ['Rationale', ruleScenario.rationale],
+			['Confirmed', ruleScenario.confirmedBy + ' on ' + ruleScenario.confirmedOn], ['Tags', ruleScenario.tags.join(', ')],
+		]),
+		table(['Check', 'Kind', 'Expected'], ruleScenario.checks.map((check) => [check.label, scenarioCheckKinds[check.kind], expectedOf(check)])),
+		'A statement rule reads each statement row of the account whose description has one of its texts, in any case. The other side of the row must be an allowed account. The rule also covers a row that is imported after the scenario is saved. The agent of the owner imports these rows of the checking statement:',
+		table(['Bank date', 'Description', 'Amount', 'Posted to'], rulebook.statementRows.map(([date, description, amount, accountId]) => [
+			date, description, dollars(amount), accountId,
+		])),
+		'To move an imported amount, the agent posts a corrective entry between the two accounts with the source `reclass` and the ID of the imported entry. The imported entry stays in place and lists the corrective entry in `reclassedBy`. The statement rule adds the lines of the corrective entry to the other side of the row.',
+		...rulebook.entries.map((action) => showEntry(action, rulebookReferences)),
+		'Each run below reads the Journal at a later step. Each run of a scenario tool, a close, or an import is recorded with its grant and its results. A read of the page in the browser records nothing.',
+		table(['Step', 'Scenario', 'Rows of the rule', 'Rows outside the rule', 'Rows needed', 'January guaranteed payments', 'Checking on January 31', 'Result'],
+			rulebook.runs.map(rulebookRunRow)),
+		'The import names the scenario for each row that a statement rule covers, and refuses a row that posts to another account unless the request names the scenario in `acceptScenarioMismatch`. A close runs each custom scenario in the check `scenarios_pass`. January closes with the failed scenario accepted, and the close record keeps the failed scenario: ' + failedAtClose.scenarioIds.map(code).join(', ') + '. The note of the close is "' + rulebook.close.note + '". February closes after the second reclass with each scenario passing.',
+		table(['Action', 'Response of the Worker'], rulebook.refusals),
+		'Each save of a scenario keeps its revision, and each recorded run stays. The database refuses a change to either without the Worker, and a reclass that names no posted entry.',
+		table(['Attempt', 'Statement', 'Response of the database'], rulebook.guards.map(([action, sql, response]) => [action, code(sql), response])),
+		'The page `/ledger/scenarios` shows each custom scenario with its rule, its confirmation, and the result of each check at the time of the request. It lists the rows that break a statement rule, prints as a document, and has a Markdown file at `/ledger/scenarios.md`. It shows this document only with `?bundled=1`.',
 		'## Back up the database',
 		'The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row. The test exports the database of the Worker, loads the file in an empty SQLite database, and compares the Journal, the Invoices, the Bills, the close records, the access records, and the statement rows. The triggers of the restored database refuse a change to a posted line.',
 		'## Change a posted record without the Worker',

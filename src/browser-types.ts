@@ -38,6 +38,8 @@ export type DocumentRef =
 	| { kind: 'invoice'; id: string; label: string | null }
 	| { kind: 'bill'; id: string; label: string | null }
 	| { kind: 'entry'; id: string; label: string | null }
+	/** The entry that a corrective entry moves an amount of. The label is its entry number. */
+	| { kind: 'reclass'; id: string; label: string | null }
 	| { kind: 'contact'; id: string; label: string | null }
 	| { kind: 'bank'; id: string; label: null }
 	| { kind: 'other'; id: string; type: string; label: null }
@@ -90,6 +92,8 @@ export type EntryDetail = {
 	contactName: string | null
 	reversesEntryId: string | null
 	reversedByEntryId: string | null
+	/** The corrective entries with the source reclass that move an amount of this entry to another account. */
+	reclassedBy: { id: string; sequence: number; postingDate: string }[]
 	postedBy: { id: string; name: string }
 	document: DocumentRef | null
 	lines: {

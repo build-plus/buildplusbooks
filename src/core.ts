@@ -322,6 +322,9 @@ export async function getBooksConfig(db: D1Database): Promise<BooksConfig> {
   return (await readBooksConfig(db)).config;
 }
 
+const reclassTargetError =
+  "The source reclass names a posted Journal Entry that is not dated after this entry. Give the ID of the entry whose amount this entry moves.";
+
 const knownDatabaseErrors = [
   ["NOT NULL constraint failed: bank_import_rows.journal_line_id", "A possible match is now available. Preview the statement again.", 409],
   ["bank_import_line_unavailable", "This Journal Line can no longer match the statement row. Preview the file again.", 409],
@@ -356,6 +359,7 @@ const knownDatabaseErrors = [
   ["document_balance_exceeded", "The balance due of the document, or the credit of the customer, is less than this posting takes. Another posting may have changed it. Read the document and try again.", 409],
   ["reversal_of_reversal", "This Journal Entry is a reversal, and a reversal has no reversal. To bring back the entry that it reversed, post that entry again with a new idempotency key.", 409],
   ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
+  ["reclass_target_invalid", reclassTargetError, 400],
   ["FOREIGN KEY constraint failed", "An account, contact, or coding value does not exist.", 400],
 ] satisfies [string, string, number][];
 
@@ -600,7 +604,34 @@ async function existingEntry(db: D1Database, idempotencyKey: string, hash: strin
 type PostOptions = { after?: (entryId: string) => D1PreparedStatement[] };
 
 export async function postJournalEntry(db: D1Database, input: JournalInput, options: PostOptions = {}) {
-  return post(db, postJournalEntrySchema.parse(input), null, options);
+  const parsed = postJournalEntrySchema.parse(input);
+  await checkReclassSources(db, parsed);
+  return post(db, parsed, null, options);
+}
+
+/**
+ * A corrective entry names the entry whose amount it moves with the source
+ * `reclass`, on the entry or on a line. That entry is posted and is not dated
+ * after the corrective entry. The database checks the same at the posting.
+ */
+async function checkReclassSources(db: D1Database, input: JournalInput) {
+  const ids = [...new Set([input.source, ...input.lines.map((line) => line.source)]
+    .flatMap((named) => named?.type === "reclass" ? [named.id] : []))];
+  if (!ids.length) return;
+  const { results } = await db.prepare(`
+    SELECT id, posting_date AS postingDate FROM journal_entries
+    WHERE posted = 1 AND id IN (SELECT value FROM json_each(?))
+  `).bind(JSON.stringify(ids)).all<{ id: string; postingDate: string }>();
+  const dates = new Map(results.map((entry) => [entry.id, entry.postingDate]));
+  for (const id of ids) {
+    const postingDate = dates.get(id);
+    if (postingDate === undefined) {
+      throw new LedgerError(`The source reclass names ${id}, which is not a posted Journal Entry. Give the ID of the entry whose amount this entry moves.`);
+    }
+    if (input.postingDate < postingDate) {
+      throw new LedgerError(`A reclass posts on or after the date of the entry that it corrects, ${postingDate}.`);
+    }
+  }
 }
 
 async function post(
@@ -884,6 +915,8 @@ type JournalEntryRow = {
   postedByName: string;
   /** The review of the entry by a second grant, as JSON. */
   review: string | null;
+  /** The entries that move an amount of this entry to another account, as JSON. */
+  reclassedBy: string;
 };
 
 type JournalLineRow = {
@@ -907,12 +940,17 @@ export async function getJournalEntry(db: D1Database, id: string) {
         WHERE reversal.reverses_entry_id = entry.id AND reversal.posted = 1) AS reversedByEntryId,
       (SELECT json_object('reviewedAt', review.reviewed_at, 'note', review.note, 'reviewedBy', json_object(
           'id', review.reviewed_by, 'name', (SELECT name FROM access_grants WHERE id = review.reviewed_by)))
-        FROM journal_entry_reviews AS review WHERE review.entry_id = entry.id) AS review
+        FROM journal_entry_reviews AS review WHERE review.entry_id = entry.id) AS review,
+      (SELECT json_group_array(json_object('id', id, 'sequence', sequence, 'postingDate', posting_date)) FROM (
+        SELECT reclass.id, reclass.sequence, reclass.posting_date FROM journal_entries AS reclass
+        WHERE reclass.source_type = 'reclass' AND reclass.source_id = entry.id AND reclass.posted = 1
+        ORDER BY reclass.sequence
+      )) AS reclassedBy
     FROM journal_entries AS entry WHERE entry.id = ? AND entry.posted = 1
   `).bind(id).first<JournalEntryRow>();
 
   if (!entry) throw new LedgerError("Journal Entry not found.", 404);
-  const { sourceType, sourceId, postedById, postedByName, review, ...header } = entry;
+  const { sourceType, sourceId, postedById, postedByName, review, reclassedBy, ...header } = entry;
   const entrySource = sourceRef(sourceType, sourceId);
   const { results } = await db.prepare(`
     SELECT line.id, account.id AS accountId, account.name AS accountName, CAST(line.amount AS TEXT) AS amount,
@@ -950,6 +988,8 @@ export async function getJournalEntry(db: D1Database, id: string) {
 
   return {
     ...header,
+    // The corrective entries with the source reclass that name this entry.
+    reclassedBy: JSON.parse(reclassedBy) as { id: string; sequence: number; postingDate: string }[],
     statementRows,
     codingChanges,
     postedBy: { id: postedById, name: postedByName },

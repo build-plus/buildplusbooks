@@ -1,7 +1,7 @@
 /**
- * The one page that the Worker renders itself: the sign-in form of the
- * read-only Ledger. It works with no script. After sign-in, the browser app
- * at /ledger shows the Books.
+ * The pages that the Worker renders itself: the sign-in form of the read-only
+ * Ledger, and the scenarios page of src/scenario-page.ts. They work with no
+ * script. After sign-in, the browser app at /ledger shows the Books.
  */
 
 const css = `
@@ -23,22 +23,29 @@ button:focus-visible { outline: 2px solid #0a0a0a; outline-offset: 2px; }
 .error { color: #b91c1c; border: 1px solid #fecaca; background: #fef2f2; border-radius: 6px; padding: .55rem .7rem; margin: 0 0 1rem; }
 `
 
-function escapeHtml(value: string) {
+export function escapeHtml(value: string) {
 	return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 		.replaceAll('"', '&quot;').replaceAll("'", '&#39;')
 }
 
-/** The sign-in page. `next` is the page of the Ledger to open after sign-in. */
-export function renderLogin({ error, next }: { error?: string; next?: string } = {}) {
+/** A whole page with its styles in the document, as the Content Security Policy of the Worker asks. */
+export function renderDocument({ title, styles, body }: { title: string; styles: string; body: string }) {
 	return `<!doctype html>
 <html lang="en">
 <head>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1">
-	<title>Open Ledger</title>
-	<style>${css}</style>
+	<title>${escapeHtml(title)}</title>
+	<style>${styles}</style>
 </head>
-<body>
+<body>${body}
+</body>
+</html>`
+}
+
+/** The sign-in page. `next` is the page of the Ledger to open after sign-in. */
+export function renderLogin({ error, next }: { error?: string; next?: string } = {}) {
+	return renderDocument({ title: 'Open Ledger', styles: css, body: `
 	<main>
 		<p class="mark">BUILD+BOOKS</p>
 		<h1>Open Ledger</h1>
@@ -50,7 +57,5 @@ export function renderLogin({ error, next }: { error?: string; next?: string } =
 			${next ? `<input type="hidden" name="next" value="${escapeHtml(next)}">` : ''}
 			<button type="submit">Open Ledger</button>
 		</form>
-	</main>
-</body>
-</html>`
+	</main>` })
 }

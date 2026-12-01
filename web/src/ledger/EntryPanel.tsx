@@ -61,6 +61,14 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 			: []),
 		...(entry.reversesEntryId ? ([['Reverses', <TextLink key="reverses" to={entryHref(entry.reversesEntryId)}>The original entry</TextLink>]] as [string, React.ReactNode][]) : []),
 		...(entry.reversedByEntryId ? ([['Reversed by', <TextLink key="reversed" to={entryHref(entry.reversedByEntryId)}>Its reversal</TextLink>]] as [string, React.ReactNode][]) : []),
+		...(entry.reclassedBy.length
+			? ([['Reclassed by', entry.reclassedBy.map((reclass, index) => (
+				<span key={reclass.id}>
+					{index ? ', ' : null}
+					<TextLink to={entryHref(reclass.id)}>Entry {reclass.sequence}</TextLink>
+				</span>
+			))]] as [string, React.ReactNode][])
+			: []),
 		['Posted by', entry.postedBy.name],
 		['Recorded', timestamp(entry.recordedAt, books.books.timeZone)],
 	]

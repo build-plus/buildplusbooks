@@ -42,6 +42,8 @@ async function run() {
 		let currency
 		let fingerprint
 		const results = []
+		// The custom scenarios with a statement rule for a posted row, each with its latest result.
+		const scenarioRuns = new Map()
 		for (const { part, rows: group } of calls) {
 			const response = await client.callTool({
 				name: 'import_bank_csv',
@@ -57,6 +59,7 @@ async function run() {
 			const result = response.structuredContent?.result
 			currency = result.currency
 			fingerprint = result.fingerprint
+			for (const run of result.scenarioRuns ?? []) scenarioRuns.set(run.id, run)
 			results.push(...split ? result.rows.map((row) => ({ ...row, rowNumber: part.rowNumbers[row.rowNumber - 2] })) : result.rows)
 		}
 		rows.unshift(...results)
@@ -71,7 +74,9 @@ async function run() {
 		const file = !split ? { fingerprint } : {
 			chunks: await Promise.all(parts.map(async ({ csv: text, firstRow, lastRow }) => ({ fingerprint: await statementFingerprint(text), firstRow, lastRow }))),
 		}
-		process.stdout.write(JSON.stringify({ currency, ...file, counts, rows: visible }, null, 2) + '\n')
+		process.stdout.write(JSON.stringify({
+			currency, ...file, counts, rows: visible, ...(scenarioRuns.size ? { scenarioRuns: [...scenarioRuns.values()] } : {}),
+		}, null, 2) + '\n')
 		if (rows.some((row) => row.status === 'needs_review')) process.exitCode = 2
 	} finally {
 		await client.close()

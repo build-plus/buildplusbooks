@@ -14,7 +14,7 @@ Build Plus Books is an append-only double-entry ledger. Each deployment has one 
 3. Call `get_books_config`. If `taxIds.warning` is set, tell the owner once: tax registration numbers depend on the owner token, and the warning gives the steps to move them to `LEDGER_TAX_KEY` before that token changes. Confirm the Books name, currency, time zone, and closed-through date before changing records. Use the returned account IDs and coding values. Its `deployment` gives the running `version` and the `latestRelease` address. Once a session, when you can make web requests, read `tag_name` at `latestRelease`. If it names a later version than `version`, tell the owner of the Books once, with the `releases` page. Do not repeat it in the same session, and do not update the deployment yourself.
 4. With the repository, read `README.md` for setup and deployment and `docs/guide.md` for settings, CLI examples, and tool details. Without it, the Worker serves this skill at `/skill.md`.
 
-The browser at `/ledger` shows the Journal, each Ledger Account, the Invoices, the Bills, and the Contacts. Its one write is the `postedCoding` setting on its Settings page, for a person signed in with an accountant or owner grant. A link to `/ledger?entry=<entry ID>&period=all` opens one entry, and `/ledger/invoices/<ID>`, `/ledger/payables/<ID>`, and `/ledger/contacts/<ID>` open one document or Contact, which helps when you report to a person. Use the MCP tools for all writes. Read successful results at `structuredContent.result`. Keep tokens and full taxpayer IDs out of the conversation and reports.
+The browser at `/ledger` shows the Journal, each Ledger Account, the Invoices, the Bills, and the Contacts. The page `/ledger/scenarios` shows each custom scenario with its rule and the current result of each check, for the owner to print or to share with an accountant who has a viewer grant; `/ledger/scenarios.md` is the same document as a Markdown file. Its one write is the `postedCoding` setting on its Settings page, for a person signed in with an accountant or owner grant. A link to `/ledger?entry=<entry ID>&period=all` opens one entry, and `/ledger/invoices/<ID>`, `/ledger/payables/<ID>`, and `/ledger/contacts/<ID>` open one document or Contact, which helps when you report to a person. Use the MCP tools for all writes. Read successful results at `structuredContent.result`. Keep tokens and full taxpayer IDs out of the conversation and reports.
 
 ## Set up the Books
 
@@ -76,7 +76,13 @@ source rows and protect against duplicates.
    Override a possible duplicate only when you have evidence of a separate
    transaction. Two sides of a transfer share one Journal Entry.
    To move an imported amount to another account, post a Journal Entry
-   between the two accounts. Do not reverse the imported entry for that.
+   between the two accounts with the source
+   `{ "type": "reclass", "id": "<ID of the imported entry>" }`, dated on or
+   after that entry. Do not reverse the imported entry for that.
+   A preview row with `scenarioRules` is covered by a statement rule of a
+   custom scenario: post it to one of the `allowedAccountIds`. The Worker
+   refuses another account. Set `acceptScenarioMismatch` to the scenario ID
+   only after the owner approves that row.
    After a reversal of an imported entry, the preview shows its row as
    `reversed_transaction`. Post or match it again with `"repostReversed": true`.
    If the row repeats another row, such as the same transaction in two
@@ -84,6 +90,9 @@ source rows and protect against duplicates.
 4. After review, put the approved selections in `rows` and run the same CLI
    command. Read each outcome before you retry. Viewer access can preview.
    Use a Bookkeeper grant for writes.
+5. After each import, call `run_accounting_scenarios`. `scenarioRuns` in the
+   import result covers only the scenarios with a rule for a posted row.
+   Report each failure to the owner with its rows.
 
 See **Import a bank CSV** in `docs/guide.md` for mapping examples.
 
@@ -136,6 +145,7 @@ Reconcile each statement after you import its rows, and reconcile each account m
 - Before a close, reconcile each account marked `reconcile` through the period end. The `bank_accounts_reconciled` check fails for an account with no reconciliation on or after the period end that nothing dated through the period end changed after, and lists it in `accountIds`. A reconciliation covers the period end when it starts on or before the day after it and ends on or after it, so a statement that ends after the period end covers it.
 - After each close, call `seal_journal` (while `unsealedEntries` is above zero, call it again) and give the owner the `hash` of the latest seal to keep outside the Books. Before a year-end package and when the owner asks whether the Books changed, call `verify_journal`. `verified: false` means that a sealed entry differs from the entry that was sealed: stop, post nothing, and tell the owner which entry numbers `failures` names.
 - Read `dualControl` in `get_books_config`. When it is true, each manual entry of a period needs a review before the close by an accountant or an owner who did not post it. `get_close_status` with `periodEnd` lists the entries that wait in the `manual_entries_reviewed` check. Review an entry that another grant posted with `review_journal_entries`: read it, check its accounts, amounts, date, and support, and say what you checked in `note`. Never ask for a second grant of your own to review your entries. A reconciliation then completes by a grant that posted no line of the account in its period, and a close with failed checks needs an owner.
+- Before a close, call `run_accounting_scenarios`. The close runs each custom scenario in the `scenarios_pass` check and lists the scenarios that fail in `scenarioIds`. Resolve each failure, usually with a `reclass` entry, or report it to the owner. A failed scenario is a treatment that the owner confirmed and the Books do not follow.
 - `acceptFailedChecks` needs the reason in `note`, and the owner's agreement. No close accepts a Journal that does not balance.
 - Close only when the owner asks. `close_period` needs the accountant role and the last day of a period that has ended in the time zone of the Books. Resolve a failed check first. Issue, approve, or move a draft Invoice or Bill dated in the period. Give each receivable and payable line its document as the source, or reverse a line that has none. Use `acceptFailedChecks` only when the owner accepts the failed check, and say so in the `note`.
 - After a close, no entry, reversal, document, or bank row posts on or before the closed-through date. Post a late event in the open period with the original date as `eventDate`. For a bank CSV row, set `postingDate` on the selected row.
@@ -147,15 +157,38 @@ The owner can change the deployed source. Add a SQL migration for each schema ch
 
 ## Save and run a custom scenario
 
-1. When the user wants to keep a check from their own accounting work, choose
-   a stable scenario ID. Use fixed report dates or posted Journal Entry IDs.
-   Ask the user to confirm the expected amounts or lines from reviewed work.
-2. Use `upsert_accounting_scenario` with an Accountant grant. Use revision
-   zero for a new ID. To edit a scenario, read its current revision with
-   `list_accounting_scenarios`. Send all checks that the user wants to keep.
-3. Use `run_accounting_scenario` to compare each expectation with the Books.
-   Report the actual value and the difference if a check fails. Keep the
-   expected value until the user approves a change. A Viewer can run checks.
+The custom scenarios are the rulebook of these Books: each one holds a
+treatment that the owner confirmed and the checks that prove it. Read them
+with `list_accounting_scenarios` and `run_accounting_scenario` at the start of
+bookkeeping work, and follow each rule.
+
+1. When the owner confirms a treatment, save it as a scenario with
+   `upsert_accounting_scenario` and an Accountant grant. Choose a stable ID.
+   Fill in `rule`, `rationale`, `confirmedBy`, and `confirmedOn` from their
+   words, and give each check a `label`. Prefer a `statement_rule` for a
+   classification: `accountId` is the account of the statement,
+   `match.descriptionIncludes` holds texts of the bank description,
+   `allowedAccountIds` holds the accounts that the rows go to, and `minRows`
+   is the number of rows that you know match, so a rule that matches nothing
+   does not pass. Prefer an `account_activity`, `account_balance`, or report
+   check for an agreed total. Pin one Journal Entry with a `journal_entry`
+   check only for a single decision, such as a reclass.
+2. Use revision zero for a new ID. To edit a scenario, read its checks and
+   its current revision with `run_accounting_scenario`, and send every check
+   that the owner wants to keep with `expectedRevision`.
+3. Run all scenarios with `run_accounting_scenarios` after each import and
+   before each close. Report each failure to the owner with the expected
+   value, the actual value, and the rows of a failed statement rule. A Viewer
+   can run checks. Each run is recorded.
+4. Never change an expectation, widen an allowed list, or accept a mismatch
+   without the owner's approval. Save the approval as `confirmedBy` and
+   `confirmedOn` on the new revision. Do not post an entry only to make a
+   check pass.
+5. Mark each corrective entry with the `reclass` source and the ID of the
+   entry whose amount it moves. A statement rule then counts the row in its
+   new account, and the first entry shows the correction in `reclassedBy`.
+6. Give the owner the address `/ledger/scenarios` to review the rules, to
+   print them, or to share them with an accountant.
 
 ## Send product feedback
 
