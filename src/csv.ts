@@ -132,6 +132,8 @@ type ValidRow = {
 	status: 'ready' | 'already_posted' | 'possible_duplicate' | 'changed_transaction' | 'possible_match' | 'reversed_transaction'
 	candidates: Candidate[]
 	previous?: ImportedRow
+	/** The live row of this transaction that a post records the post date on, when it has none yet. */
+	postDateTarget?: ImportedRow
 	journalEntryId?: string
 }
 
@@ -250,6 +252,8 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 					row.status = 'already_posted'
 					row.journalEntryId = latest(exact).journal_entry_id
 					row.candidates.push(importedCandidate('duplicate', exact))
+					// A row that a later row replaced keeps no post date: the later row has its own file.
+					if (!superseded.has(exact.source_key) && !exact.post_date) row.postDateTarget = exact
 				}
 			} else {
 				row.status = row.bankIdentity && !uploadedRow && !repeatedId ? 'changed_transaction' : 'possible_duplicate'
@@ -396,10 +400,10 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 		.map(({ scenarioId, title, check }) => ({ scenarioId, title, allowedAccountIds: check.allowedAccountIds }))
 	if (input.mode === 'preview') return { currency: books.currency, fingerprint, rows: preview.map((row) => {
 		if ('error' in row) return row
-		const { sourceKey, bankIdentity, previous, ...visible } = row
+		const { sourceKey, bankIdentity, previous, postDateTarget, ...visible } = row
 		const scenarioRules = rulesOf(row)
 		// A post of this row records the post date of the file on the row imported with none.
-		const postDateToRecord = row.status === 'already_posted' && row.postDate && previous && !previous.is_duplicate && !previous.post_date
+		const postDateToRecord = row.postDate && postDateTarget
 		return {
 			...visible, hasBankId: Boolean(bankIdentity), ...(scenarioRules.length ? { scenarioRules } : {}),
 			...(postDateToRecord ? { postDateToRecord: true } : {}),
@@ -423,11 +427,11 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			if (row.status === 'already_posted') {
 				// A row imported with no post date takes the post date of the file, once.
 				const stored = row.previous
-				if (row.postDate && stored && !stored.is_duplicate && stored.post_date !== row.postDate) {
-					if (stored.post_date) {
-						throw new LedgerError(`The Books have the post date ${stored.post_date} for this row, and the file has ${row.postDate}. A post date is recorded once.`)
-					}
-					if (!await recordPostDate(db, stored.source_key, row.postDate)) {
+				if (row.postDate && stored?.post_date && !stored.is_duplicate && stored.post_date !== row.postDate) {
+					throw new LedgerError(`The Books have the post date ${stored.post_date} for this row, and the file has ${row.postDate}. A post date is recorded once.`)
+				}
+				if (row.postDate && row.postDateTarget) {
+					if (!await recordPostDate(db, row.postDateTarget.source_key, row.postDate)) {
 						throw new LedgerError('A later row replaced this row, or it is recorded as a duplicate, so it takes no post date. Preview the file again.')
 					}
 					outcomes.push({ rowNumber: row.rowNumber, status: 'post_date_recorded', journalEntryId: row.journalEntryId, postDate: row.postDate })
