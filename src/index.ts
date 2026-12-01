@@ -93,8 +93,11 @@ import {
 	listInvoicesSchema,
 	listContacts,
 	listContactsSchema,
+	reencryptTaxIds,
+	reencryptTaxIdsSchema,
 	saveContact,
 	saveContactSchema,
+	taxIdStatus,
 	saveInvoice,
 	saveInvoiceSchema,
 	voidInvoice,
@@ -416,6 +419,8 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
 	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions, and the version of this deployment.', none, async () => ({
 		...await getBooksConfig(db),
+		// How the tax registration numbers are encrypted, with a warning while they depend on the owner token.
+		taxIds: await taxIdStatus(db, taxKeys),
 		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
 	}))
@@ -467,6 +472,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		}
 	})
 	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))
+	tool('owner', 'reencrypt_tax_ids', 'Encrypt each stored tax registration number of a Contact again with the LEDGER_TAX_KEY secret, so the numbers no longer depend on the owner token. Run it after you set LEDGER_TAX_KEY and before the owner token changes: a number encrypted with a key from the owner token cannot be read after that token changes. The result counts the numbers encrypted again, those already on the tax key, and those that no secret opens. get_books_config shows taxIds.withOwnerToken, which is zero when no number depends on the owner token.', reencryptTaxIdsSchema, () => reencryptTaxIds(db, taxKeys))
 	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
 	tool('viewer', 'get_contact', 'Read a Contact with each change to it and who made the change. The tax ID stays masked.', getContactSchema, async (args) => ({
 		...await getContact(db, args.contactId), changes: await changesOf(db, 'contact', args.contactId),

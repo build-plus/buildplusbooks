@@ -28,36 +28,45 @@ function unusedPort() {
 	})
 }
 
-export async function startWorker(t) {
-	const storage = await mkdtemp(join(tmpdir(), 'build-plus-ledger-export-test-'))
+/**
+ * Starts the Worker. `storage` runs it on the database of an earlier Worker,
+ * `ownerToken` gives it another owner token, and `withTaxKey: false` leaves
+ * LEDGER_TAX_KEY out. `stop` ends it before the test ends.
+ */
+export async function startWorker(t, { storage: given, ownerToken = agentToken, withTaxKey = true } = {}) {
+	const storage = given ?? await mkdtemp(join(tmpdir(), 'build-plus-ledger-export-test-'))
 	const port = await unusedPort()
 	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage], { env: localEnv, encoding: 'utf8' })
 	assert.equal(migration.status, 0, migration.stdout + migration.stderr)
 	const process = spawn(wrangler, [
 		'dev', '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
-		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
+		'--var', 'LEDGER_AGENT_TOKEN:' + ownerToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
-		'--var', 'LEDGER_TAX_KEY:' + taxKey,
+		...(withTaxKey ? ['--var', 'LEDGER_TAX_KEY:' + taxKey] : []),
 	], { env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] })
 	let logs = ''
 	process.stdout.on('data', (data) => { logs += data })
 	process.stderr.on('data', (data) => { logs += data })
 	const exited = new Promise((resolve) => process.once('close', resolve))
-	t.after(async () => {
-		if (process.exitCode === null) {
+	const stop = async () => {
+		if (process.exitCode === null && process.signalCode === null) {
 			process.kill('SIGTERM')
 			await Promise.race([exited, delay(3000, undefined, { ref: false })])
 			if (process.exitCode === null && process.signalCode === null) process.kill('SIGKILL')
 		}
-		await rm(storage, { recursive: true, force: true })
+	}
+	t.after(async () => {
+		await stop()
+		// The Worker that made the storage removes it.
+		if (!given) await rm(storage, { recursive: true, force: true })
 	})
 	const url = 'http://127.0.0.1:' + port
 	for (let attempt = 0; attempt < 100; attempt++) {
 		if (process.exitCode !== null) break
 		try {
 			const response = await fetch(url, { signal: AbortSignal.timeout(300) })
-			if (response.ok) return { url, storage, logs: () => logs }
+			if (response.ok) return { url, storage, stop, logs: () => logs }
 		} catch {
 			// Workers may need time to start the local runtime.
 		}

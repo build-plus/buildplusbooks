@@ -403,3 +403,52 @@ test('A seal shows a change to a posted entry that went around the Worker', asyn
 	assert.deepEqual(changed.failures.map(({ fromSequence, throughSequence, reason }) => [fromSequence, throughSequence, reason]),
 		[[1, 2, 'An entry of the run differs from the entry that was sealed.']])
 })
+
+test('Tax registration numbers move to LEDGER_TAX_KEY before the owner token changes', { timeout: 120_000 }, async (t) => {
+	// A deployment with no LEDGER_TAX_KEY encrypts with a key from the owner token.
+	const first = await startWorker(t, { withTaxKey: false })
+	const setup = await connect(t, first.url, agentToken)
+	await setup.call('configure_books', { name: 'Key Books', currency: 'USD', accounts: chart })
+	const supplier = await setup.call('save_contact', { name: 'Ada Contractor', tax: { registrationNumber: '987654321' } })
+	await setup.call('post_journal_entry', {
+		postingDate: '2026-02-01', idempotencyKey: 'paid', contactId: supplier.id, lines: [line('rent', '90000'), line('cash', '-90000')],
+	})
+	const before = (await setup.call('get_books_config')).taxIds
+	assert.deepEqual([before.key, before.stored, before.withOwnerToken], ['owner_token', 1, 1])
+	assert.match(before.warning, /cannot be read after the owner token changes/)
+	await setup.refused('reencrypt_tax_ids', {}, /Set the LEDGER_TAX_KEY secret/)
+	await first.stop()
+
+	// The owner sets LEDGER_TAX_KEY, and the numbers move to it while the owner token is the same.
+	const second = await startWorker(t, { storage: first.storage })
+	const owner = await connect(t, second.url, agentToken)
+	const moved = await owner.call('reencrypt_tax_ids', {})
+	assert.deepEqual([moved.reencrypted, moved.alreadyCurrent, moved.unreadable, moved.status.withOwnerToken], [1, 0, 0, 0])
+	assert.equal('warning' in moved.status, false)
+	assert.deepEqual((await owner.call('reencrypt_tax_ids', {})).alreadyCurrent, 1)
+	const contact = await owner.call('get_contact', { contactId: supplier.id })
+	assert.deepEqual([contact.revision, contact.maskedTaxId], [2, '••••4321'])
+	assert.deepEqual(contact.changes.at(-1).after, { revision: 2, taxId: 'encrypted', taxIdKey: 'tax_key' })
+	await second.stop()
+
+	// After a change of the owner token, the year-end package still reads the number.
+	const newToken = 'test-only-agent-rotated-7f3b21c4'
+	const third = await startWorker(t, { storage: first.storage, ownerToken: newToken })
+	const response = await fetch(third.url + '/exports/csv/journal?from=2026-01-01&to=2026-12-31', { headers: { Authorization: 'Bearer ' + agentToken } })
+	assert.equal(response.status, 401)
+	const rotated = await connect(t, third.url, newToken)
+	const { manifest } = await rotated.call('export_year_end_package', { fiscalYear: 2026, threshold: '0' })
+	assert.equal(manifest.contactsPaid.taxIds, 'included')
+	const zip = Buffer.from(await (await fetch(third.url + '/exports/year-end?fiscalYear=2026&threshold=0', { headers: { Authorization: 'Bearer ' + newToken } })).arrayBuffer())
+	// The files of the package are stored or deflated. The contacts-paid file is small, so look for the status and the number.
+	const { inflateRawSync } = await import('node:zlib')
+	const start = zip.indexOf('year-end-2026/contacts-paid.csv')
+	assert.ok(start > 0)
+	const header = start - 30
+	const method = zip.readUInt16LE(header + 8)
+	const nameLength = zip.readUInt16LE(header + 26)
+	const extraLength = zip.readUInt16LE(header + 28)
+	const data = zip.subarray(header + 30 + nameLength + extraLength)
+	const text = method === 0 ? data.toString('utf8') : inflateRawSync(data, { finishFlush: 2 }).toString('utf8')
+	assert.match(text, /987654321,present/)
+})

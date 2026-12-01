@@ -145,9 +145,21 @@ Each Journal Entry records the grant that posted it, and each close and
 reopen records its grant. The database also checks the role at each posting
 and close. To replace the owner token, change the Worker secret. Browser
 sessions end when it changes. Without `LEDGER_TAX_KEY`, the Worker encrypts
-tax registration numbers with a key derived from the owner token. Keep the old
-owner token if you replace it, because the numbers saved before stay encrypted
-with its key. Their last four characters still show.
+tax registration numbers with a key derived from the owner token, and a number
+saved that way cannot be read after the owner token changes. Its last four
+characters still show. `get_books_config` returns `taxIds`: how many numbers
+are stored, how many depend on the owner token, and a warning while any does.
+
+Before you replace the owner token of Books with such numbers:
+
+1. Set the `LEDGER_TAX_KEY` secret to 32 random bytes in base64
+   (`openssl rand -base64 32`), keep a backup of it, and deploy.
+2. Call `reencrypt_tax_ids` with the owner token. It encrypts each number
+   again with `LEDGER_TAX_KEY` and counts the ones that no secret opens.
+3. When `taxIds.withOwnerToken` is 0, replace the owner token.
+
+An issued Invoice keeps the encrypted copy of its issue. No tool reads that
+copy.
 
 ## Agent tools
 

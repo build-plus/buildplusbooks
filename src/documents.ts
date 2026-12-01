@@ -8,6 +8,7 @@ import {
 	postJournalEntrySchema,
 	reverseJournalEntry,
 } from './core'
+import { currentActor } from './actor'
 import { changeStatement, diff } from './changes'
 
 export const id = z.string().trim().min(1).max(128)
@@ -317,6 +318,82 @@ async function encryptTaxIdentifier(
 	)
 	const base64 = (data: Uint8Array) => btoa(String.fromCharCode(...data))
 	return `${version}.${base64(iv)}.${base64(new Uint8Array(encrypted))}`
+}
+
+/**
+ * How the tax registration numbers of the Contacts are encrypted. A number
+ * with the key of the owner token cannot be read after that token changes.
+ */
+export async function taxIdStatus(db: D1Database, keys: TaxKeys) {
+	const row = await db.prepare(`
+		SELECT COUNT(encrypted_tax_id) AS stored,
+			COALESCE(SUM(encrypted_tax_id LIKE 'v1o.%'), 0) AS withOwnerToken
+		FROM contacts
+	`).first<{ stored: number; withOwnerToken: number }>()
+	const stored = row?.stored ?? 0
+	const withOwnerToken = row?.withOwnerToken ?? 0
+	return {
+		key: keys.taxKey ? 'tax_key' as const : 'owner_token' as const,
+		stored,
+		withOwnerToken,
+		...withOwnerToken > 0 && {
+			warning: `${withOwnerToken} tax registration number(s) are encrypted with a key from the owner token. They cannot be read after the owner token changes. Before a change of the owner token, set the LEDGER_TAX_KEY secret, deploy, and call reencrypt_tax_ids.`,
+		},
+	}
+}
+
+export const reencryptTaxIdsSchema = z.strictObject({})
+
+/**
+ * Encrypts each stored tax registration number again with LEDGER_TAX_KEY, so
+ * the numbers no longer depend on the owner token. It reads a number with
+ * the secret of its version, so it runs while the owner token is still the
+ * one that encrypted the numbers. A number that no secret opens stays as it
+ * is and counts as unreadable. Each Contact that changes gets a new revision
+ * and a change record. An issued Invoice keeps the copy of its issue.
+ */
+export async function reencryptTaxIds(db: D1Database, keys: TaxKeys) {
+	if (!keys.taxKey) {
+		throw new LedgerError('Set the LEDGER_TAX_KEY secret of the Worker first: 32 bytes in base64, such as the output of openssl rand -base64 32. Keep a backup of it', 409)
+	}
+	const { results } = await db.prepare(`
+		SELECT id, revision, encrypted_tax_id AS encrypted FROM contacts WHERE encrypted_tax_id IS NOT NULL ORDER BY id
+	`).all<{ id: string; revision: number; encrypted: string }>()
+	const result = { reencrypted: 0, alreadyCurrent: 0, unreadable: 0, changedDuringCall: 0 }
+	for (const contact of results) {
+		if (contact.encrypted.startsWith('v1.')) {
+			// A number that the tax key does not open was saved with another tax key.
+			if (await decryptTaxIdentifier(keys, contact.id, contact.encrypted) === null) result.unreadable++
+			else result.alreadyCurrent++
+			continue
+		}
+		const clear = await decryptTaxIdentifier(keys, contact.id, contact.encrypted)
+		if (clear === null) {
+			result.unreadable++
+			continue
+		}
+		const encrypted = await encryptTaxIdentifier(keys, contact.id, clear)
+		try {
+			const [update] = await db.batch([
+				db.prepare('UPDATE contacts SET encrypted_tax_id = ?, revision = ? WHERE id = ? AND revision = ? AND encrypted_tax_id = ?')
+					.bind(encrypted, contact.revision + 1, contact.id, contact.revision, contact.encrypted),
+				// The record goes in only with the update: a Contact saved during the call keeps its new revision.
+				db.prepare(`
+					INSERT INTO change_log (changed_at, changed_by, entity_type, entity_id, action, before, after)
+					SELECT ?, ?, 'contact', ?, 'update', ?, ? WHERE changes() = 1
+				`).bind(
+					new Date().toISOString(), currentActor().id, contact.id,
+					JSON.stringify({ revision: contact.revision, taxId: 'encrypted' }),
+					JSON.stringify({ revision: contact.revision + 1, taxId: 'encrypted', taxIdKey: 'tax_key' }),
+				),
+			])
+			if (update.meta.changes) result.reencrypted++
+			else result.changedDuringCall++
+		} catch (error) {
+			documentWriteError(error)
+		}
+	}
+	return { ...result, status: await taxIdStatus(db, keys) }
 }
 
 export function staleDocument(): never {

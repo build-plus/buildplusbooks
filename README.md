@@ -30,7 +30,10 @@ different values. Generate each with `openssl rand -hex 32`.
 `LEDGER_AGENT_TOKEN` is the owner token. `LEDGER_TAX_KEY` is optional. It
 encrypts tax registration numbers. Without it, a key derived from the owner
 token encrypts them. To keep that key apart from the owner token, generate one
-with `openssl rand -base64 32` and keep a backup of it.
+with `openssl rand -base64 32` and keep a backup of it. Set it before you
+replace the owner token: a number encrypted with the owner token cannot be
+read after that token changes. The [guide](./docs/guide.md#access-and-roles)
+has the steps.
 
 ### Deploy to Cloudflare
 
