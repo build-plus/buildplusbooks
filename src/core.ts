@@ -1030,6 +1030,30 @@ const cursorSchema = z.object({
   to: z.iso.date().nullable(),
 });
 
+/**
+ * The cursor of the next page of a list: the filters of the list and the sort
+ * key of the last row of the page, as base64 JSON.
+ */
+export function writeListCursor(filters: Record<string, unknown>, after: Record<string, unknown>) {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ filters: orderedJson(filters), after }))));
+}
+
+/**
+ * The sort key of the last row of the page before, or null for the first
+ * page. A cursor of other filters is refused.
+ */
+export function readListCursor<T>(cursor: string | undefined, filters: Record<string, unknown>, after: z.ZodType<T>): T | null {
+  if (!cursor) return null;
+  try {
+    const bytes = Uint8Array.from(atob(cursor), (character) => character.charCodeAt(0));
+    const data = z.object({ filters: z.unknown(), after: z.unknown() }).parse(JSON.parse(new TextDecoder().decode(bytes)));
+    if (JSON.stringify(data.filters) === JSON.stringify(orderedJson(filters))) return after.parse(data.after);
+  } catch {
+    // Invalid cursors share one error.
+  }
+  throw new LedgerError("The page cursor is invalid for these filters.");
+}
+
 export function checkDateRange(from?: string, to?: string) {
   if (from && to && from > to) throw new LedgerError("The start date must come before or equal the end date.");
 }

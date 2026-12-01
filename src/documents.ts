@@ -6,7 +6,9 @@ import {
 	postalAddress,
 	postJournalEntry,
 	postJournalEntrySchema,
+	readListCursor,
 	reverseJournalEntry,
+	writeListCursor,
 } from './core'
 import { currentActor } from './actor'
 import { changeStatement, diff, orderedJson } from './changes'
@@ -88,9 +90,13 @@ export const saveContactSchema = contactDetails
 		'Only a save that creates a Contact takes an idempotencyKey',
 	)
 
+/** The cursor of the next page of a list. */
+export const listCursor = z.string().min(1).max(4096).optional()
+
 export const listContactsSchema = z.strictObject({
 	query: shortText.optional(),
 	limit: z.number().int().min(1).max(100).default(30),
+	cursor: listCursor,
 })
 
 export const saveInvoiceSchema = z
@@ -134,6 +140,7 @@ export const listInvoicesSchema = z.strictObject({
 	number: shortText.optional(),
 	openOnly: z.boolean().optional(),
 	limit: z.number().int().min(1).max(100).default(30),
+	cursor: listCursor,
 })
 
 export const voidInvoiceSchema = getInvoiceSchema.extend({ postingDate: date })
@@ -627,15 +634,23 @@ export async function listContacts(
 	db: D1Database,
 	input: z.infer<typeof listContactsSchema>,
 ) {
+	const filters = { query: input.query ?? null }
+	const after = readListCursor(input.cursor, filters, z.object({ name: z.string(), id: z.string() }))
 	const { results } = await db
 		.prepare(`
     SELECT id, revision, name, details, tax_last_four FROM contacts
-    WHERE instr(lower(name), lower(?)) > 0 OR ? = ''
-    ORDER BY name COLLATE NOCASE, id LIMIT ?
+    WHERE (?1 = '' OR instr(lower(name), lower(?1)) > 0)
+        AND (?2 IS NULL OR (name COLLATE NOCASE, id) > (?2, ?3))
+    ORDER BY name COLLATE NOCASE, id LIMIT ?4
   `)
-		.bind(input.query ?? '', input.query ?? '', input.limit)
+		.bind(input.query ?? '', after?.name ?? null, after?.id ?? null, input.limit + 1)
 		.all<ContactRow>()
-	return { contacts: results.map(readContact) }
+	const page = results.slice(0, input.limit)
+	const last = page.at(-1)
+	return {
+		contacts: page.map(readContact),
+		nextCursor: results.length > input.limit && last ? writeListCursor(filters, { name: last.name, id: last.id }) : null,
+	}
 }
 
 export function extendAmount(unitPrice: string, units: string) {
@@ -920,6 +935,13 @@ export async function listInvoices(
 	db: D1Database,
 	input: z.infer<typeof listInvoicesSchema>,
 ) {
+	const filters = {
+		status: input.status ?? null,
+		contactId: input.contactId ?? null,
+		number: input.number ?? null,
+		openOnly: input.openOnly ?? false,
+	}
+	const after = readListCursor(input.cursor, filters, z.object({ issueDate: z.string(), number: z.string(), id: z.string() }))
 	const { results } = await db
 		.prepare(`
     SELECT * FROM (
@@ -932,22 +954,28 @@ export async function listInvoices(
       FROM invoices i JOIN contacts c ON c.id = i.contact_id
       WHERE (?1 IS NULL OR i.status = ?1) AND (?2 IS NULL OR i.contact_id = ?2)
           AND (?3 = '' OR instr(lower(i.number), lower(?3)) > 0)
-    ) WHERE ?4 = 0 OR (status = 'issued' AND balanceDue != '0')
-    ORDER BY issueDate DESC, number LIMIT ?5
+    ) WHERE (?4 = 0 OR (status = 'issued' AND balanceDue != '0'))
+        AND (?6 IS NULL OR issueDate < ?6 OR (issueDate = ?6 AND (number, id) > (?7, ?8)))
+    ORDER BY issueDate DESC, number, id LIMIT ?5
   `)
 		.bind(
-			input.status ?? null,
-			input.contactId ?? null,
-			input.number ?? '',
-			Number(input.openOnly ?? false),
-			input.limit,
+			filters.status,
+			filters.contactId,
+			filters.number ?? '',
+			Number(filters.openOnly),
+			input.limit + 1,
+			after?.issueDate ?? null,
+			after?.number ?? null,
+			after?.id ?? null,
 		)
 		.all()
+	const page = results.slice(0, input.limit).map((raw) => invoiceSummaryRow.parse(raw))
+	const last = page.at(-1)
 	return {
-		invoices: results.map((raw) => {
-			const row = invoiceSummaryRow.parse(raw)
-			return { ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) }
-		}),
+		invoices: page.map((row) => ({ ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) })),
+		nextCursor: results.length > input.limit && last
+			? writeListCursor(filters, { issueDate: last.issueDate, number: last.number, id: last.id })
+			: null,
 	}
 }
 

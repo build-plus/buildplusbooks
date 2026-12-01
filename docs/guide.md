@@ -217,7 +217,10 @@ copy.
   `get_bill` return the changes of their record in `changes`. Postings are in
   the Journal.
 
-Tool results use `structuredContent.result`. Monetary amounts are signed integer
+Tool results use `structuredContent.result`. `list_contacts`, `list_invoices`,
+`list_bills`, `list_journal_entries`, `list_changes`, and `get_account_ledger`
+return `nextCursor` when more rows match. Pass it as `cursor` with the same
+filters for the next page. Monetary amounts are signed integer
 strings in minor units. Debits are positive and credits are negative. Use a
 fresh idempotency key for a different Journal Entry. A reversal posts on its own
 date, on or after the date of its original. A line with no source takes the

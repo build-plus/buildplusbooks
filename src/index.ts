@@ -358,7 +358,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	})
 	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output. Give a new Contact an idempotencyKey: a retry with the same key and details returns the Contact of the first call as it is now and writes nothing, and the key with other details is refused. An update takes the id and revision and no key.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))
 	tool('owner', 'reencrypt_tax_ids', 'Encrypt each stored tax registration number of a Contact again with the LEDGER_TAX_KEY secret, so the numbers no longer depend on the owner token. Run it after you set LEDGER_TAX_KEY and before the owner token changes: a number encrypted with a key from the owner token cannot be read after that token changes. The result counts the numbers encrypted again, those already on the tax key, and those that no secret opens. get_books_config shows taxIds.withOwnerToken, which is zero when no number depends on the owner token.', reencryptTaxIdsSchema, () => reencryptTaxIds(db, taxKeys))
-	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
+	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details, in order of name. When more rows match, nextCursor gives the next page: pass it as cursor with the same filters. A record saved while you page can move or leave the filter.', listContactsSchema, (args) => listContacts(db, args))
 	tool('viewer', 'get_contact', 'Read a Contact with each change to it and who made the change. The tax ID stays masked.', getContactSchema, async (args) => ({
 		...await getContact(db, args.contactId), changes: await changesOf(db, 'contact', args.contactId),
 	}))
@@ -367,7 +367,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		...await getInvoice(db, args.invoiceId), changes: await changesOf(db, 'invoice', args.invoiceId),
 		documents: await documentsFor(db, [{ type: 'invoice', id: args.invoiceId }]),
 	}))
-	tool('viewer', 'list_invoices', 'Find Invoices by status, Contact, or part of the number. Each row shows the total and the balance due.', listInvoicesSchema, (args) => listInvoices(db, args))
+	tool('viewer', 'list_invoices', 'Find Invoices by status, Contact, or part of the number, latest issue date first. Each row shows the total and the balance due. When more rows match, nextCursor gives the next page: pass it as cursor with the same filters. A record saved while you page can move or leave the filter.', listInvoicesSchema, (args) => listInvoices(db, args))
 	tool('bookkeeper', 'issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
 	tool('bookkeeper', 'void_invoice', 'Void an issued Invoice with no payments. Posts the reversal of its issue entry on postingDate and sets the status to void.', voidInvoiceSchema, (args) => voidInvoice(db, args))
 	tool('bookkeeper', 'record_invoice_payment', 'Record money received for an Invoice in an Asset account. A lower amount is a partial payment. The part above the balance due becomes a customer credit.', recordInvoicePaymentSchema, (args) => recordInvoicePayment(db, args))
@@ -379,7 +379,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		...await getBill(db, args.billId), changes: await changesOf(db, 'bill', args.billId),
 		documents: await documentsFor(db, [{ type: 'bill', id: args.billId }]),
 	}))
-	tool('viewer', 'list_bills', 'Find Bills by status, Contact, or part of the number. Each row shows the total and the balance due.', listBillsSchema, (args) => listBills(db, args))
+	tool('viewer', 'list_bills', 'Find Bills by status, Contact, or part of the number, latest Bill date first. Each row shows the total and the balance due. When more rows match, nextCursor gives the next page: pass it as cursor with the same filters. A record saved while you page can move or leave the filter.', listBillsSchema, (args) => listBills(db, args))
 	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
 	tool('bookkeeper', 'void_bill', 'Void an approved Bill with no payments. Posts the reversal of its approval entry on postingDate.', voidBillSchema, (args) => voidBill(db, args))
 	tool('bookkeeper', 'record_bill_payment', 'Record a payment of a Bill from an Asset account. A lower amount is a partial payment.', recordBillPaymentSchema, (args) => recordBillPayment(db, args))

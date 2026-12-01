@@ -579,3 +579,67 @@ test('A retried create of a Contact with its idempotency key returns the first C
 	assert.equal((await owner.call('list_contacts', { query: 'Birch' })).contacts.length, 1)
 	assert.equal((await changesOf(left.id)).length, 1)
 })
+
+test('Contacts, Invoices, and Bills page with a cursor in a total order', { timeout: 180_000 }, async (t) => {
+	const { owner, contact } = await books(t)
+	const supplier = await contact('Ridge Lumber')
+	const other = await contact('Ash Supply')
+
+	// 120 open Bills of one supplier on two dates. Bills of two suppliers share a date and a number.
+	for (let start = 0; start < 120; start += 10) {
+		await Promise.all(Array.from({ length: 10 }, async (_, offset) => {
+			const index = start + offset
+			const draft = await owner.call('save_bill', {
+				contactId: supplier, number: 'B-' + String(index).padStart(3, '0'), billDate: index % 2 ? '2026-05-02' : '2026-05-01',
+				lines: [{ description: 'Lumber', unitPrice: '1000', accountId: 'materials' }],
+			})
+			await owner.call('approve_bill', { billId: draft.id })
+		}))
+	}
+	for (const contactId of [supplier, other]) {
+		await owner.call('save_bill', { contactId, number: 'TIE', billDate: '2026-05-01', lines: [{ description: 'Nails', unitPrice: '100', accountId: 'materials' }] })
+	}
+	const open = { contactId: supplier, openOnly: true }
+	const first = await owner.call('list_bills', { ...open, limit: 100 })
+	assert.equal(first.bills.length, 100)
+	assert.ok(first.nextCursor)
+	const second = await owner.call('list_bills', { ...open, limit: 100, cursor: first.nextCursor })
+	assert.deepEqual([second.bills.length, second.nextCursor], [20, null])
+	const paged = [...first.bills, ...second.bills]
+	assert.equal(new Set(paged.map(({ id }) => id)).size, 120)
+	const order = (bills) => bills.map(({ billDate, number }) => billDate + ' ' + number)
+	assert.deepEqual(order(paged), [...order(paged)].sort((a, b) => a.slice(0, 10) === b.slice(0, 10) ? a.localeCompare(b) : b.localeCompare(a)))
+	// A cursor with other filters is refused.
+	await owner.refused('list_bills', { contactId: supplier, limit: 100, cursor: first.nextCursor }, /cursor is invalid for these filters/)
+	await owner.refused('list_bills', { ...open, limit: 100, cursor: 'not a cursor' }, /cursor is invalid for these filters/)
+
+	// Pages of one row each walk the two drafts with the same date and number in the order of their IDs.
+	const ties = []
+	let cursor
+	do {
+		const page = await owner.call('list_bills', { number: 'TIE', limit: 1, ...(cursor ? { cursor } : {}) })
+		ties.push(...page.bills)
+		cursor = page.nextCursor
+	} while (cursor)
+	assert.deepEqual(ties.map(({ id }) => id), ties.map(({ id }) => id).sort())
+	assert.deepEqual(ties.map(({ contactId }) => contactId).sort(), [supplier, other].sort())
+
+	// Contacts page by name, and Invoices by issue date.
+	await Promise.all(['beam', 'Birch', 'brick', 'Bolt'].map((name) => contact(name)))
+	const names = []
+	cursor = undefined
+	do {
+		const page = await owner.call('list_contacts', { query: 'b', limit: 2, ...(cursor ? { cursor } : {}) })
+		names.push(...page.contacts.map(({ name }) => name))
+		cursor = page.nextCursor
+	} while (cursor)
+	assert.deepEqual(names, ['beam', 'Birch', 'Bolt', 'brick', 'Ridge Lumber'])
+	const work = [{ description: 'Work', revenueAccountId: 'sales', unitPrice: '5000' }]
+	for (const [number, issueDate] of [['INV-1', '2026-05-01'], ['INV-2', '2026-05-03'], ['INV-3', '2026-05-03']]) {
+		await owner.call('save_invoice', { contactId: other, number, issueDate, lines: work })
+	}
+	const invoices = await owner.call('list_invoices', { limit: 2 })
+	assert.deepEqual(invoices.invoices.map(({ number }) => number), ['INV-2', 'INV-3'])
+	const rest = await owner.call('list_invoices', { limit: 2, cursor: invoices.nextCursor })
+	assert.deepEqual([rest.invoices.map(({ number }) => number), rest.nextCursor], [['INV-1'], null])
+})

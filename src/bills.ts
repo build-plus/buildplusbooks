@@ -7,11 +7,13 @@ import {
 	LedgerError,
 	postJournalEntry,
 	postJournalEntrySchema,
+	readListCursor,
 	reverseJournalEntry,
+	writeListCursor,
 } from './core'
 import { changeStatement, diff } from './changes'
 import {
-	documentWriteError, extendAmount, findPrivateContact, id, minorAmount, quantity, settlementOf, staleDocument,
+	documentWriteError, extendAmount, findPrivateContact, id, listCursor, minorAmount, quantity, settlementOf, staleDocument,
 } from './documents'
 import { agingSchema, retriedEntry } from './receivables'
 
@@ -59,6 +61,7 @@ export const listBillsSchema = z.strictObject({
 	number: shortText.optional(),
 	openOnly: z.boolean().optional(),
 	limit: z.number().int().min(1).max(100).default(30),
+	cursor: listCursor,
 })
 export const recordBillPaymentSchema = z.strictObject({
 	billId: id,
@@ -227,6 +230,13 @@ const billSummaryRow = billRow
 
 /** Bills by status, Contact, or part of the number, latest Bill date first. */
 export async function listBills(db: D1Database, input: z.infer<typeof listBillsSchema>) {
+	const filters = {
+		status: input.status ?? null,
+		contactId: input.contactId ?? null,
+		number: input.number ?? null,
+		openOnly: input.openOnly ?? false,
+	}
+	const after = readListCursor(input.cursor, filters, z.object({ billDate: z.string(), number: z.string(), id: z.string() }))
 	const { results } = await db.prepare(`
 		SELECT * FROM (
 			SELECT b.id, b.number, b.status, b.contact_id AS contactId, c.name AS contactName,
@@ -236,14 +246,20 @@ export async function listBills(db: D1Database, input: z.infer<typeof listBillsS
 			FROM bills b JOIN contacts c ON c.id = b.contact_id
 			WHERE (?1 IS NULL OR b.status = ?1) AND (?2 IS NULL OR b.contact_id = ?2)
 				AND (?3 = '' OR instr(lower(b.number), lower(?3)) > 0)
-		) WHERE ?4 = 0 OR (status = 'approved' AND balanceDue != '0')
-		ORDER BY billDate DESC, number LIMIT ?5
-	`).bind(input.status ?? null, input.contactId ?? null, input.number ?? '', Number(input.openOnly ?? false), input.limit).all()
+		) WHERE (?4 = 0 OR (status = 'approved' AND balanceDue != '0'))
+			AND (?6 IS NULL OR billDate < ?6 OR (billDate = ?6 AND (number, id) > (?7, ?8)))
+		ORDER BY billDate DESC, number, id LIMIT ?5
+	`).bind(
+		filters.status, filters.contactId, filters.number ?? '', Number(filters.openOnly), input.limit + 1,
+		after?.billDate ?? null, after?.number ?? null, after?.id ?? null,
+	).all()
+	const page = results.slice(0, input.limit).map((raw) => billSummaryRow.parse(raw))
+	const last = page.at(-1)
 	return {
-		bills: results.map((raw) => {
-			const row = billSummaryRow.parse(raw)
-			return { ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) }
-		}),
+		bills: page.map((row) => ({ ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) })),
+		nextCursor: results.length > input.limit && last
+			? writeListCursor(filters, { billDate: last.billDate, number: last.number, id: last.id })
+			: null,
 	}
 }
 
