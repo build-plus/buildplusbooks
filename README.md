@@ -39,14 +39,9 @@ has the steps.
 
 ### Deploy to Cloudflare
 
-The **Deploy to Cloudflare** button on the website asks for the owner token
-and copies this repository into your GitHub account. If it reports that your
-GitHub authorization has expired, uninstall the **Cloudflare Workers and
-Pages** app at <https://github.com/settings/installations>, revoke it at
-<https://github.com/settings/apps/authorizations>, and run the button again.
-
-To deploy from the command line instead: each set of Books gets its own
-deployment and its own tokens. Before you
+Deploy from a clone of this repository with one command. You or your agent
+run it: it needs a Cloudflare account and no GitHub account. Each set of
+Books gets its own deployment and its own tokens. Before you
 deploy, confirm the Cloudflare account and the name of the Books. Keep one
 secrets file per Books outside the repository. It uses the same names as
 `.dev.vars.example`.
@@ -60,7 +55,9 @@ The command applies the D1 migrations, makes the R2 bucket that keeps the
 [documents](./docs/guide.md#documents) of the Books, deploys the Worker, and
 prints the Worker URL. When R2 is not turned on for the account, it deploys
 with no bucket and the Books store no file. It also writes `.books/my-books.json`. Keep that file. To update,
-run the same command again. It reuses the same D1 database. Before a deploy
+run the same command again. It reuses the same D1 database. Add `--email`
+once to give the Worker the binding that Cloudflare sends email through; then
+choose the sender in **Settings** > **Email**. Before a deploy
 that changes the schema, run `npm run backup -- --book my-books`.
 
 ### Connect an agent

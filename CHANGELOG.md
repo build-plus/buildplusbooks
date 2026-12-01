@@ -1,5 +1,18 @@
 # Changes
 
+## Unreleased
+
+### Changelog
+
+- A person whose invite has an email address can join with a code to that address and no passkey, when the Books send email. A change of access still needs a passkey.
+- **Settings** > **Access** changes the role of a person in one step and makes a new link for an invite that no one opened. Tool: `change_role`.
+- **Settings** > **Email** chooses how the Books send email: Cloudflare (the default), Resend with an API key, or off, with a test message. `npm run deploy:book -- ... --email` adds the `EMAIL` binding.
+- The **Deploy to Cloudflare** button is retired. Deploy from a clone with `npm run deploy:book`. `package.json` no longer lists `cloudflare.bindings`.
+
+### Upgrade from 0.4.0
+
+Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migration `0018_mail_settings.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
+
 ## 0.4.0
 
 ### Changelog

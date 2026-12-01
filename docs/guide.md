@@ -1207,10 +1207,15 @@ grant: it opens only through sign-in.
 
 - **Revoke** ends the access of a grant with a reason. Its browser sessions
   end at once, and so does an invite to it that no one has opened.
-- A role does not change. To give a person another role, revoke their grant,
-  then invite them again and choose them in the list of people who sign in
-  already (`personId` of `invite_person`). They keep their passkeys and get
-  the new grant with no new link.
+- To give a person another role, choose it on their row in **Access**, or
+  call `change_role`. The role of a grant is fixed, so the Books end the
+  grant and make a new one in one step, and the access records show both. The
+  person keeps their sign-in and signs in again. For a person who has not
+  opened their invite, the old link ends and a new one shows. An owner does
+  not change their own role.
+- **New link** on an invite that no one has opened ends the old link and
+  makes a new one, with the same name, role, and address: for a link that
+  was lost or has expired.
 - A lost passkey is a new invite, unless the person has another passkey or
   an email address for codes.
 - A person with a grant and a token from before sign-in with a passkey opens
@@ -1232,16 +1237,27 @@ prompt when the check is older.
 With a mail sender, a person can also sign in with a code sent to their email
 address, which helps on a device with no passkey yet. A person can join and
 sign in with codes alone, and add a passkey later. The Worker also sends each
-invite link to the address of the invite. It is off until you set a sender:
+invite link to the address of the invite.
 
-- `LEDGER_MAIL_FROM`, the sender address, and
-- a Resend API key in the secret `RESEND_API_KEY`, with the domain of the
-  sender verified at Resend, or
-- a `send_email` binding of Cloudflare named `EMAIL`. Add it to
-  `wrangler.jsonc`, or to `.books/<slug>.json` for `npm run deploy:book`:
-  `"send_email": [{"name": "EMAIL"}]`. Cloudflare sends from a domain on
-  Cloudflare DNS. On Workers Free it sends only to addresses that you
-  verified, which is enough for an owner alone.
+An owner sets the sender in **Settings** > **Email**: the provider, the
+sender address, and a test message to their own address, which shows what the
+provider answers. The page says what is missing while the Books cannot send.
+A change needs a passkey check, as a change of access does.
+
+| Provider | Needs | Sends to | Limits |
+| --- | --- | --- | --- |
+| **Cloudflare** (default) | A domain on Cloudflare DNS, set up for Email Sending in the Cloudflare dashboard, and the `EMAIL` binding on the Worker: deploy with `npm run deploy:book -- ... --email` | On Workers Free, only the addresses that you verified at Cloudflare. On Workers Paid, anyone: 3,000 emails a month, then a price for each 1,000 | A `workers.dev` address alone sends no email. Email Sending is in beta. It reports no delivery to the Books: read the Email Service activity log in the Cloudflare dashboard |
+| **Resend** | A Resend account, a domain at any DNS host verified at Resend, and an API key | Anyone | The Books keep the key encrypted with a key from the owner token, and show it in no answer. After a change of the owner token, enter the key again |
+| **Off** | Nothing | No one | People sign in with passkeys, and you send each invite link yourself |
+
+Cloudflare needs no second account and no key, so it is the default. Choose
+Resend when the domain is not on Cloudflare DNS, or when you invite people
+and do not want Workers Paid. Read the limits of Cloudflare on its pricing
+page before you rely on them: they are from its docs of 2026-12-01.
+
+Before an owner saves a setting, the Worker reads the sender address from
+`LEDGER_MAIL_FROM` and a Resend key from the secret `RESEND_API_KEY`, as a
+deployment of 0.3.0 set them. A save in Settings comes first.
 
 A code has 8 characters, works once for 10 minutes, and ends after 5 wrong
 tries. At most 5 codes go to one address in an hour. The answer of the page

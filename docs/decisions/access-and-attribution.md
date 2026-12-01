@@ -102,7 +102,16 @@ roles, and upgrade steps would add a second role model next to the grants.
   passkey is the one way in. A session of a code changes no access, so the
   mailbox of an owner alone cannot give or take access.
 - **A change of access needs a passkey check** in the last 10 minutes: an
-  invite, a revoke, and a change to a passkey or an email address.
+  invite, a revoke, a change of a role, a change to a passkey or an email
+  address, and a change of how the Books send email.
+- **A role change is one step for a person and two records for the Books.**
+  `change_role` and the Access page revoke the grant and make the new one in
+  one batch, so the role of a grant stays fixed and no person is left with
+  no grant between the two.
+- **An owner sets the mail sender in the browser.** Cloudflare is the
+  default, since it needs no second account, and Resend takes an API key
+  that the Books keep encrypted. The environment of the Worker is the
+  fallback from before the setting.
 
 Sign-in gives the browser a random session ID. The `browser_sessions` table
 keeps its hash, its person, its grant, and its end, so sign-out ends the
