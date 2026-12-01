@@ -1171,8 +1171,9 @@ the version notice.
 ## Sign in to the browser
 
 A person signs in at `<worker-url>/ledger` with a passkey: the fingerprint,
-the face, or the PIN of their device, or a security key. The Books keep no
-password. Each person signs in to their own grant, so each change in the
+the face, or the PIN of their device, or a security key. When the Books send
+email, a person can sign in with a code by email in place of a passkey. The
+Books keep no password. Each person signs in to their own grant, so each change in the
 browser names who made it. Agents and the CLI keep their bearer tokens.
 
 ### The owner account
@@ -1198,8 +1199,11 @@ An owner invites a person from **Settings** > **Access**, or an agent with an
 owner grant calls `invite_person` with a name, a role, and an optional email
 address. The Worker makes the grant and returns a link. The link shows once,
 opens once, and works for 7 days. Send it to the person through a private
-channel. They open it, confirm their name, and register a passkey. No one
-holds a token of that grant: it opens only through sign-in.
+channel. They open it, confirm their name, and register a passkey. When the
+invite has an email address and the Books send email, the page also offers a
+code to that address: the person joins with the code, registers no passkey,
+and signs in with a code by email from then on. No one holds a token of that
+grant: it opens only through sign-in.
 
 - **Revoke** ends the access of a grant with a reason. Its browser sessions
   end at once, and so does an invite to it that no one has opened.
@@ -1226,9 +1230,9 @@ prompt when the check is older.
 ### Codes by email
 
 With a mail sender, a person can also sign in with a code sent to their email
-address, which helps on a device with no passkey yet, and the Worker sends
-each invite link to the address of the invite. It is off until you set a
-sender:
+address, which helps on a device with no passkey yet. A person can join and
+sign in with codes alone, and add a passkey later. The Worker also sends each
+invite link to the address of the invite. It is off until you set a sender:
 
 - `LEDGER_MAIL_FROM`, the sender address, and
 - a Resend API key in the secret `RESEND_API_KEY`, with the domain of the
@@ -1242,9 +1246,11 @@ sender:
 A code has 8 characters, works once for 10 minutes, and ends after 5 wrong
 tries. At most 5 codes go to one address in an hour. The answer of the page
 is the same for a known and an unknown address. A session that opened with a
-code reads and works as the grant, and can register a passkey for the new
-device in its first 10 minutes. It changes no access and no other sign-in
-setting: those need a passkey.
+code reads and works as the grant, and can register a passkey in its first 10
+minutes. It changes no access and no other sign-in setting: those need a
+passkey. So an owner who joined with a code adds a passkey before they invite
+or revoke, and a person with no passkey who waited longer than 10 minutes
+signs in again with a code to add one.
 
 An email address is a second way into the account of a person: whoever reads
 that mailbox can sign in as them. Each person sets or clears their own

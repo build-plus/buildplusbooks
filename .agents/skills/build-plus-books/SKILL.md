@@ -24,7 +24,7 @@ Use `configure_books` for the name, currency, time zone, fiscal year start month
 
 Only an owner does this, on the request of the owner of the Books. Give the lowest role that does the work.
 
-- **A person who uses the browser:** `invite_person` takes a name, a role, and an optional email address. The result shows an invite link once. Give it to the owner to send through a private channel, and do not repeat it. The person opens it within 7 days and registers a passkey, then signs in at `/ledger`. When `emailed` is true, the Books sent the link.
+- **A person who uses the browser:** `invite_person` takes a name, a role, and an optional email address. The result shows an invite link once. Give it to the owner to send through a private channel, and do not repeat it. The person opens it within 7 days and registers a passkey, then signs in at `/ledger`. When `emailed` is true, the Books sent the link, and the person can also join with a code to that address in place of a passkey. A person with no passkey signs in with a code by email each time and cannot change the access.
 - **An agent, or a person who works through a tool with a token:** `grant_access` takes a name, a kind (`person` or `agent`), and a role. The result shows the token once. Give it to that person through a private channel and do not repeat it.
 - `revoke_access` takes the grant ID and a reason. It also ends the browser sessions of the grant and its open invite. `list_access` shows each grant and revoke, the person who signs in to each grant, and the open invites.
 - **A role change:** revoke the grant, then call `invite_person` with the `personId` of that person from `list_access`. They keep their passkeys and need no new link.

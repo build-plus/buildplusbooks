@@ -96,8 +96,11 @@ roles, and upgrade steps would add a second role model next to the grants.
 - **A token no longer opens the browser.** The view token is gone. The token
   of a person grant from before this change opens `/ledger/enroll` once, to
   register a passkey.
-- **Email is optional.** With a mail sender, a code by email signs a person
-  in on a new device. A session of a code changes no access.
+- **Email is optional, and a passkey is optional with it.** With a mail
+  sender, a code by email signs a person in, and a new person whose invite
+  has an address can join with a code and no passkey. Without a sender, a
+  passkey is the one way in. A session of a code changes no access, so the
+  mailbox of an owner alone cannot give or take access.
 - **A change of access needs a passkey check** in the last 10 minutes: an
   invite, a revoke, and a change to a passkey or an email address.
 
