@@ -180,6 +180,8 @@ copy.
   supplier. A save replaces the contact details. The Worker encrypts a tax
   registration number and shows its last four characters. No tool returns the
   full number. The year-end package holds it for an owner or an accountant.
+  Give a new Contact an `idempotencyKey`, as for a Journal Entry: a retry with
+  the same key and details returns the first Contact and adds no second one.
 - Invoices: `save_invoice`, `get_invoice`, `list_invoices`, `issue_invoice`,
   `void_invoice`, `record_invoice_payment`, `credit_invoice`,
   `apply_customer_credit`, `write_off_invoice`.

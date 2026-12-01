@@ -550,3 +550,32 @@ test('A bank row posted to an offset account names its Contact for the P&L by Co
 	assert.deepEqual([unknown.status, unknown.error], ['needs_review', 'Contact does not exist'])
 	assert.equal((await statement({ rowNumber: 3, billId: bill.id })).status, 'posted')
 })
+
+test('A retried create of a Contact with its idempotency key returns the first Contact', async (t) => {
+	const { owner } = await books(t)
+	const create = { name: 'Ridge Lumber', email: 'ap@ridge.example', tax: { registrationNumber: '12-3456789' }, idempotencyKey: 'contact-ridge' }
+	const first = await owner.call('save_contact', create)
+	const retry = await owner.call('save_contact', create)
+	assert.deepEqual(retry, first)
+	const ridge = async () => (await owner.call('list_contacts', { query: 'Ridge' })).contacts
+	const changesOf = async (entityId) => (await owner.call('list_changes', { entityType: 'contact', entityId })).changes
+	assert.equal((await ridge()).length, 1)
+	assert.deepEqual((await changesOf(first.id)).map(({ action }) => action), ['create'])
+
+	// A retry after an update returns the Contact as it is now.
+	const updated = await owner.call('save_contact', { id: first.id, revision: first.revision, name: 'Ridge Lumber Co' })
+	assert.deepEqual(await owner.call('save_contact', create), updated)
+	assert.deepEqual((await changesOf(first.id)).map(({ action }) => action), ['update', 'create'])
+
+	// The same key with another name or tax ID is refused, and an update takes no key.
+	await owner.refused('save_contact', { ...create, name: 'Ridge Supply' }, /belongs to a different Contact/)
+	await owner.refused('save_contact', { ...create, tax: { registrationNumber: '98-7654321' } }, /belongs to a different Contact/)
+	await owner.refused('save_contact', { id: first.id, revision: updated.revision, name: 'Ridge', idempotencyKey: 'other' }, /Only a save that creates a Contact/)
+
+	// Two creates with one key at once make one Contact.
+	const both = { name: 'Birch Concrete', idempotencyKey: 'contact-birch' }
+	const [left, right] = await Promise.all([owner.call('save_contact', both), owner.call('save_contact', both)])
+	assert.equal(left.id, right.id)
+	assert.equal((await owner.call('list_contacts', { query: 'Birch' })).contacts.length, 1)
+	assert.equal((await changesOf(left.id)).length, 1)
+})

@@ -9,7 +9,7 @@ import {
 	reverseJournalEntry,
 } from './core'
 import { currentActor } from './actor'
-import { changeStatement, diff } from './changes'
+import { changeStatement, diff, orderedJson } from './changes'
 
 export const id = z.string().trim().min(1).max(128)
 const shortText = z.string().trim().min(1).max(200)
@@ -73,10 +73,19 @@ export const saveContactSchema = contactDetails
 			})
 			.nullable()
 			.optional(),
+		/**
+		 * A key of the create, so a retry returns the first Contact. Only a
+		 * create takes one.
+		 */
+		idempotencyKey: z.string().trim().min(1).max(240).optional(),
 	})
 	.refine(
 		(input) => Boolean(input.id) === Boolean(input.revision),
 		'An existing Contact needs its ID and revision',
+	)
+	.refine(
+		(input) => !(input.id && input.idempotencyKey),
+		'Only a save that creates a Contact takes an idempotencyKey',
 	)
 
 export const listContactsSchema = z.strictObject({
@@ -453,13 +462,74 @@ function contactValues(name: string, details: z.infer<typeof contactDetails>, en
 	return { name, ...details, taxId: encryptedTaxId ? 'encrypted' : null }
 }
 
+/** The versions of the hash of a create, by the secret that keys it. `sha` has no secret. */
+const createHashVersions = ['v1', 'v1o', 'sha'] as const
+type CreateHashVersion = (typeof createHashVersions)[number]
+
+/**
+ * A hash of the input of a create with an idempotency key. The input can hold
+ * a tax registration number, so the hash is an HMAC with the secret that
+ * encrypts the number: LEDGER_TAX_KEY, else the owner token. It is null when
+ * the secret of `version` is not set.
+ */
+async function contactCreateHash(
+	keys: TaxKeys,
+	input: SaveContactInput,
+	version: CreateHashVersion = keys.taxKey ? 'v1' : keys.ownerToken ? 'v1o' : 'sha',
+) {
+	const { idempotencyKey: _key, ...fields } = input
+	const encoder = new TextEncoder()
+	const data = encoder.encode(JSON.stringify(orderedJson(fields)))
+	const secret = version === 'v1' ? keys.taxKey : version === 'v1o' ? keys.ownerToken : ''
+	if (secret === undefined) return null
+	const digest = version === 'sha'
+		? await crypto.subtle.digest('SHA-256', data)
+		: await crypto.subtle.sign('HMAC', await crypto.subtle.importKey(
+			'raw', encoder.encode('contact-create\n' + secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+		), data)
+	return version + '.' + Array.from(new Uint8Array(digest), (part) => part.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * The Contact that an earlier create with the idempotency key of `input`
+ * made, as it is now, or null when no create has the key. A key of a create
+ * with other details is refused.
+ */
+async function retriedContact(db: D1Database, keys: TaxKeys, input: SaveContactInput) {
+	if (!input.idempotencyKey) return null
+	const row = await db
+		.prepare('SELECT * FROM contacts WHERE create_key = ?')
+		.bind(input.idempotencyKey)
+		.first<PrivateContactRow & { create_hash: string }>()
+	if (!row) return null
+	const version = createHashVersions.find((name) => row.create_hash.startsWith(name + '.'))
+	const hash = version ? await contactCreateHash(keys, input, version) : null
+	if (hash === null) {
+		throw new LedgerError(
+			'The secret that checked this idempotency key changed. Find the Contact with list_contacts before you create it again',
+			409,
+		)
+	}
+	if (hash !== row.create_hash) {
+		throw new LedgerError(
+			'This idempotency key belongs to a different Contact, or LEDGER_TAX_KEY or the owner token changed since the first call. Find the Contact with list_contacts before you create it again',
+			409,
+		)
+	}
+	return readContact(row)
+}
+
 export async function saveContact(
 	db: D1Database,
 	input: SaveContactInput,
 	taxKeys: TaxKeys,
 ) {
+	// A retry of a create returns the Contact of the first call and writes nothing.
+	const retry = await retriedContact(db, taxKeys, input)
+	if (retry) return retry
 	const contactId = input.id ?? crypto.randomUUID()
 	const previous = input.id ? await findPrivateContact(db, input.id) : null
+	const createHash = input.idempotencyKey ? await contactCreateHash(taxKeys, input) : null
 	// A save names the revision it read, so the change record compares with that revision.
 	if (previous && previous.revision !== input.revision) staleDocument()
 	const existingTax = previous
@@ -523,14 +593,18 @@ export async function saveContact(
 					.bind(input.name, data, encryptedTaxId, lastFour, nextRevision, contactId)
 			: db
 					.prepare(`
-        INSERT INTO contacts (id, name, details, encrypted_tax_id, tax_last_four) VALUES (?, ?, ?, ?, ?)
+        INSERT INTO contacts (id, name, details, encrypted_tax_id, tax_last_four, create_key, create_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
       `)
-					.bind(contactId, input.name, data, encryptedTaxId, lastFour)
+					.bind(contactId, input.name, data, encryptedTaxId, lastFour, input.idempotencyKey ?? null, createHash)
 		await db.batch([
 			write,
 			changeStatement(db, { entityType: 'contact', entityId: contactId, ...change }),
 		])
 	} catch (error) {
+		// Two creates with one key at once: the unique index takes the first, and the second returns it.
+		const concurrent = await retriedContact(db, taxKeys, input)
+		if (concurrent) return concurrent
 		documentWriteError(error)
 	}
 	return {

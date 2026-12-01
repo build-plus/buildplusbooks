@@ -12,10 +12,11 @@
 - A long page, such as Settings, no longer scrolls the window past the sidebar.
 - The **Deploy to Cloudflare** button is retired. Deploy from a clone with `npm run deploy:book`. `package.json` no longer lists `cloudflare.bindings`.
 - A bank CSV row posted to an offset account can name its Contact in `contactId`, so card and bank charges show under their supplier in the P&L grouped by Contact.
+- `save_contact` takes an `idempotencyKey` on a create. A retry with the same key and details returns the first Contact instead of adding a second one.
 
 ### Upgrade from 0.4.0
 
-Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migrations `0018_mail_settings.sql` and `0023_browser_scenario_runs.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
+Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migrations `0018_mail_settings.sql` through `0023_browser_scenario_runs.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
 
 ## 0.4.0
 
