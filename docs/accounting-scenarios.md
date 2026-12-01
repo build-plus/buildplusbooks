@@ -208,6 +208,44 @@ The first January record stays with the reason of its reopen. The second January
 
 The Books are closed through 2026-01-31. The open period starts on 2026-02-01.
 
+## Accrue payroll across a period close
+
+The Workshop crew earns 600.00 in May and 400.00 in June. The company pays 1,000.00 in June. This example includes wages only. The payroll register gives the cost of the work in each period.
+
+### Accrue the May work
+
+Post 600.00 to Field Payroll for the Workshop and credit Accrued Payroll. Checking has no payroll payment in May.
+
+Entry 2. 2026-05-31. Manual entry. Posted by Owner token of the deployment.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Field Payroll | 600.00 |  |  | project = Workshop |
+| Accrued Payroll |  | 600.00 |  |  |
+
+The May close records an expense and a liability of 600.00. The Worker refuses a payment entry dated on the May cutoff after the close.
+
+### Clear the liability on payday
+
+Debit Accrued Payroll for the May amount and Field Payroll for the June work. Credit Checking for the full payment.
+
+Entry 3. 2026-06-05. Manual entry. Posted by Owner token of the deployment.
+
+| Ledger Account | Debit | Credit | Source | Coding |
+| --- | --- | --- | --- | --- |
+| Accrued Payroll | 600.00 |  |  |  |
+| Field Payroll | 400.00 |  |  | project = Workshop |
+| Checking |  | 1000.00 |  |  |
+
+The bank CSV returns **matched** for the payment. It links the statement row to the Journal Entry already posted. The May reports stay the same.
+
+| Period start | Through | Payroll expense for the period | Accrued Payroll at cutoff | Checking at cutoff |
+| --- | --- | --- | --- | --- |
+| 2026-05-01 | 2026-05-31 | 600.00 | 600.00 | 2000.00 |
+| 2026-06-01 | 2026-06-05 | 400.00 | 0.00 | 1000.00 |
+
+A manual accrual such as this counts as posted on both report bases today. See [Cash-basis reports](./decisions/cash-basis-reports.md#the-rules).
+
 ## Void an Invoice
 
 An issued Invoice is fixed. A void reverses its issue entry and keeps the Invoice with the status void. The balance due of the void Invoice is 0.00.
@@ -768,4 +806,4 @@ The test opens the D1 database file with SQLite and sends each statement below. 
 
 ## Check the Journal with Beancount
 
-The test writes each posted entry to [accounting-scenarios.beancount](./accounting-scenarios.beancount). It also writes each account balance from the P&L and the Balance Sheet of the Worker as a Beancount balance assertion at five dates. `bean-check` computes the balances from the entries and fails on a difference of one cent. The test also checks that Beancount refuses an entry that does not balance.
+The test writes each posted entry of the reference Books to [accounting-scenarios.beancount](./accounting-scenarios.beancount). It also writes each account balance from the P&L and the Balance Sheet of the Worker as a Beancount balance assertion at five dates. `bean-check` computes the balances from the entries and fails on a difference of one cent. The test also checks that Beancount refuses an entry that does not balance.

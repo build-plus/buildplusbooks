@@ -126,7 +126,7 @@ const side = (amount) => amount === '0' ? '' : dollars(amount)
 
 const code = (text) => '`' + text.replaceAll('|', '\\|') + '`'
 
-export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation, rulebook }) {
+export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation, rulebook, payroll }) {
 	const ruleScenario = rulebook.runs[0].result.scenario
 	const rulebookReferences = new Map(rulebook.references)
 	const failedAtClose = rulebook.close.checks.find(({ check }) => check === 'scenarios_pass')
@@ -178,6 +178,16 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 			[...close.status.closes].reverse().map(closeRow),
 		),
 		'The Books are closed through ' + close.status.closedThrough + '. The open period starts on ' + close.status.openFrom + '.',
+		'## Accrue payroll across a period close',
+		'The Workshop crew earns 600.00 in May and 400.00 in June. The company pays 1,000.00 in June. This example includes wages only. The payroll register gives the cost of the work in each period.',
+		showEntry(payroll.entries[0], references),
+		'The May close records an expense and a liability of ' + dollars(payroll.closed.snapshot.liabilities) + '. The Worker refuses a payment entry dated on the May cutoff after the close.',
+		showEntry(payroll.entries[1], references),
+		'The bank CSV returns **' + payroll.bankStatus + '** for the payment. It links the statement row to the Journal Entry already posted. The May reports stay the same.',
+		table(['Period start', 'Through', 'Payroll expense for the period', 'Accrued Payroll at cutoff', 'Checking at cutoff'],
+			payroll.periods.map(([profit, sheet]) => [profit.from, profit.to, dollars(profit.expenses),
+				dollars(accountAmount(sheet, 'accrued-payroll')), dollars(accountAmount(sheet, 'checking'))])),
+		'A manual accrual such as this counts as posted on both report bases today. See [Cash-basis reports](./decisions/cash-basis-reports.md#the-rules).',
 		'## Void an Invoice',
 		'An issued Invoice is fixed. A void reverses its issue entry and keeps the Invoice with the status void. The balance due of the void Invoice is 0.00.',
 		...voided.entries.map((action) => showEntry(action, references)),
@@ -279,7 +289,7 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		'The test opens the D1 database file with SQLite and sends each statement below. No statement goes through the Worker. The database refuses each one, and the Journal and the close records are the same after the attempts. A balanced entry in the open period with the next entry number posts with the same statements.',
 		table(['Attempt', 'Statement', 'Response of the database'], guards.map(([action, sql, response]) => [action, code(sql), response])),
 		'## Check the Journal with Beancount',
-		'The test writes each posted entry to [accounting-scenarios.beancount](./accounting-scenarios.beancount). It also writes each account balance from the P&L and the Balance Sheet of the Worker as a Beancount balance assertion at five dates. `bean-check` computes the balances from the entries and fails on a difference of one cent. The test also checks that Beancount refuses an entry that does not balance.',
+		'The test writes each posted entry of the reference Books to [accounting-scenarios.beancount](./accounting-scenarios.beancount). It also writes each account balance from the P&L and the Balance Sheet of the Worker as a Beancount balance assertion at five dates. `bean-check` computes the balances from the entries and fails on a difference of one cent. The test also checks that Beancount refuses an entry that does not balance.',
 	].join('\n\n') + '\n'
 
 	if (process.env.UPDATE_SCENARIOS === '1') {

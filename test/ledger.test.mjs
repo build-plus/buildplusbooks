@@ -13,7 +13,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { checkScenarioDocument } from './accounting-scenarios.mjs'
 import { beanCheck, beanCheckCommand, beancountLedger } from './beancount.mjs'
 import { acceptInvite, Authenticator, cookieOf, enrollSession, ownerSession, passkeySignIn, personSession, postJson } from './webauthn.mjs'
-import { configWithoutDocuments, documentsByDefault } from './worker.mjs'
+import { configWithoutDocuments, connect as connectWorker, documentsByDefault } from './worker.mjs'
 
 const agentToken = 'test-only-agent-58c9a91059d44c16'
 const taxKey = Buffer.alloc(32, 51).toString('base64')
@@ -504,7 +504,9 @@ async function scenarioRulebook(t) {
 		// The file groups the scenarios by their first tag, and the check lists them by ID.
 		const sorted = (rows) => rows.map((row) => row.join('\t')).sort()
 		assert.deepEqual(sorted(checksOfFile(markdown)), sorted(checksOfPage(checked.body)))
-		assert.equal((await (await get('/ledger/scenarios.md?bundled=1')).text()).includes('### Issue, collect, and reverse'), true)
+		const bundled = await (await get('/ledger/scenarios.md?bundled=1')).text()
+		assert.match(bundled, /^### Issue, collect, and reverse$/m)
+		if (!updateDocuments) assert.match(bundled, /^### Accrue payroll across a period close$/m)
 		const oneFile = await (await get('/ledger/scenarios.md?scenario=' + id)).text()
 		for (const text of ['1 of 1 scenario passes', '## Revisions', 'Changed the confirmed on, checks', 'First revision', '## Recorded runs', 'Period close', 'Statement import', 'Outside accountant']) {
 			assert.equal(oneFile.includes(text), true, text)
@@ -654,7 +656,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	const reconciliation = { runs: [], refusals: [], guards: [], entries: [], references: [] }
 	const close = { refusals: [] }
 	const guards = []
-	let rulebook
+	let rulebook, payroll
 
 	await t.test('Only the agent token opens the tools', async () => {
 		assert.equal((await fetch(url + '/mcp', { method: 'POST' })).status, 401)
@@ -2767,6 +2769,72 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		rulebook = await scenarioRulebook(step)
 	})
 
+	await t.test('Payroll that spans a close records each period’s cost and clears the accrual on payday', async (step) => {
+		const { url } = await startWorker(step)
+		const { call, refused } = await connectWorker(step, url, agentToken)
+		await call('configure_books', {
+			name: 'Payroll Cutoff Books', currency: 'USD', timeZone: 'UTC',
+			accounts: [
+				account('checking', 'Checking', 'asset', 'debit'),
+				account('capital', 'Contributed Capital', 'equity', 'credit'),
+				account('field-payroll', 'Field Payroll', 'expense', 'debit'),
+				account('accrued-payroll', 'Accrued Payroll', 'liability', 'credit'),
+			],
+			dimensions: [{ id: 'project', name: 'Project', values: ['Workshop'] }],
+		})
+		const project = { project: 'Workshop' }
+		const post = (postingDate, memo, lines) => call('post_journal_entry', { postingDate, idempotencyKey: memo, memo, lines })
+		const mayEnd = '2026-05-31'
+		const payday = '2026-06-05'
+		const mayRange = { from: '2026-05-01', to: mayEnd }
+		await post('2026-05-01', 'Fund checking', [line('checking', '200000'), line('capital', '-200000')])
+		const accrual = await post(mayEnd, 'Accrue May field payroll', [
+			line('field-payroll', '60000', project), line('accrued-payroll', '-60000'),
+		])
+		const closed = await call('close_period', { periodEnd: mayEnd, note: 'May payroll accrual recorded' })
+		assert.equal(closed.periodEnd, mayEnd)
+		assert.ok(closed.checks.every(({ passed }) => passed))
+		assert.deepEqual([closed.snapshot.expenses, closed.snapshot.liabilities], ['60000', '60000'])
+		await refused('post_journal_entry', {
+			postingDate: mayEnd, idempotencyKey: 'Backdated payroll', lines: [
+				line('accrued-payroll', '60000'), line('field-payroll', '40000', project), line('checking', '-100000'),
+			],
+		}, /closed through 2026-05-31/)
+
+		const payment = await post(payday, 'Pay field payroll', [
+			line('accrued-payroll', '60000'), line('field-payroll', '40000', project), line('checking', '-100000'),
+		])
+		const input = {
+			accountId: 'checking', csv: 'Date,Details,Amount\n2026-06-05,Workshop payroll,-1000.00\n',
+			mapping: { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } },
+		}
+		const preview = (await call('import_bank_csv', { ...input, mode: 'preview' })).rows[0]
+		const match = preview.candidates.find(({ kind, journalEntryId }) => kind === 'match' && journalEntryId === payment.id)
+		assert.ok(match, 'The bank row should match the payroll payment already in the Journal.')
+		const imported = (await call('import_bank_csv', {
+			...input, mode: 'post', rows: [{ rowNumber: 2, matchJournalLineId: match.journalLineId }],
+		})).rows[0]
+		assert.deepEqual([imported.status, imported.journalEntryId], ['matched', payment.id])
+		assert.equal((await call('list_journal_entries')).entries.length, 3)
+
+		const [accruedEntry, paidEntry] = await Promise.all([accrual, payment].map(({ id }) => call('get_journal_entry', { entryId: id })))
+		const [mayProfit, juneProfit, maySheet, juneSheet] = await Promise.all([
+			call('get_profit_and_loss', mayRange), call('get_profit_and_loss', { from: '2026-06-01', to: payday }),
+			call('get_balance_sheet', { asOf: mayEnd }), call('get_balance_sheet', { asOf: payday }),
+		])
+		assert.deepEqual([mayProfit.expenses, juneProfit.expenses], ['60000', '40000'])
+		assert.deepEqual([maySheet.liabilities, juneSheet.liabilities], ['60000', '0'])
+		assert.deepEqual([maySheet.assets, juneSheet.assets], ['200000', '100000'])
+		assert.equal((await call('get_close_status')).closedThrough, mayEnd)
+		payroll = {
+			entries: [
+				{ title: 'Accrue the May work', explanation: 'Post 600.00 to Field Payroll for the Workshop and credit Accrued Payroll. Checking has no payroll payment in May.', entry: accruedEntry },
+				{ title: 'Clear the liability on payday', explanation: 'Debit Accrued Payroll for the May amount and Field Payroll for the June work. Credit Checking for the full payment.', entry: paidEntry },
+			],
+			periods: [[mayProfit, maySheet], [juneProfit, juneSheet]], closed, bankStatus: imported.status,
+		}
+	})
+
 	await t.test('The scenario documents match the Journal and reports of the Worker', async () => {
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
@@ -2810,7 +2878,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		])
 		await checkScenarioDocument({
 			sales, invoice: issued, profitReports, balanceSheets, references, close, guards, voided, access, bills, settlement, statements, bank,
-			reconciliation, rulebook,
+			reconciliation, rulebook, payroll,
 			csv: {
 				payments,
 				first: { label: 'First export', rows: matched.rows },
