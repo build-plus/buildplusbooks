@@ -294,7 +294,7 @@ these posts one Journal Entry.
 | Overpayment of an Invoice | The same tools | The part above the balance due goes to the customer credit account and names the Contact |
 | Use of a customer credit | `apply_customer_credit` | Customer credit account against the receivable |
 | Credit for a discount, a return, or a price correction | `credit_invoice` | Revenue and tax against the receivable |
-| Bad debt | `write_off_invoice` | An Expense account against the receivable |
+| Bad debt | `write_off_invoice` | The allowance for credit losses (`allowanceAccountId`) or an Expense account (`expenseAccountId`) against the receivable |
 | Cancel a document with no payments | `void_invoice`, `void_bill` | The reversal of the first entry |
 
 `reverse_journal_entry` reverses a payment, a credit, or a write-off and

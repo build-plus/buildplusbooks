@@ -42,10 +42,14 @@ export const creditInvoiceSchema = z.strictObject({
 export const writeOffInvoiceSchema = z.strictObject({
 	...base,
 	amount: amount.optional(),
-	expenseAccountId: accountId,
+	expenseAccountId: accountId.optional()
+		.describe('The direct method: an Expense account, such as bad debt, takes the loss on the posting date.'),
+	allowanceAccountId: accountId.optional()
+		.describe('The allowance method: the Asset account that holds the allowance for credit losses as a credit balance. The write-off lowers the allowance and posts no expense.'),
 	coding: coding.optional(),
 	reason: z.string().trim().min(1).max(500),
-})
+}).refine(({ expenseAccountId, allowanceAccountId }) => Boolean(expenseAccountId) !== Boolean(allowanceAccountId),
+	'Give expenseAccountId for the direct method or allowanceAccountId for the allowance method, not both.')
 export const applyCustomerCreditSchema = z.strictObject({ ...base, amount })
 export const agingSchema = z.strictObject({ asOf: date.optional() })
 
@@ -207,15 +211,27 @@ export async function creditInvoice(db: D1Database, input: z.infer<typeof credit
 	})
 }
 
-/** Writes off part or all of the balance due of an Invoice to an Expense account, such as bad debt. */
+/**
+ * Writes off part or all of the balance due of an Invoice. The direct method
+ * debits an Expense account, such as bad debt. The allowance method debits
+ * the allowance for credit losses, an Asset account with a credit balance,
+ * so the loss stays in the period of its estimate. See
+ * docs/decisions/credit-loss-allowance.md.
+ */
 export async function writeOffInvoice(db: D1Database, input: z.infer<typeof writeOffInvoiceSchema>) {
-	await requireAccount(db, input.expenseAccountId, 'expense', 'the write-off')
+	const debitAccountId = input.allowanceAccountId ?? input.expenseAccountId
+	if (!debitAccountId) throw new LedgerError('Give expenseAccountId or allowanceAccountId for the write-off')
+	if (input.allowanceAccountId) await requireAccount(db, input.allowanceAccountId, 'asset', 'the allowance for credit losses')
+	else await requireAccount(db, debitAccountId, 'expense', 'the write-off')
 	return settle(db, input, 'invoice_write_off', async (invoice, balance) => {
+		if (debitAccountId === invoice.receivableAccountId) {
+			throw new LedgerError('Choose the allowance account, not the receivable account. The allowance is a separate Asset account with a credit balance')
+		}
 		const written = input.amount ? BigInt(input.amount) : balance
 		if (written > balance) throw new LedgerError('The write-off is more than the balance due', 409)
 		return {
 			applied: written,
-			lines: [{ accountId: input.expenseAccountId, amount: written.toString(), coding: input.coding }],
+			lines: [{ accountId: debitAccountId, amount: written.toString(), coding: input.coding }],
 			memo: `Write-off of Invoice ${invoice.number}: ${input.reason}`,
 		}
 	})

@@ -26,6 +26,7 @@ Books. Agents load the
 - [Bank reconciliation](./decisions/bank-reconciliation.md)
 - [Access and attribution](./decisions/access-and-attribution.md)
 - [Document balances from the Journal](./decisions/document-balances.md)
+- [Write-offs against an allowance for credit losses](./decisions/credit-loss-allowance.md)
 - [Cash-basis reports from the accrual Journal](./decisions/cash-basis-reports.md)
 - [Exports and the year-end package](./decisions/exports.md)
 

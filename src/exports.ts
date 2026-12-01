@@ -538,7 +538,8 @@ async function contactsPaid(db: D1Database, scope: { from: string; to: string; t
 		JOIN accounts AS account ON account.id = line.account_id
 		WHERE entry.posted = 1 AND entry.sequence <= ?1 AND entry.posting_date BETWEEN ?2 AND ?3
 			AND entry.contact_id IS NOT NULL AND account.classification = 'asset'
-			AND (line.source_type IS NULL OR line.source_type NOT IN ('invoice', 'invoice_line', 'bill', 'bill_line'))
+			-- A write-off against the allowance debits an Asset account and moves no money.
+			AND (line.source_type IS NULL OR line.source_type NOT IN ('invoice', 'invoice_line', 'bill', 'bill_line', 'invoice_write_off'))
 			AND line.account_id NOT IN (
 				SELECT receivable_account_id FROM books WHERE receivable_account_id IS NOT NULL
 				UNION SELECT receivable_account_id FROM invoices WHERE receivable_account_id IS NOT NULL
