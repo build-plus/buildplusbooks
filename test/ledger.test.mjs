@@ -3056,7 +3056,33 @@ test('The migration of the scenario rulebook keeps each saved scenario and start
 
 // A deployment with no LEDGER_TAX_KEY in its secrets file.
 // The Worker then encrypts with a key derived from the owner token.
-// The rebuild of bank_import_rows in migration 0004 keeps each row. This test
+// D1 keeps no planner statistics, so SQLite plans the statement rule of a
+// scenario from the indexes alone. This test loads each migration with no
+// ANALYZE and reads the plan of the query in src/scenarios.ts. Each step of the chain finds the reclasses of an
+// entry by the source index. The unique index of reverses_entry_id, where IS
+// NULL matches almost every entry, made each step scan the Journal, and a rule
+// of a few hundred rows overloaded D1.
+test('A statement rule finds each reclass by the source index with no planner statistics', async () => {
+	const directory = new URL('../migrations/', import.meta.url)
+	const database = new DatabaseSync(':memory:')
+	for (const name of (await readdir(directory)).filter((file) => file.endsWith('.sql')).sort()) {
+		database.exec(await readFile(new URL(name, directory), 'utf8'))
+	}
+	const source = await readFile(new URL('../src/scenarios.ts', import.meta.url), 'utf8')
+	const start = source.indexOf('async function readStatementRule')
+	const sql = source.slice(source.indexOf('db.prepare(`', start) + 'db.prepare(`'.length, source.indexOf('`).bind(', start))
+		.replace('${violationLimit}', '50')
+	assert.match(sql, /WITH RECURSIVE matched/)
+	const plan = database.prepare('EXPLAIN QUERY PLAN ' + sql)
+		.all('cash', null, null, JSON.stringify(['Transfer']), JSON.stringify(['savings']))
+		.map(({ detail }) => detail)
+	const reclassSteps = plan.filter((detail) => /^SEARCH reclass /.test(detail))
+	assert.ok(reclassSteps.includes('SEARCH reclass USING INDEX journal_entry_source (source_type=? AND source_id=?)'), plan.join('\n'))
+	assert.deepEqual(plan.filter((detail) => /^(SCAN|SEARCH) (reclass|reversal|journal_entries|entry|corrected)\b/.test(detail) && !/ USING (INDEX|PRIMARY KEY)/.test(detail)), [])
+	assert.deepEqual(reclassSteps.filter((detail) => detail.includes('reverses_entry_id')), [])
+})
+
+
 // loads the migrations before it, adds rows in SQLite, and runs it.
 test('The migration that orders statement rows keeps each row and its guards', async () => {
 	const directory = new URL('../migrations/', import.meta.url)

@@ -268,18 +268,20 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)
 		),
 		-- named is null for an entry whose each line counts, and the corrected entry for one that names it only on lines.
+		-- D1 keeps no planner statistics. CROSS JOIN looks up each step from the chain by the source index, and the
+		-- unary + keeps the planner off the unique index of reverses_entry_id, where IS NULL matches almost every entry.
 		chain(row_id, entry_id, named) AS (
 			SELECT id, journal_entry_id, NULL FROM matched
 			UNION
-			SELECT chain.row_id, reclass.id, NULL FROM chain JOIN journal_entries AS reclass
+			SELECT chain.row_id, reclass.id, NULL FROM chain CROSS JOIN journal_entries AS reclass
 				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
-					AND reclass.reverses_entry_id IS NULL
+					AND +reclass.reverses_entry_id IS NULL
 			UNION
 			-- A reversal copies the sources of its lines, so only the reversal branch below reaches it.
-			SELECT chain.row_id, reclass.id, chain.entry_id FROM chain JOIN journal_lines AS named
+			SELECT chain.row_id, reclass.id, chain.entry_id FROM chain CROSS JOIN journal_lines AS named
 				ON named.source_type = 'reclass' AND named.source_id = chain.entry_id
 			JOIN journal_entries AS reclass ON reclass.id = named.entry_id AND reclass.posted = 1
-				AND reclass.reverses_entry_id IS NULL
+				AND +reclass.reverses_entry_id IS NULL
 				AND NOT (reclass.source_type IS 'reclass' AND reclass.source_id IS chain.entry_id)
 			UNION
 			SELECT chain.row_id, reversal.id, chain.named FROM chain JOIN journal_entries AS reversal
