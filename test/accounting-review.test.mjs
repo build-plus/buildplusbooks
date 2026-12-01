@@ -918,3 +918,58 @@ test('Document payment, credit, write-off, and customer credit retries reject di
 		billId: bill.id, amount: '3000', postingDate: '2026-01-20', accountId: 'savings', idempotencyKey: 'bill-pay-1',
 	}, /idempotency key already belongs/)
 })
+
+test('Statement of cash flows reclassifies asset disposal gains, losses, and derecognized accumulated depreciation (ASC 230)', async (t) => {
+	const { owner, post } = await books(t)
+	await owner.call('configure_books', {
+		accounts: [
+			account('cash', 'Checking', 'asset', 'debit', { section: 'cash' }),
+			account('equipment', 'Equipment', 'asset', 'debit', { section: 'noncurrent', cashFlow: 'investing' }),
+			account('accum-depr', 'Accumulated Depreciation', 'asset', 'credit', { section: 'noncurrent', cashFlow: 'operating' }),
+			account('depr-exp', 'Depreciation Expense', 'expense', 'debit', { section: 'operating' }),
+			account('gain-disposal', 'Gain on Disposal', 'revenue', 'credit', { section: 'other' }),
+			account('loss-disposal', 'Loss on Disposal', 'expense', 'debit', { section: 'other' }),
+			account('interest-income', 'Interest Income', 'revenue', 'credit', { section: 'other' }),
+			account('capital', 'Owner Capital', 'equity', 'credit', { cashFlow: 'financing' }),
+			account('loan', 'Bank Loan', 'liability', 'credit', { section: 'noncurrent', cashFlow: 'financing' }),
+		],
+	})
+	// Capital +20,000, buy Equipment -10,000, depreciate 4,000, sell Equipment for 7,500 (+1,500 gain).
+	await post('2026-01-01', [line('cash', '2000000'), line('capital', '-2000000')])
+	await post('2026-01-02', [line('equipment', '1000000'), line('cash', '-1000000')])
+	await post('2026-01-31', [line('depr-exp', '400000'), line('accum-depr', '-400000')])
+	await post('2026-02-01', [
+		line('cash', '750000'), line('accum-depr', '400000'), line('equipment', '-1000000'), line('gain-disposal', '-150000'),
+	])
+	// Regular other-section Interest Income (+500) must stay in Operating (ASC 230-10-45-16).
+	await post('2026-02-15', [line('cash', '50000'), line('interest-income', '-50000')])
+
+	const cfGain = await owner.call('get_cash_flow', { from: '2026-01-01', to: '2026-02-28' })
+	// Operating = netProfit (-4000 + 1500 + 500 = -2000) + depr (+4000) - gain (-1500) = +500 (interest income).
+	assert.equal(cfGain.operating.total, '50000')
+	// Investing = -10,000 buy + 7,500 sale proceeds = -2,500.
+	assert.equal(cfGain.investing.total, '-250000')
+	assert.equal(cfGain.financing.total, '2000000')
+	assert.equal(cfGain.netChange, '1800000')
+
+	// Now buy a second asset (-6,000), depreciate 1,000, and sell at a loss for 4,200 (-800 loss).
+	await post('2026-03-01', [line('equipment', '600000'), line('cash', '-600000')])
+	await post('2026-03-15', [line('depr-exp', '100000'), line('accum-depr', '-100000')])
+	await post('2026-03-20', [
+		line('cash', '420000'), line('accum-depr', '100000'), line('loss-disposal', '80000'), line('equipment', '-600000'),
+	])
+	const cfMarch = await owner.call('get_cash_flow', { from: '2026-03-01', to: '2026-03-31' })
+	// Operating = netProfit (-1000 - 800 = -1800) + depr (+1000) + loss (+800) = 0.
+	assert.equal(cfMarch.operating.total, '0')
+	// Investing = -6,000 buy + 4,200 sale proceeds = -1,800.
+	assert.equal(cfMarch.investing.total, '-180000')
+	assert.equal(cfMarch.netChange, '-180000')
+
+	// Debt extinguishment at a gain: draw loan +5,000, settle for 4,600 (+400 gain) -> Financing = +400, Operating = 0.
+	await post('2026-04-01', [line('cash', '500000'), line('loan', '-500000')])
+	await post('2026-04-15', [line('loan', '500000'), line('cash', '-460000'), line('gain-disposal', '-40000')])
+	const cfApril = await owner.call('get_cash_flow', { from: '2026-04-01', to: '2026-04-30' })
+	assert.equal(cfApril.operating.total, '0')
+	assert.equal(cfApril.financing.total, '40000')
+	assert.equal(cfApril.netChange, '40000')
+})

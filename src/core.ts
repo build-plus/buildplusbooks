@@ -1656,12 +1656,21 @@ export async function getCashFlow(db: D1Database, { from, to }: z.infer<typeof c
     );
   }
   const before = new Map(start.accounts.map(({ accountId, signedAmount }) => [accountId, BigInt(signedAmount)]));
+  const byId = new Map(end.accounts.map((account) => [account.accountId, account]));
   const netProfit = -period.totals.revenue - period.totals.expense;
   let cashAtStart = 0n;
   let cashAtEnd = 0n;
-  const items: Record<Activity, { accountId: string; accountName: string; classification: string; amount: string }[]> =
-    { operating: [], investing: [], financing: [] };
+  const effects: Record<Activity, Map<string, bigint>> = {
+    operating: new Map(),
+    investing: new Map(),
+    financing: new Map(),
+  };
   const totals: Record<Activity, bigint> = { operating: netProfit, investing: 0n, financing: 0n };
+  const addEffect = (activity: Activity, accountId: string, delta: bigint) => {
+    if (delta === 0n) return;
+    totals[activity] += delta;
+    effects[activity].set(accountId, (effects[activity].get(accountId) ?? 0n) + delta);
+  };
   for (const account of end.accounts) {
     if (isProfit(account.classification)) continue;
     const opening = before.get(account.accountId) ?? 0n;
@@ -1672,16 +1681,81 @@ export async function getCashFlow(db: D1Database, { from, to }: z.infer<typeof c
       continue;
     }
     // A debit to an account that is not cash uses cash, and a credit provides it.
-    const effect = opening - closing;
-    const activity = account.cashFlow ?? "operating";
-    totals[activity] += effect;
-    if (effect !== 0n) {
-      items[activity].push({
-        accountId: account.accountId, accountName: account.accountName, classification: account.classification,
-        amount: effect.toString(),
-      });
+    addEffect(account.cashFlow ?? "operating", account.accountId, opening - closing);
+  }
+
+  // ASC 230-10-45-12 & 230-10-45-28: when an entry disposes of an investing asset or extinguishes
+  // a financing liability alongside a credit-normal operating contra-asset (such as accumulated
+  // depreciation) or a non-operating gain/loss (section 'other'), reclassify those lines out of
+  // operating activities and into the investing or financing activity of the transaction.
+  const nonOperatingIds = end.accounts
+    .filter((account) => !isProfit(account.classification) && account.section !== "cash" && (account.cashFlow === "investing" || account.cashFlow === "financing"))
+    .map((account) => account.accountId);
+  const contraOperatingIds = new Set(end.accounts
+    .filter((account) => account.classification === "asset" && account.normalBalance === "credit" && account.section !== "cash" && (account.cashFlow ?? "operating") === "operating")
+    .map((account) => account.accountId));
+  const otherProfitIds = new Set(end.accounts
+    .filter((account) => isProfit(account.classification) && account.section === "other")
+    .map((account) => account.accountId));
+  const candidateIds = [...contraOperatingIds, ...otherProfitIds];
+  if (nonOperatingIds.length && candidateIds.length) {
+    const { results: disposalLines } = await db.prepare(`
+      SELECT line.entry_id AS entryId, line.account_id AS accountId, CAST(line.amount AS TEXT) AS amount
+      FROM journal_lines AS line
+      JOIN journal_entries AS entry ON entry.id = line.entry_id
+      WHERE entry.posted = 1 AND entry.posting_date BETWEEN ?1 AND ?2
+        AND entry.id IN (
+          SELECT DISTINCT l1.entry_id FROM journal_lines AS l1
+          JOIN journal_entries AS e1 ON e1.id = l1.entry_id
+          WHERE e1.posted = 1 AND e1.posting_date BETWEEN ?1 AND ?2
+            AND l1.account_id IN (SELECT value FROM json_each(?3))
+        )
+        AND entry.id IN (
+          SELECT DISTINCT l2.entry_id FROM journal_lines AS l2
+          JOIN journal_entries AS e2 ON e2.id = l2.entry_id
+          WHERE e2.posted = 1 AND e2.posting_date BETWEEN ?1 AND ?2
+            AND l2.account_id IN (SELECT value FROM json_each(?4))
+        )
+    `).bind(from, to, JSON.stringify(nonOperatingIds), JSON.stringify(candidateIds))
+      .all<{ entryId: string; accountId: string; amount: string }>();
+    const byEntry = new Map<string, { accountId: string; amount: string }[]>();
+    for (const line of disposalLines) {
+      const list = byEntry.get(line.entryId) ?? [];
+      list.push(line);
+      byEntry.set(line.entryId, list);
+    }
+    for (const lines of byEntry.values()) {
+      const activities = new Set<Activity>();
+      for (const line of lines) {
+        const account = byId.get(line.accountId);
+        if (account && !isProfit(account.classification) && account.section !== "cash" && (account.cashFlow === "investing" || account.cashFlow === "financing")) {
+          activities.add(account.cashFlow);
+        }
+      }
+      if (activities.size !== 1) continue;
+      const target = [...activities][0]!;
+      for (const line of lines) {
+        if (!contraOperatingIds.has(line.accountId) && !otherProfitIds.has(line.accountId)) continue;
+        const delta = BigInt(line.amount);
+        addEffect("operating", line.accountId, delta);
+        addEffect(target, line.accountId, -delta);
+      }
     }
   }
+
+  const itemsOf = (activity: Activity) => end.accounts
+    .flatMap((account) => {
+      const amount = effects[activity].get(account.accountId) ?? 0n;
+      return amount === 0n ? [] : [{
+        accountId: account.accountId, accountName: account.accountName, classification: account.classification,
+        amount: amount.toString(),
+      }];
+    });
+  const items: Record<Activity, { accountId: string; accountName: string; classification: string; amount: string }[]> = {
+    operating: itemsOf("operating"),
+    investing: itemsOf("investing"),
+    financing: itemsOf("financing"),
+  };
   const netChange = totals.operating + totals.investing + totals.financing;
   if (netChange !== cashAtEnd - cashAtStart) throw new Error("The cash flows do not add up to the change in cash.");
   return {

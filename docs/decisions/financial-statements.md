@@ -106,9 +106,18 @@ accounts hold and does not guess.
 - **The current portion of long-term debt.** A loan account has one section.
   Keep the part due within a year in an account of its own, or post the
   reclassification at the year end.
+- **Complex multi-activity disposals.** Single-activity asset disposals and debt
+  extinguishments that pair an `investing` or `financing` account with a
+  credit-normal operating contra-asset (such as accumulated depreciation) or a
+  `section: "other"` gain/loss account are automatically reclassified out of
+  operating activities into the transaction's investing or financing section
+  (ASC 230-10-45-12, 230-10-45-28). Compound entries that mix both investing
+  and financing accounts in one entry are left unadjusted; review those in
+  `get_account_ledger`.
 - **Balances on the other side.** A receivable account with a credit balance
   or a bank account with an overdraft stays in its section with a negative
-  amount.
+  amount (rather than reclassifying bank overdrafts as current liabilities /
+  financing under ASC 210-20 and ASC 230).
 - **The other statements and the notes.** The Worker has no statement of
   changes in equity and no statement of comprehensive income. Books with no
   other comprehensive income need none of the second (ASC 220-10-15-3).
