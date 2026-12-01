@@ -250,7 +250,8 @@ export function ruleCovers({ match }: StatementRule, row: { bankDate: string; de
  * line of a reclass, such as the second bank account of a transfer that a
  * reclass moved there, starts at the entry that the reclass corrects, so its
  * other side is the net of that entry and its corrections, as for a row of
- * the entry itself. The other side of a
+ * the entry itself, and of the other lines of its own entry. Each line counts
+ * once. The other side of a
  * row is each other line of its entry, plus the lines of each entry that
  * names that entry with the source `reclass`, and of the reversal of such an
  * entry. An entry that names it only on lines adds those lines and no other,
@@ -294,6 +295,9 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 				WHERE entry.id = start.entry_id AND entry.source_type = 'reclass'
 			)
 			UNION
+			-- The entry of the row counts as a whole too, such as the fee line of a reclass that names no entry.
+			SELECT id, journal_entry_id, NULL FROM matched
+			UNION
 			SELECT chain.row_id, reclass.id, NULL FROM chain CROSS JOIN journal_entries AS reclass
 				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
 					AND +reclass.reverses_entry_id IS NULL
@@ -308,13 +312,20 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 			SELECT chain.row_id, reversal.id, chain.named FROM chain JOIN journal_entries AS reversal
 				ON reversal.reverses_entry_id = chain.entry_id AND reversal.posted = 1
 		),
-		net AS (
-			SELECT chain.row_id, line.account_id, SUM(line.amount) AS amount
-			FROM chain JOIN matched ON matched.id = chain.row_id
-			JOIN journal_lines AS line ON line.entry_id = chain.entry_id
+		-- Each line once, though the chain can reach its entry as a whole and by a line that names another entry.
+		-- An entry that counts as a whole leaves out a line that moves the amount of an entry outside the chain.
+		counted AS (
+			SELECT DISTINCT chain.row_id, line.id, line.account_id, line.amount
+			FROM chain JOIN journal_lines AS line ON line.entry_id = chain.entry_id
 			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = ?1)
-				AND (chain.named IS NULL OR (line.source_type = 'reclass' AND line.source_id = chain.named))
-			GROUP BY chain.row_id, line.account_id HAVING SUM(line.amount) != 0
+				AND CASE WHEN chain.named IS NULL
+					THEN line.source_type IS NOT 'reclass'
+						OR line.source_id IN (SELECT entry_id FROM chain AS member WHERE member.row_id = chain.row_id)
+					ELSE line.source_type = 'reclass' AND line.source_id = chain.named END
+		),
+		net AS (
+			SELECT row_id, account_id, SUM(amount) AS amount FROM counted
+			GROUP BY row_id, account_id HAVING SUM(amount) != 0
 		),
 		broken AS (SELECT DISTINCT row_id FROM net WHERE account_id NOT IN (SELECT value FROM json_each(?5)))
 		SELECT (SELECT COUNT(*) FROM matched) AS rows, (SELECT COUNT(*) FROM broken) AS violations,

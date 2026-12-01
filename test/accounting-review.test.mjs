@@ -698,7 +698,7 @@ test('configure_books removes an account that nothing uses and refuses one in us
 
 test('A statement rule follows a row that links a reclass line back to the entry that the reclass corrects', async (t) => {
 	const { owner, key, post } = await books(t)
-	await owner.call('configure_books', { accounts: [account('savings', 'Savings', 'asset', 'debit')] })
+	await owner.call('configure_books', { accounts: [account('savings', 'Savings', 'asset', 'debit'), account('fees', 'Bank Fees', 'expense', 'debit')] })
 	await post('2025-12-31', [line('cash', '500000'), line('capital', '-500000')])
 	const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
 	const statement = async (accountId, csv, row) => (await owner.call('import_bank_csv', { mode: 'post', csv, accountId, mapping, rows: [row] })).rows[0]
@@ -717,12 +717,12 @@ test('A statement rule follows a row that links a reclass line back to the entry
 	const rule = (accountId, allowedAccountIds) => ({ kind: 'statement_rule', accountId, match: { descriptionIncludes: ['Transfer'] }, allowedAccountIds, minRows: 1 })
 	await owner.call('upsert_accounting_scenario', {
 		id: 'transfers', title: 'Transfers between checking and savings', expectedRevision: 0,
-		checks: [rule('savings', ['cash']), rule('cash', ['savings'])],
+		checks: [rule('savings', ['cash', 'fees']), rule('cash', ['savings'])],
 	})
 	const run = async () => (await owner.call('run_accounting_scenario', { id: 'transfers' })).results
 	assert.deepEqual((await run()).map(({ passed, actual }) => [passed, actual.rows, actual.violations]), [[true, 1, 0], [true, 1, 0]])
 
-	// A reclass that names the first entry on its lines only, with a line of another cost.
+	// A reclass that names the first entry on its lines only, with the fee of the transfer on a line that names nothing.
 	const secondCsv = 'Date,Details,Amount\n2026-03-09,Transfer to Savings,-40.00\n'
 	// The rule of checking allows only Savings, so the owner accepts the mismatch until the reclass.
 	const second = await statement('cash', secondCsv, { rowNumber: 2, offsetAccountId: 'materials', acceptScenarioMismatch: 'transfers' })
@@ -730,13 +730,19 @@ test('A statement rule follows a row that links a reclass line back to the entry
 	const moved = { type: 'reclass', id: second.journalEntryId }
 	await owner.call('post_journal_entry', {
 		postingDate: '2026-03-10', idempotencyKey: key(), lines: [
-			{ ...line('materials', '-4000'), source: moved }, { ...line('savings', '4000'), source: moved },
-			line('rent', '700'), line('materials', '-700'),
+			{ ...line('materials', '-4000'), source: moved }, { ...line('savings', '3900'), source: moved }, line('fees', '100'),
 		],
 	})
-	const secondSavings = 'Date,Details,Amount\n2026-03-10,Transfer from Checking,40.00\n'
+	const secondSavings = 'Date,Details,Amount\n2026-03-10,Transfer from Checking,39.00\n'
 	assert.equal((await statement('savings', secondSavings, { rowNumber: 2, matchJournalLineId: await matchOf('savings', secondSavings) })).status, 'matched')
 	assert.deepEqual((await run()).map(({ passed, actual }) => [passed, actual.rows, actual.violations]), [[true, 2, 0], [true, 2, 0]])
+	// The fee is part of the other side of the savings row, so a rule that leaves out Bank Fees shows it.
+	await owner.call('upsert_accounting_scenario', {
+		id: 'transfers-no-fees', title: 'Transfers into savings with no fee', expectedRevision: 0, checks: [rule('savings', ['cash'])],
+	})
+	const [noFees] = (await owner.call('run_accounting_scenario', { id: 'transfers-no-fees' })).results
+	assert.deepEqual(noFees.actual.violatingRows.map(({ amount, counterparts }) => [amount, counterparts]),
+		[['3900', [{ accountId: 'cash', amount: '-4000' }, { accountId: 'fees', amount: '100' }]]])
 
 	// A reversal of the first reclass takes its checking row back to Materials, and the savings row of the reclass leaves the rule.
 	const [firstReclass] = (await owner.call('get_journal_entry', { entryId: wrong.journalEntryId })).reclassedBy
