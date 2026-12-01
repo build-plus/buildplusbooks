@@ -101,3 +101,23 @@ export async function saveSettings(settings: Settings) {
 	if (!response.ok || !body) throw new Error(body?.error ?? 'The Ledger could not save the setting. Try again.')
 	return body
 }
+
+/**
+ * Downloads an export of the Books and saves it as a file. The Worker names
+ * the file. An error of the export shows on the page, not as a saved file.
+ */
+export async function downloadExport(path: string, params: Record<string, string>) {
+	const response = await fetch(`/ledger/api/exports/${path}?${new URLSearchParams(params)}`, { credentials: 'same-origin' })
+	if (!response.ok) {
+		const body = (await response.json().catch(() => null)) as { error?: string } | null
+		throw new Error(body?.error ?? 'The Ledger could not write the export. Try again.')
+	}
+	const name = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'export'
+	const url = URL.createObjectURL(await response.blob())
+	const link = document.createElement('a')
+	link.href = url
+	link.download = name
+	link.click()
+	setTimeout(() => URL.revokeObjectURL(url), 60_000)
+	return name
+}

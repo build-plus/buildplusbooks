@@ -120,6 +120,17 @@ import {
 	readLedgerPage,
 	readLedgerSummary,
 } from './browser'
+import {
+	countYearEndPackage,
+	downloadName,
+	exportCsv,
+	exportCsvSchema,
+	exportCsvText,
+	yearEndPackage,
+	yearEndPackageSchema,
+	yearEndQuerySchema,
+} from './exports'
+import { type ExportSink, StreamSink, ZipWriter } from './zip'
 import { RELEASES, VERSION } from './version'
 import { renderLogin } from './views'
 import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
@@ -397,6 +408,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		})
 	}
 	const db = env.DB
+	const taxKeys = { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }
 	const none = z.object({})
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
 	tool('viewer', 'get_books_config', 'Read the Books settings, chart of accounts and coding dimensions, and the version of this deployment.', none, async () => ({
@@ -423,6 +435,32 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line. Optional coding, codingAsOf, and contactId filters select the lines of one P&L column or row.', accountLedgerSchema, (args) => getAccountLedger(db, args))
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
+	tool('viewer', 'export_csv', 'Export a CSV file of the Journal (one row per line with entry number, dates, memo, contact, account, debit, credit, coding, and posted by), the general ledger, the trial balance, the P&L, the Balance Sheet, or an aging report. Amounts match the reports of the same dates. The result has the row count, the totals, the CSV text when it is at most 100,000 characters, and the download URL for the file. Download larger files with the repository CLI: npm run export.', exportCsvSchema, async (args) => {
+		const result = await exportCsvText(db, args, 100_000)
+		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf })
+			.filter((entry): entry is [string, string] => entry[1] !== undefined))
+		return {
+			...result,
+			download: {
+				url: url.origin + '/exports/csv/' + args.report + (query.size ? '?' + query : ''),
+				headers: { Authorization: 'Bearer <your token>' },
+				command: ['npm run export -- csv', args.report, ...[...query].map(([key, value]) => '--' + key.replace('asOf', 'as-of') + ' ' + value)].join(' '),
+			},
+		}
+	})
+	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end.', yearEndPackageSchema, async (args) => {
+		const manifest = await countYearEndPackage(db, args, { actor, taxKeys })
+		const query = new URLSearchParams({ fiscalYear: String(args.fiscalYear), threshold: args.threshold })
+		return {
+			manifest,
+			download: {
+				url: url.origin + '/exports/year-end?' + query,
+				headers: { Authorization: 'Bearer <your token>' },
+				command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold}`,
+				note: 'The download reads the Books again. Its manifest.json is the record of the package.',
+			},
+		}
+	})
 	tool('bookkeeper', 'save_contact', 'Save a customer or supplier with contact and tax details. Tax registration numbers are protected and masked in output.', saveContactSchema, (args) => saveContact(db, args, { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }))
 	tool('viewer', 'list_contacts', 'Find Contacts by name and read their basic details.', listContactsSchema, (args) => listContacts(db, args))
 	tool('viewer', 'get_contact', 'Read a Contact with each change to it and who made the change. The tax ID stays masked.', getContactSchema, async (args) => ({
@@ -524,8 +562,89 @@ async function serveApi(url: URL, env: Env, actor: Actor | null) {
 	return Response.json(body, { headers: securityHeaders })
 }
 
+/** The actor of a browser session of the view token: read-only. */
+const viewTokenActor: Actor = { id: 'view-token', name: 'View token', kind: 'person', role: 'viewer' }
+
+/**
+ * A download of an export: `csv/<report>` or `year-end`. A viewer or a higher
+ * role reads it, the same as the reports. The file streams as it is written,
+ * so the response starts once the export has read its reports and checked its
+ * input. An error before that is a JSON error. An error after it ends the
+ * download early, and a zip without its end record does not open.
+ */
+async function serveExport(env: Env, url: URL, actor: Actor, prefix: string) {
+	const db = env.DB
+	let path: string[]
+	try {
+		path = url.pathname.slice(prefix.length).split('/').map(decodeURIComponent)
+	} catch {
+		return jsonError('The path is not valid.', 400)
+	}
+	const query = queryOf(url)
+	const parse = <Schema extends z.ZodType>(schema: Schema, value: unknown) => {
+		const parsed = schema.safeParse(value)
+		if (!parsed.success) throw new LedgerError('Choose a valid export: ' + parsed.error.issues.map((issue) => issue.message).join(' '), 400)
+		return parsed.data as z.infer<Schema>
+	}
+	let run: (sink: ExportSink) => Promise<unknown>
+	let fileName: string
+	let contentType: string
+	let zip = false
+	if (path[0] === 'csv' && path.length === 2) {
+		const input = parse(exportCsvSchema, { ...query, report: path[1] })
+		fileName = await downloadName(db, { kind: 'csv', input })
+		contentType = 'text/csv; charset=utf-8'
+		run = (sink) => exportCsv(db, input, sink)
+	} else if (path[0] === 'year-end' && path.length === 1) {
+		const input = parse(yearEndQuerySchema, query)
+		fileName = await downloadName(db, { kind: 'year-end', fiscalYear: input.fiscalYear })
+		contentType = 'application/zip'
+		zip = true
+		run = (sink) => yearEndPackage(db, input, { actor, taxKeys: { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN } }, sink)
+	} else return jsonError('Not found.', 404)
+
+	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+	const writer = writable.getWriter()
+	let started!: () => void
+	const ready = new Promise<void>((resolve) => { started = resolve })
+	const inner: ExportSink = zip ? new ZipWriter(writer) : new StreamSink(writer)
+	const sink: ExportSink = {
+		file(name, write) {
+			started()
+			return inner.file(name, write)
+		},
+		finish: () => inner.finish(),
+	}
+	const done = runAs(actor, async () => {
+		await run(sink)
+		await sink.finish()
+	}).catch(async (error) => {
+		await writer.abort(error).catch(() => {})
+		throw error
+	})
+	await Promise.race([ready, done])
+	done.catch((error) => console.error('Export ' + url.pathname + ' failed after it started.', error))
+	return new Response(readable, {
+		headers: {
+			...securityHeaders,
+			'Content-Type': contentType,
+			'Content-Disposition': `attachment; filename="${fileName}"`,
+		},
+	})
+}
+
+/** A download for an agent or the CLI. It takes the bearer token of a grant or the owner token, as /mcp does. */
+async function serveBearerExport(request: Request, url: URL, env: Env) {
+	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
+	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
+	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
+	const actor = await actorOfBearer(bearer, env)
+	if (!actor) return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': 'Bearer' })
+	return serveExport(env, url, actor, '/exports/')
+}
+
 /** The pages of the browser app. Each one opens the same app, which reads the path. */
-const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings)?\/?$/
+const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports)?\/?$/
 
 /**
  * The one write of the browser: a setting of the Books. It needs a session of
@@ -596,6 +715,9 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 	const session = await browserSession(request, env)
 	if (url.pathname.startsWith('/ledger/api/')) {
 		if (!session) return jsonError('Sign in to read the Ledger.', 401)
+		if (url.pathname.startsWith('/ledger/api/exports/')) {
+			return serveExport(env, url, session.actor ?? viewTokenActor, '/ledger/api/exports/')
+		}
 		return serveApi(url, env, session.actor)
 	}
 	if (!session) return html(renderLogin({ next: url.pathname + url.search }))
@@ -618,6 +740,7 @@ export default {
 		const url = new URL(request.url)
 		try {
 			if (url.pathname === '/mcp') return await serveMcp(request, url, env)
+			if (url.pathname.startsWith('/exports/')) return await serveBearerExport(request, url, env)
 			// The scripts and styles of the browser app hold no data of the Books, so they need no session.
 			if (url.pathname.startsWith('/ledger/assets/') && env.ASSETS) {
 				if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)

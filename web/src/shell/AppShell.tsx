@@ -1,4 +1,4 @@
-import { BookOpen, FileText, LogOut, PanelLeft, ReceiptText, Settings, Users, X } from 'lucide-react'
+import { BookOpen, Download, FileText, LogOut, PanelLeft, ReceiptText, Settings, Users, X } from 'lucide-react'
 import { createContext, Fragment, type ReactNode, use, useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
@@ -11,6 +11,7 @@ const NAV = [
 	{ to: '/invoices', label: 'Invoices', icon: FileText, end: false },
 	{ to: '/payables', label: 'Payables', icon: ReceiptText, end: false },
 	{ to: '/contacts', label: 'Contacts', icon: Users, end: false },
+	{ to: '/exports', label: 'Exports', icon: Download, end: false },
 	{ to: '/settings', label: 'Settings', icon: Settings, end: false },
 ] as const
 

@@ -26,9 +26,10 @@ statement that does not go through the Worker.
    approve and run the P&L, balance sheet, and trial balance. Give your
    bookkeeper a Viewer grant so they can open the Journal, see who posted
    each entry, and check it against its source. An Accountant can lock the
-   period after review. Planned additions include a statement balance check
-   and a downloadable packet with the reports and source-linked Journal Lines.
+   period after review. At the year end, download the year-end package for
+   your tax preparer.
    [Bank CSV import](#import-a-bank-csv)
+   [Export the Books](#export-the-books)
    [Receipt example](./accounting-scenarios.md#collect-the-invoice)
 
 2. **Work out which projects make money.** Add a Project dimension and ask
@@ -144,7 +145,7 @@ with its key. Their last four characters still show.
 - Contacts: `save_contact`, `get_contact`, `list_contacts`. A Contact is a customer or a
   supplier. A save replaces the contact details. The Worker encrypts a tax
   registration number and shows its last four characters. No tool returns the
-  full number.
+  full number. The year-end package holds it for an owner or an accountant.
 - Invoices: `save_invoice`, `get_invoice`, `list_invoices`, `issue_invoice`,
   `void_invoice`, `record_invoice_payment`, `credit_invoice`,
   `apply_customer_credit`, `write_off_invoice`.
@@ -155,6 +156,8 @@ with its key. Their last four characters still show.
   `get_receivables_aging({asOf})`, `get_payables_aging({asOf})`. The P&L
   also groups by a dimension or by Contact and compares periods. The
   Balance Sheet compares dates. See [Reports](#reports).
+- Exports: `export_csv`, `export_year_end_package`. See
+  [Export the Books](#export-the-books).
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, `run_accounting_scenario`.
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows, and
   posts a row again after a reversal of its entry. `mark_duplicate_statement_row` records a row
@@ -533,6 +536,113 @@ latest close and needs a reason. The record stays, and the next close writes a
 new one. The Balance Sheet reports cumulative profit in Equity, so a close
 posts no closing entry. See the [period close decision](./decisions/period-close.md).
 
+## Export the Books
+
+Owners and accountants take the Books away as CSV files and, at the year end,
+as one zip for the tax preparer. A viewer or a higher role exports, the same
+as for the reports. Each report file writes the result of its report tool, so
+its amounts are the amounts of the live report of the same dates. Exports use
+the accrual basis.
+
+### CSV files
+
+| Report | Dates | Rows |
+| --- | --- | --- |
+| `journal` | `from`, `to` | One row for each Journal Line: entry number and ID, posting and event date, memo, Contact, line number, account, debit, credit, a `coding_<dimension>` column for each dimension, source, and the grant that posted it |
+| `general-ledger` | `from`, `to` | For each account: an `opening` row with the balance before `from`, a `line` row for each line with the balance after it, and a `closing` row with the debits, credits, and balance at `to`. Balances are debit positive |
+| `trial-balance` | `asOf` | Each account in the debit or credit column, and the totals |
+| `profit-and-loss` | `from`, `to` | Each Revenue and Expense account, the totals, and the net profit. Revenue shows credits as positive and expenses show debits as positive, so each section adds up to its total |
+| `balance-sheet` | `asOf` | Assets, liabilities, and equity with retained earnings and the earnings of the fiscal year. Assets show debits as positive, liabilities and equity show credits as positive |
+| `receivables-aging`, `payables-aging` | `asOf`, today by default | Each open Invoice or Bill with its balance in the column of its bucket, the totals, the unapplied credit of each customer, the control account balance, and the part that no document explains |
+
+The report files start with a `row_type` column, such as `account` or
+`total`. Amounts are plain decimals such as `-1280.50`. Dates are
+`YYYY-MM-DD`. A file is UTF-8 with a byte order mark and CRLF line ends, so
+Excel reads names with accents. A text cell that starts with `=`, `+`, `-`,
+or `@` starts with an apostrophe, so a spreadsheet shows it as text and never
+runs it as a formula.
+
+### The year-end package
+
+`export_year_end_package({ fiscalYear, threshold })` builds the package of
+the fiscal year that ends in `fiscalYear`. With a fiscal year that starts in
+July, `2026` is 2025-07-01 to 2026-06-30. The zip holds one folder,
+`year-end-<year>/`:
+
+| File | Holds |
+| --- | --- |
+| `trial-balance.csv`, `profit-and-loss.csv`, `balance-sheet.csv` | The reports of the year and at its last day |
+| `general-ledger.csv` | Each account through the year, as in the CSV export |
+| `receivables-aging.csv`, `payables-aging.csv` | The open documents at the last day |
+| `contacts-paid.csv` | Each Contact paid `threshold` or more in the year, for 1099 review |
+| `close-status.json` | The closed-through date and each close record. For a year that is not closed, the checks that a close would run |
+| `journal.beancount` | Each entry of the year in Beancount, after an opening entry with each balance before the year, and the trial balance and P&L as balance assertions |
+| `README.txt` | What each file holds, whether the year is closed, and the result of the checks |
+| `manifest.json` | Each file with its rows and bytes, the totals, and the checks |
+
+`threshold` is in minor units: `"200000"` lists Contacts paid 2,000.00 or
+more. A payment is a credit to an Asset account on an entry that names the
+Contact, such as a Bill payment or an expense paid from the bank. The issue
+or approval of an Invoice or a Bill, and the receivable accounts, are not
+payments. A card payment credits a Liability, so it is left out, as card
+payments are reported on Form 1099-K. Money back from the Contact shows in
+its own column and does not lower the amount paid. Review each Contact
+before you file.
+
+For an owner or an accountant, `contacts-paid.csv` holds the full tax
+identification number of each Contact, decrypted as the file is written, and
+`tax_id_status` (`present`, `missing`, or `unreadable` when the key that
+encrypted it is gone). For a viewer, a bookkeeper, and the view token, the
+file has no tax ID column, not even the last four characters. Keep a package
+with tax IDs as private as a tax return.
+
+The package checks its own files: the trial balance and the Balance Sheet
+balance, the general ledger opens and closes at the trial balances, its lines
+of the year add up to the P&L, and each entry balances. `manifest.json` lists
+each check and its result. The tool returns the same manifest without the
+download. Close the year before you send the package. A package of a year
+that is not closed says so in its README, because entries of the year can
+still post.
+[Exports decision](./decisions/exports.md)
+
+### Download
+
+An agent calls `export_csv` or `export_year_end_package`. `export_csv`
+returns the CSV text when it has at most 100,000 characters. Each result has
+the download address. Download a file with the CLI and a token in
+`LEDGER_AGENT_TOKEN`:
+
+```sh
+npm run export -- csv journal --from 2026-01-01 --to 2026-12-31
+npm run export -- csv trial-balance --as-of 2026-12-31
+npm run export -- year-end --fiscal-year 2026 --threshold 200000
+```
+
+The CLI writes `exports/<name>`, which Git ignores, or the path in `--out`.
+It checks that a zip is complete. `GET /exports/csv/<report>` and
+`GET /exports/year-end` take the same parameters with
+`Authorization: Bearer <token>`. A person uses **Exports** in the browser
+Ledger.
+
+### Large ledgers
+
+An export streams: the Worker reads 5,000 lines at a time and writes them to
+the response as it goes, and the package deflates each file as it writes it.
+Each export reads the Journal through one entry number, so an entry that posts
+during a download is not in it. One request writes at most 250,000 Journal
+Lines. Split a larger Journal or general ledger into shorter ranges, such as
+quarters. A fiscal year with more lines has no package: export its reports at
+the year end, and its Journal and general ledger by quarter.
+
+The test exports 50,000 lines in each run. On a laptop with local D1, the
+Journal CSV of 50,000 lines takes about 0.5 seconds and the package about 1
+second. At 250,000 lines they take about 3.5 and 6 seconds, and the package
+is a 5.6 MB zip of 48 MB of text. The Workers Paid plan allows 30 seconds of
+CPU time by default. The Workers Free plan allows 10 ms of CPU time and 50
+D1 queries per request, so only small exports finish there.
+[Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
+[D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+
 ## Back up and restore
 
 The backup of the Books is a D1 export: one SQL file with the schema, the
@@ -610,6 +720,12 @@ The test also sends write statements to the D1 file with SQLite and checks
 that the database refuses each one. It exports the database and checks that
 the export restores each record and its guards.
 
+`test/exports.test.mjs` reads each CSV export and the year-end package with a
+parser of its own and compares each amount with the report tool of the same
+dates. It checks the tax ID rule for each role, runs `bean-check` on the
+Beancount Journal of the package, and exports a ledger of 50,000 lines.
+`EXPORT_TEST_ENTRIES=62500 npm test` runs the same test at 250,000 lines.
+
 Two reference systems check the accounting.
 
 ```sh
@@ -619,7 +735,9 @@ npm run check:slowbooks
 
 The test writes the Journal of the Worker to
 [accounting-scenarios.beancount](./accounting-scenarios.beancount) with
-each balance that the Worker reports as a balance assertion. With Beancount
+each balance that the Worker reports as a balance assertion. It writes the
+file with `src/beancount.ts`, the module that writes `journal.beancount` in
+the year-end package, so the test checks the code that users run. With Beancount
 or `uv` installed, `npm test` runs `bean-check` on that file. `check:beancount`
 fails when neither is installed. `check:slowbooks` runs the same events in a
 temporary checkout of SlowBooks Pro. It needs `git`, `uv`, and network access.
@@ -633,7 +751,7 @@ are later work.
 
 Open `<worker-url>/ledger` and sign in with the view token or the token of a
 grant. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
-and the Settings, and it collapses with the button in the header or ⌘B. The details
+the Exports, and the Settings, and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
 
 The Ledger states its view in a sentence, such as *Journal Entries of Acme,
@@ -666,6 +784,12 @@ paste into a spreadsheet as dates and numbers. The status bar shows the full
 text of the active cell, and the sum, the average, and the count of a range.
 The next rows read as you scroll.
 
+**Exports** downloads a CSV file of the Journal or a report for the dates you
+choose, and the year-end package of a fiscal year. Enter the amount for the
+list of Contacts paid. Signed in with an accountant or owner grant, the
+package holds full tax IDs. With the view token or another role, it does not.
+See [Export the Books](#export-the-books).
+
 **Settings** shows the settings of the Books. An accountant or an owner,
 signed in with the token of their access, changes the coding of posted
 entries there: **Fixed**, **Open periods** (the default), or **Any period**,
@@ -674,7 +798,7 @@ with their grant. With the view token or another role, the page only shows
 the settings.
 
 The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
-browser session. Its one write is `POST /ledger/api/settings`, which takes
+browser session, and downloads exports from `/ledger/api/exports`. Its one write is `POST /ledger/api/settings`, which takes
 only `postedCoding`, a JSON body, an `Origin` of the Worker, and a session of
 a grant with the role accountant or owner. The page CSP allows scripts
 from the Worker only, and connections to the Worker and to the GitHub API for

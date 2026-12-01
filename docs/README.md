@@ -7,7 +7,8 @@ Books. Agents load the
 ## Current behavior
 
 - [Guide](./guide.md) gives the settings, roles, tools, Invoices and Bills,
-  bank CSV import, period close, backups, custom scenarios, and verification.
+  bank CSV import, period close, exports and the year-end package, backups,
+  custom scenarios, and verification.
 - [Accounting scenarios](./accounting-scenarios.md) shows the Journal Entries,
   reports, period closes, access grants, Bills, Invoice settlements, and
   database refusals from a test that runs the Worker against local D1.
@@ -25,6 +26,7 @@ Books. Agents load the
 - [Access and attribution](./decisions/access-and-attribution.md)
 - [Document balances from the Journal](./decisions/document-balances.md)
 - [Cash-basis reports from the accrual Journal](./decisions/cash-basis-reports.md)
+- [Exports and the year-end package](./decisions/exports.md)
 
 Each decision records one accepted choice and its reasons. If the choice
 changes, write a new decision and mark the old one as superseded.

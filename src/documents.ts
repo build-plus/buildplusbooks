@@ -40,7 +40,7 @@ const taxDetails = z.strictObject({
 	exemption: shortText.optional(),
 })
 
-const contactDetails = z.strictObject({
+export const contactDetails = z.strictObject({
 	businessName: shortText.optional(),
 	email: z.email().max(254).optional(),
 	phone: z.string().trim().min(1).max(50).optional(),
@@ -222,17 +222,17 @@ export interface TaxKeys {
 }
 
 /**
- * The AES-GCM key and the version of a new ciphertext. `v1` uses
- * LEDGER_TAX_KEY. Without it, `v1o` uses a key that HKDF derives from the
- * owner token, so a deployment needs no extra secret. A set but malformed
- * LEDGER_TAX_KEY is refused, never replaced by the derived key.
+ * The AES-GCM key of a ciphertext version. `v1` uses LEDGER_TAX_KEY. `v1o`
+ * uses a key that HKDF derives from the owner token, so a deployment needs no
+ * extra secret. A set but malformed LEDGER_TAX_KEY is refused, never replaced
+ * by the derived key.
  */
-async function taxEncryptionKey({ taxKey, ownerToken }: TaxKeys) {
+async function taxKey(version: 'v1' | 'v1o', { taxKey, ownerToken }: TaxKeys, usage: 'encrypt' | 'decrypt') {
 	const encoder = new TextEncoder()
-	if (taxKey) {
+	if (version === 'v1') {
 		let bytes: Uint8Array
 		try {
-			bytes = Uint8Array.from(atob(taxKey), (character) =>
+			bytes = Uint8Array.from(atob(taxKey ?? ''), (character) =>
 				character.charCodeAt(0),
 			)
 		} catch {
@@ -244,10 +244,7 @@ async function taxEncryptionKey({ taxKey, ownerToken }: TaxKeys) {
 				503,
 			)
 		}
-		const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, [
-			'encrypt',
-		])
-		return { key, version: 'v1' }
+		return crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, [usage])
 	}
 	if (!ownerToken) {
 		throw new LedgerError(
@@ -262,7 +259,7 @@ async function taxEncryptionKey({ taxKey, ownerToken }: TaxKeys) {
 		false,
 		['deriveKey'],
 	)
-	const key = await crypto.subtle.deriveKey(
+	return crypto.subtle.deriveKey(
 		{
 			name: 'HKDF',
 			hash: 'SHA-256',
@@ -272,9 +269,36 @@ async function taxEncryptionKey({ taxKey, ownerToken }: TaxKeys) {
 		base,
 		{ name: 'AES-GCM', length: 256 },
 		false,
-		['encrypt'],
+		[usage],
 	)
-	return { key, version: 'v1o' }
+}
+
+/** The key and the version of a new ciphertext: `v1` with LEDGER_TAX_KEY, else `v1o`. */
+async function taxEncryptionKey(keys: TaxKeys) {
+	const version = keys.taxKey ? 'v1' : 'v1o'
+	return { key: await taxKey(version, keys, 'encrypt'), version }
+}
+
+/**
+ * The tax registration number of a Contact in clear text, or null when the
+ * secret of its version is missing or changed since it was saved. Only the
+ * year-end package of an owner or an accountant reads it.
+ */
+export async function decryptTaxIdentifier(keys: TaxKeys, contactId: string, ciphertext: string) {
+	const [version, iv, data] = ciphertext.split('.')
+	if ((version !== 'v1' && version !== 'v1o') || !iv || !data) return null
+	if (version === 'v1' ? !keys.taxKey : !keys.ownerToken) return null
+	try {
+		const bytes = (text: string) => Uint8Array.from(atob(text), (character) => character.charCodeAt(0))
+		const clear = await crypto.subtle.decrypt(
+			{ name: 'AES-GCM', iv: bytes(iv), additionalData: new TextEncoder().encode(contactId) },
+			await taxKey(version, keys, 'decrypt'),
+			bytes(data),
+		)
+		return new TextDecoder().decode(clear)
+	} catch {
+		return null
+	}
 }
 
 async function encryptTaxIdentifier(

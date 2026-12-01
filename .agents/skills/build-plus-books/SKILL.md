@@ -1,6 +1,6 @@
 ---
 name: build-plus-books
-description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, bank reconciliation, accrual and cash-basis reports, period close, and custom accounting scenarios.
+description: Set up and use a Build Plus Books ledger through MCP. Use for its settings and chart of accounts, access grants and roles, Journal Entries, reversals, Contacts, customer Invoices, supplier Bills, payments and credits, bank CSV imports, bank reconciliation, accrual and cash-basis reports, CSV exports and the year-end package for a tax preparer, period close, and custom accounting scenarios.
 ---
 
 # Build Plus Books
@@ -36,7 +36,7 @@ Only an owner does this, on the request of the owner of the Books. `grant_access
 
 ## Work with Invoices
 
-- Use `list_contacts` to find a Contact and `get_contact` to read one. Use `save_contact` to add or update one. Load the current revision before an edit. A save replaces the contact details, so send each detail to keep. The tax details stay when the save has no `tax` value. No tool returns a full tax registration number.
+- Use `list_contacts` to find a Contact and `get_contact` to read one. Use `save_contact` to add or update one. Load the current revision before an edit. A save replaces the contact details, so send each detail to keep. The tax details stay when the save has no `tax` value. No tool result returns a full tax registration number. Only the year-end package file of an owner or an accountant holds it.
 - Use `save_invoice` for a draft and `issue_invoice` to post it once. Use `list_invoices` and `get_invoice` to read. An issued Invoice is fixed. It shows its `balanceDue`, its `settlement` (`open`, `partial`, or `settled`), and each entry in `applications`.
 - Record a payment with `record_invoice_payment` or with a bank CSV row that has the `invoiceId`. A lower amount is a partial payment. The part above the balance due becomes a credit of the customer. Use `apply_customer_credit` to use that credit on another Invoice of the same Contact. `get_receivables_aging` shows the credit of each customer.
 - Use `credit_invoice` with a reason for a discount, a return, or a price correction. It debits Revenue and the tax that you give. Use `write_off_invoice` for an amount that the customer will not pay. It needs the accountant role and an Expense account.
@@ -119,6 +119,13 @@ Reconcile each statement after you import its rows, and reconcile each account m
 - `get_account_ledger` lists the lines of one account in Journal order with the balance after each line. Use its cursor for the next page. To trace an amount of a grouped or compared report, call it with the account ID and the `ledgerFilter` of that column or Contact row. It takes the same `coding`, `codingAsOf`, and `contactId` filters. A cash-basis report has no `ledgerFilter`: to explain a cash amount, read the payments of the Invoice or Bill with `get_invoice` or `get_bill`.
 - `get_receivables_aging` and `get_payables_aging` list the open documents at a date. `unlinkedBalance` is the part of the control account that no document explains. Trace it with the account ledger.
 - Report the date range or cutoff and the currency. Trace a difference to the signed Journal Lines.
+
+## Export the Books
+
+- For a spreadsheet of one report, call `export_csv` with `report` (`journal`, `general-ledger`, `trial-balance`, `profit-and-loss`, `balance-sheet`, `receivables-aging`, or `payables-aging`) and its dates: `from` and `to` for the Journal, the general ledger, and the P&L, `asOf` for the others. Its amounts are the amounts of the report tool of the same dates, as plain decimals. It returns the CSV text when it has at most 100,000 characters. Otherwise download the file with `npm run export -- csv <report> --from D --to D` or `--as-of D` from a local checkout.
+- For the tax preparer, ask the owner for the fiscal year and for the amount at which to list Contacts paid for 1099 review. Do not choose the amount yourself. Call `export_year_end_package` with `fiscalYear` (the calendar year in which the fiscal year ends) and `threshold` in minor units. It returns the `manifest` of the package without the file. Report each check in `checks` that did not pass, and say whether `fiscalYear.closed` is true. A year that is not closed can still change: suggest closing it first.
+- Download the package with `npm run export -- year-end --fiscal-year YYYY --threshold N`. The CLI writes `exports/<name>.zip` and checks that it is complete. Give the owner the path. Do not read `contacts-paid.csv` into the conversation: for an owner or an accountant it holds full tax IDs. Other roles get the file without them.
+- One export writes at most 250,000 Journal Lines. For more, export shorter ranges, such as quarters. See **Export the Books** in `docs/guide.md`.
 
 ## Close a period
 

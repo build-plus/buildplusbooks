@@ -68,16 +68,20 @@ that changes the schema, run `npm run backup -- --book my-books`.
    Use the owner token only for setup and for access changes.
 4. Open `<worker-url>/ledger` with the view token to see the read-only Ledger.
    It has the Journal and each Ledger Account as a sheet, and the Invoices,
-   Payables, Contacts, and Settings. The token of a grant also opens it. An
-   accountant or owner signed in with their own token can change the coding
-   setting of posted entries on the Settings page.
+   Payables, Contacts, Exports, and Settings. The token of a grant also opens
+   it. An accountant or owner signed in with their own token can change the
+   coding setting of posted entries on the Settings page.
+5. Take the Books away: **Exports** downloads the Journal, the general
+   ledger, and each report as CSV, and the year-end package for your tax
+   preparer as one zip. Agents call `export_csv` and
+   `export_year_end_package`, and download with `npm run export`.
 
 Agents get their workflows from the
 [Build Plus Books skill](./.agents/skills/build-plus-books/SKILL.md). The
 Worker also serves it at `/skill.md`. To use it in Claude Code, copy its
 directory to `.claude/skills/`. The [guide](./docs/guide.md) covers roles,
 tools, Invoices and Bills, bank CSV import, bank reconciliation, period
-close, backups, and verification.
+close, exports, backups, and verification.
 
 ### Stay up to date
 

@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-quer
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
+import { ExportsPage } from './exports/ExportsPage'
 import { LedgerPage } from './ledger/LedgerPage'
 import { configQuery } from './lib/api'
 import { BooksProvider, isConfigured } from './lib/books'
@@ -34,6 +35,7 @@ function App() {
 						<Route path="invoices/:id?" element={<InvoicesPage />} />
 						<Route path="payables/:id?" element={<PayablesPage />} />
 						<Route path="contacts/:id?" element={<ContactsPage />} />
+						<Route path="exports" element={<ExportsPage />} />
 						<Route path="settings" element={<SettingsPage />} />
 						<Route path="*" element={<Navigate to="/" replace />} />
 					</Route>
