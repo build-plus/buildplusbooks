@@ -7,19 +7,6 @@
   "engines": {
     "node": ">=22.13"
   },
-  "cloudflare": {
-    "bindings": {
-      "LEDGER_AGENT_TOKEN": {
-        "description": "The **owner token**: a long random password that lets your agent set up the Books and grant access. Use a password manager to generate one with at least 32 characters, and save it there. You will give it to your agent, and enter it once at `/ledger/setup` to register your passkey for the browser."
-      },
-      "DB": {
-        "description": "The D1 database that holds the Books."
-      },
-      "DOCUMENTS": {
-        "description": "The R2 bucket that keeps the files of the Books: statement files, receipts, and exports of closed periods. R2 has a free tier, and Cloudflare may ask for a payment method to turn it on."
-      }
-    }
-  },
   "scripts": {
     "dev": "wrangler dev",
     "dev:web": "vite --config web/vite.config.ts",

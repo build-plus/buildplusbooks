@@ -37,7 +37,7 @@ the permission. The body streams through the Worker to or from the bucket.
 This is chosen over S3 presigned URLs of R2.
 
 - A presigned URL needs an R2 access key in the Worker secrets and a CORS
-  rule on the bucket. The Deploy button can make neither.
+  rule on the bucket. The deploy command would have to make both.
 - A presigned PUT cannot hold an upload to its size, its type, and its hash.
   Through the Worker, the signature covers the upload ID, the size, the
   hash, the content type, and the expiry, and the Worker checks each one. So
