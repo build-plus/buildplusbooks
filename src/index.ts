@@ -182,7 +182,12 @@ import {
 import { createUpload, createUploadSchema, getUpload, getUploadSchema, listUploads, maxUploadBytes, receiveUpload } from './uploads'
 import { type ByteWriter, type ExportSink, StreamSink, ZipWriter } from './zip'
 import { RELEASES, VERSION } from './version'
-import { renderLogin } from './views'
+import { isAuthPath, loginPage, serveAccount, serveAuth } from './auth'
+import { appPaths, boundedText, html, jsonError, redirect, scenarioPaths, securityHeaders } from './http'
+import { type MailEnv, mailSender } from './mail'
+import { invitePerson, invitePersonSchema } from './people'
+import { matchesSecret, readSession, sameOrigin } from './session'
+import { renderNotice } from './views'
 import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
 
 const agentInstructions = [
@@ -196,49 +201,18 @@ const agentInstructions = [
 	`This deployment runs version ${VERSION}. get_books_config returns it with the address of the latest published release; when a later release exists, tell the owner of the Books.`,
 ].join(' ')
 
-interface Env {
-	DB: D1Database
+interface Env extends MailEnv {
 	/** The built browser app: its page and its scripts and styles under /ledger/assets. */
 	ASSETS?: Fetcher
 	/** The R2 bucket of the documents. Without it, the Books store no file and the rest works. */
 	DOCUMENTS?: R2Bucket
 	LEDGER_AGENT_TOKEN?: string
-	LEDGER_VIEW_TOKEN?: string
 	LEDGER_TAX_KEY?: string
-}
-
-const encoder = new TextEncoder()
-const browserCookie = 'ledger_view'
-const sessionSeconds = 12 * 60 * 60
-
-function hex(bytes: ArrayBuffer) {
-	return Array.from(new Uint8Array(bytes), (byte) =>
-		byte.toString(16).padStart(2, '0'),
-	).join('')
-}
-
-function equal(left: string, right: string) {
-	if (left.length !== right.length) return false
-	let difference = 0
-	for (let index = 0; index < left.length; index++) {
-		difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
-	}
-	return difference === 0
-}
-
-async function matchesToken(candidate: string, secret: string | undefined) {
-	if (!secret || candidate.length > 1024) return false
-	const [candidateHash, secretHash] = await Promise.all(
-		[candidate, secret].map((value) =>
-			crypto.subtle.digest('SHA-256', encoder.encode(value)),
-		),
-	)
-	return equal(hex(candidateHash), hex(secretHash))
 }
 
 /** The actor of a bearer token: the owner token of the deployment, or a grant with access. */
 async function actorOfBearer(token: string, env: Env): Promise<Actor | null> {
-	if (await matchesToken(token, env.LEDGER_AGENT_TOKEN)) return rootActor
+	if (await matchesSecret(token, env.LEDGER_AGENT_TOKEN)) return rootActor
 	return actorOfToken(env.DB, token)
 }
 
@@ -254,162 +228,10 @@ async function postManualEntry(db: D1Database, actor: Actor, args: z.infer<typeo
 // The source types that decide the balance due of a document and the credit of a customer.
 const balanceSources = ['invoice', 'bill', 'customer_credit']
 
-async function hmac(secret: string, message: string) {
-	const key = await crypto.subtle.importKey(
-		'raw',
-		encoder.encode(secret),
-		{ name: 'HMAC', hash: 'SHA-256' },
-		false,
-		['sign'],
-	)
-	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)))
-}
-
-async function sha256(value: string) {
-	return hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)))
-}
-
-/** The session token in the cookie of a request, or null. */
-function sessionToken(request: Request) {
-	const cookie = request.headers.get('cookie')?.split(';')
-		.map((part) => part.trim())
-		.find((part) => part.startsWith(browserCookie + '='))
-	return cookie?.slice(browserCookie.length + 1).match(/^[a-f0-9]{64}$/)?.[0] ?? null
-}
-
-/**
- * A browser session names the view token or a grant. The browser holds a
- * random token, and the browser_sessions table holds its hash. A session ends
- * at sign-out or after 12 hours. A session of a grant also ends when the grant
- * is revoked. The result names who opened the session: null for the view
- * token, else the grant.
- */
-async function browserSession(request: Request, env: Env): Promise<{ actor: Actor | null } | null> {
-	const token = sessionToken(request)
-	if (!env.LEDGER_AGENT_TOKEN || !token) return null
-	const row = await env.DB.prepare(`
-		SELECT grant_id AS grantId, secret_mac AS secretMac FROM browser_sessions
-		WHERE token_hash = ? AND ended_at IS NULL AND expires_at > ?
-	`).bind(await sha256(token), new Date().toISOString()).first<{ grantId: string | null; secretMac: string }>()
-	if (!row) return null
-	const secret = sessionSecret(row.grantId, env)
-	if (!secret || !equal(row.secretMac, await hmac(secret, 'session:' + token))) return null
-	if (!row.grantId) return { actor: null }
-	const grant = await actorOfGrant(env.DB, row.grantId)
-	return grant ? { actor: grant } : null
-}
-
-/**
- * The secret that a session checks: the owner token, and for a session of
- * the view token also the view token. A session ends when its secret changes.
- */
-function sessionSecret(grantId: string | null, env: Env) {
-	if (grantId) return env.LEDGER_AGENT_TOKEN
-	return env.LEDGER_VIEW_TOKEN ? env.LEDGER_AGENT_TOKEN + '\n' + env.LEDGER_VIEW_TOKEN : undefined
-}
-
-/** Opens a session for the view token (null) or a grant, and deletes the sessions that have expired. */
-async function openSession(grantId: string | null, env: Env) {
-	const token = hex(crypto.getRandomValues(new Uint8Array(32)).buffer)
-	const now = new Date()
-	const expires = new Date(now.getTime() + sessionSeconds * 1000)
-	await env.DB.batch([
-		env.DB.prepare('DELETE FROM browser_sessions WHERE expires_at <= ?1').bind(now.toISOString()),
-		env.DB.prepare(`
-			INSERT INTO browser_sessions (token_hash, grant_id, secret_mac, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
-		`).bind(await sha256(token), grantId, await hmac(sessionSecret(grantId, env)!, 'session:' + token), now.toISOString(), expires.toISOString()),
-	])
-	return token
-}
-
-// Sign-in from one client stops after this many failures within the window.
-const loginFailureLimit = 10
-const loginWindowSeconds = 15 * 60
-
-/** The key of the client of a request: an HMAC of its IP address, so the database keeps no IP address. */
-function loginClient(request: Request, env: Env) {
-	return hmac(env.LEDGER_AGENT_TOKEN!, 'login:' + (request.headers.get('cf-connecting-ip') ?? 'unknown'))
-}
-
-/**
- * Deletes the failures outside the window. Returns the seconds until the
- * client can try again, or 0 when it has fewer failures than the limit.
- */
-async function loginWait(client: string, env: Env) {
-	const now = Date.now()
-	const [, limit] = await env.DB.batch<{ failedAt: string }>([
-		env.DB.prepare('DELETE FROM browser_login_failures WHERE failed_at <= ?1')
-			.bind(new Date(now - loginWindowSeconds * 1000).toISOString()),
-		// The failure that keeps the client at the limit. Once it leaves the window, the client can try again.
-		env.DB.prepare(`
-			SELECT failed_at AS failedAt FROM browser_login_failures WHERE client_hash = ?1
-			ORDER BY failed_at DESC LIMIT 1 OFFSET ?2
-		`).bind(client, loginFailureLimit - 1),
-	])
-	const failedAt = limit.results[0]?.failedAt
-	if (!failedAt) return 0
-	return Math.max(1, Math.ceil((Date.parse(failedAt) + loginWindowSeconds * 1000 - now) / 1000))
-}
-
-// Lax sends the cookie on a link from another site into the Ledger, which only reads.
-// A POST from another site carries no cookie, and each POST checks its Origin.
-function sessionCookie(value: string, maxAge: number, url: URL) {
-	const secure = url.protocol === 'https:' ? '; Secure' : ''
-	return browserCookie + '=' + value + '; Path=/ledger; HttpOnly; SameSite=Lax; Max-Age=' + maxAge + secure
-}
-
-function sameOrigin(request: Request, url: URL) {
-	const origin = request.headers.get('origin')
-	return origin === null || origin === url.origin
-}
-
-async function boundedText(request: Request, maxSize: number) {
-	if (Number(request.headers.get('content-length')) > maxSize) {
-		throw new LedgerError('Request is too large.', 413)
-	}
-	if (!request.body) return ''
-	const reader = request.body.getReader()
-	const decoder = new TextDecoder()
-	let size = 0
-	let text = ''
-	try {
-		while (true) {
-			const { done, value } = await reader.read()
-			if (done) return text + decoder.decode()
-			size += value.byteLength
-			if (size > maxSize) {
-				await reader.cancel()
-				throw new LedgerError('Request is too large.', 413)
-			}
-			text += decoder.decode(value, { stream: true })
-		}
-	} finally {
-		reader.releaseLock()
-	}
-}
-
-const securityHeaders = {
-	'Cache-Control': 'no-store',
-	'X-Content-Type-Options': 'nosniff',
-	'Referrer-Policy': 'same-origin',
-}
-
-function html(content: string, status = 200, headers: Record<string, string> = {}) {
-	return new Response(content, {
-		status,
-		headers: {
-			...securityHeaders,
-			...headers,
-			'Content-Type': 'text/html; charset=utf-8',
-			'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-		},
-	})
-}
-
 /** The page of the browser app. Its scripts and styles come from this origin, and it reads only /ledger/api. */
 async function appPage(url: URL, env: Env) {
 	const page = env.ASSETS && await env.ASSETS.fetch(new Request(new URL('/', url)))
-	if (!page?.ok) return html(renderLogin({ error: 'This Worker has no browser app. Run npm run build:web and deploy again.' }), 503)
+	if (!page?.ok) return html(renderNotice({ title: 'This Worker has no browser app', text: 'Run npm run build:web and deploy again.' }), 503)
 	return new Response(page.body, {
 		headers: {
 			...securityHeaders,
@@ -420,20 +242,12 @@ async function appPage(url: URL, env: Env) {
 	})
 }
 
-function jsonError(message: string, status: number, headers?: HeadersInit) {
-	return Response.json({ error: message }, { status, headers: { ...securityHeaders, ...Object.fromEntries(new Headers(headers)) } })
-}
-
-function redirect(location: string, cookie?: string) {
-	const headers = new Headers({ Location: location, 'Cache-Control': 'no-store' })
-	if (cookie) headers.set('Set-Cookie', cookie)
-	return new Response(null, { status: 303, headers })
-}
-
 async function serveMcp(request: Request, url: URL, env: Env) {
 	// The tools build no stored export: a download does.
 	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
-	if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
+	// An agent sends no Origin. A page of another site does, and gets nothing: /mcp also takes no cookie.
+	const origin = request.headers.get('origin')
+	if (origin !== null && origin !== url.origin) return jsonError('Origin is not allowed.', 403)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
 	const found = await actorOfBearer(bearer, env)
 	if (!found) {
@@ -626,9 +440,10 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('accountant', 'verify_documents', 'Compare each stored document with its object in the bucket: the size, and the SHA-256 that R2 checked when the Worker stored it. A person with the Cloudflare account can delete or replace an object, and this shows it. findings lists each document whose object is missing or changed, and each purged document whose object remains. objectsWithNoDocument lists the objects that no document names. With documentId, it also reads the bytes of that document and computes their SHA-256. verified is true when nothing is listed.', verifyDocumentsSchema, (args) => verifyDocuments(db, bucket, args))
 	tool('owner', 'hold_document', 'Set or lift a legal hold on a stored document, with the reason. No purge removes a document on hold. Each hold and each lift is kept, and get_document lists them in holds.', holdDocumentSchema, (args) => holdDocument(db, bucket, args))
 	tool('owner', 'purge_document', 'Remove the bytes of a stored document from the bucket for good, with the reason, such as a request to erase personal data that the law no longer requires. The record of the document stays with its hash, who purged it, and why, so the Books still show that the file existed. A purge is refused before retainUntil of the document, under a legal hold, and for a document of a record in an open period. It cannot be undone: get the approval of the owner for each document.', purgeDocumentSchema, (args) => purgeDocument(db, bucket, args))
-	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
-	tool('owner', 'grant_access', 'Grant a role to a person or an agent. The result shows the token of the grant once.', grantAccessSchema, (args) => grantAccess(db, args))
-	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records.', revokeAccessSchema, (args) => revokeAccess(db, args))
+	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books. A grant that a person signs in to in the browser shows that person in personId, personName, and personEmail. invites lists the invites that no one has opened yet.', none, () => listAccess(db))
+	tool('owner', 'invite_person', 'Invite a person to the Books with a role. The result shows the invite link once: give it to the person, who opens it within 7 days, confirms their name, and registers a passkey. They then sign in at /ledger with the passkey, and their work in the browser is recorded with the grant. No one holds a token of that grant. With email and a mail sender on the deployment, the Worker also sends the link, and emailed is true. To change the role of a person who already signs in, revoke their grant with revoke_access, then call this tool with their personId from list_access: they get the new grant at once and no link.', invitePersonSchema, (args) => invitePerson(db, args, { origin: url.origin, send: mailSender(env, url) }))
+	tool('owner', 'grant_access', 'Grant a role to an agent, or to a person who works through a tool with a token, such as the repository CLI. The result shows the token of the grant once. For a person who signs in to the browser, use invite_person.', grantAccessSchema, (args) => grantAccess(db, args))
+	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records. The browser sessions of the grant end, and so does an invite to it that no one has opened.', revokeAccessSchema, (args) => revokeAccess(db, args))
 
 	const transport = new WebStandardStreamableHTTPServerTransport({
 		sessionIdGenerator: undefined,
@@ -651,7 +466,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 }
 
 /** The JSON reads of the browser app. Each one needs a browser session, and none writes. */
-async function serveApi(url: URL, env: Env, actor: Actor | null) {
+async function serveApi(url: URL, env: Env, actor: Actor) {
 	const db = env.DB
 	let path: string[]
 	try {
@@ -692,21 +507,17 @@ const documentsConfig = (env: Env) => ({ stored: Boolean(env.DOCUMENTS), maxUplo
 
 /**
  * The writes of the Documents page: ask for an upload, ask for a download
- * URL, and link a document to a record. Each needs a session of a grant and
- * an Origin of this Worker, and runs as the grant. The file of an upload does
- * not come here: it goes to the signed URL of the result.
+ * URL, and link a document to a record. The caller checked the Origin and
+ * the session, and each write runs as the grant of the person. The file of
+ * an upload does not come here: it goes to the signed URL of the result.
  */
-async function writeDocuments(request: Request, url: URL, env: Env) {
-	if (request.headers.get('origin') !== url.origin) return jsonError('Origin is not allowed.', 403)
-	const session = await browserSession(request, env)
-	if (!session) return jsonError('Sign in to the Ledger.', 401)
+async function writeDocuments(request: Request, url: URL, env: Env, actor: Actor) {
 	const path = url.pathname.slice('/ledger/api/'.length).split('/')
 	const grant = (minimum: Role, what: string) => {
-		// The view token is no grant: a statement shows account numbers, and a shared link should not.
-		if (!session.actor || !hasRole(session.actor, minimum)) {
-			throw new LedgerError(`${what} needs the role ${minimum}${minimum === 'owner' ? '' : ' or a higher role'}. Sign in with the token of your access.`, 403)
+		if (!hasRole(actor, minimum)) {
+			throw new LedgerError(`${what} needs the role ${minimum}${minimum === 'owner' ? '' : ' or a higher role'}. Your role is ${actor.role}.`, 403)
 		}
-		return session.actor
+		return actor
 	}
 	const body = async <Schema extends z.ZodType>(schema: Schema) => {
 		if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) throw new LedgerError('Send JSON.', 415)
@@ -724,7 +535,7 @@ async function writeDocuments(request: Request, url: URL, env: Env) {
 	const json = (value: unknown) => Response.json(value, { headers: securityHeaders })
 	const db = env.DB
 	if (path.length === 1 && path[0] === 'uploads') {
-		const actor = grant('bookkeeper', 'An upload')
+		grant('bookkeeper', 'An upload')
 		const input = await body(createUploadSchema)
 		return json(await runAs(actor, () => createUpload(db, env.DOCUMENTS, url.origin, input)))
 	}
@@ -737,15 +548,12 @@ async function writeDocuments(request: Request, url: URL, env: Env) {
 		return json({ downloadUrl: signed.url, expiresAt: signed.expiresAt })
 	}
 	if (path.length === 3 && path[0] === 'documents' && path[2] === 'links') {
-		const actor = grant('bookkeeper', 'A link')
+		grant('bookkeeper', 'A link')
 		const link = await body(recordLinkSchema)
 		return json(await runAs(actor, () => linkDocument(db, env.DOCUMENTS, { documentId: path[1]!, link })))
 	}
 	return jsonError('Not found.', 404)
 }
-
-/** The actor of a browser session of the view token: read-only. */
-const viewTokenActor: Actor = { id: 'view-token', name: 'View token', kind: 'person', role: 'viewer' }
 
 /**
  * A download of an export: `csv/<report>` or `year-end`. A viewer or a higher
@@ -799,8 +607,7 @@ async function serveExport(env: Env, url: URL, actor: Actor, prefix: string, ctx
 	let build: Awaited<ReturnType<typeof startBuild>> = null
 	if (bucket && target) {
 		let stored = await currentStoredExport(db, target)
-		// The view token is no grant, so it reads a stored export and builds none.
-		if (!stored && actor !== viewTokenActor) {
+		if (!stored) {
 			build = await runAs(actor, () => startBuild(db, bucket, target, { fileName, contentType: contentType.split(';')[0]! }))
 			if (!build) stored = await currentStoredExport(db, target)
 		}
@@ -896,9 +703,6 @@ async function serveDocuments(request: Request, url: URL, env: Env) {
 	return jsonError('Not found.', 404)
 }
 
-/** The scenarios page and its Markdown file. The Worker renders them with no script. */
-const scenarioPaths = /^\/ledger\/scenarios(?:\.md)?$/
-
 /**
  * The scenarios page, or its Markdown file: each custom scenario with the
  * result of its checks at the time of the request. It writes nothing.
@@ -920,23 +724,14 @@ async function serveScenarios(url: URL, env: Env) {
 	return html(renderScenarioPage(model), status)
 }
 
-/** The pages of the browser app. Each one opens the same app, which reads the path. */
-const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports|\/documents)?\/?$/
-
 /**
- * The one write of the browser: a setting of the Books. It needs a session of
- * a grant with the role accountant or a higher role, a JSON body, and an
- * Origin of this Worker, so a form or a page of another site cannot send it.
- * The change runs as the grant, so the change log records who made it.
+ * A setting of the Books from the browser. It needs a session of a grant
+ * with the role accountant or a higher role and a JSON body. The change runs
+ * as the grant, so the change log records who made it.
  */
-async function saveBrowserSettings(request: Request, url: URL, env: Env) {
-	if (request.headers.get('origin') !== url.origin) return jsonError('Origin is not allowed.', 403)
+async function saveBrowserSettings(request: Request, env: Env, actor: Actor) {
 	if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return jsonError('Send the settings as JSON.', 415)
-	const session = await browserSession(request, env)
-	if (!session) return jsonError('Sign in to change the settings.', 401)
-	if (!session.actor || !hasRole(session.actor, 'accountant')) {
-		return jsonError('Only an accountant or an owner changes the settings. Sign in with the token of your access.', 403)
-	}
+	if (!hasRole(actor, 'accountant')) return jsonError('Only an accountant or an owner changes the settings.', 403)
 	let input: unknown
 	try {
 		input = JSON.parse(await boundedText(request, 4096))
@@ -946,73 +741,42 @@ async function saveBrowserSettings(request: Request, url: URL, env: Env) {
 	}
 	const parsed = browserSettingsSchema.safeParse(input)
 	if (!parsed.success) return jsonError('Choose a valid setting.', 400)
-	const actor = session.actor
 	await runAs(actor, () => configureBooks(env.DB, parsed.data))
 	return Response.json(await readConfig(env.DB, actor, documentsConfig(env)), { headers: securityHeaders })
 }
 
+const accountPath = /^\/ledger\/api\/(?:account|access)(?:\/|$)/
+
+/**
+ * The browser: the sign-in pages, the app, and its JSON under /ledger/api.
+ * Each request but a sign-in needs the session of a person. Each POST comes
+ * from a page of this origin, and each write runs as the grant of the person.
+ */
 async function serveBrowser(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
-	if (request.method === 'POST' && url.pathname === '/ledger/login') {
+	if (isAuthPath(url.pathname)) return serveAuth(request, url, env, ctx)
+	if (request.method === 'POST' && url.pathname.startsWith('/ledger/api/')) {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
-		if (!env.LEDGER_AGENT_TOKEN) return html(renderLogin({ error: 'Set the owner token on this Worker.' }), 503)
-		const form = new URLSearchParams(await boundedText(request, 4096))
-		const token = form.get('token') ?? ''
-		const next = ledgerPage(form.get('next'), url)
-		// A client at the limit of failures waits, even with a correct token.
-		const client = await loginClient(request, env)
-		const wait = await loginWait(client, env)
-		if (wait) {
-			const minutes = Math.ceil(wait / 60)
-			const error = `Too many sign-ins failed. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`
-			return html(renderLogin({ error, next }), 429, { 'Retry-After': String(wait) })
-		}
-		// The view token or the token of a grant opens the read-only Ledger.
-		const grantId = await matchesToken(token, env.LEDGER_VIEW_TOKEN)
-			? null
-			: (await actorOfToken(env.DB, token))?.id
-		if (grantId === undefined) {
-			await env.DB.prepare('INSERT INTO browser_login_failures (client_hash, failed_at) VALUES (?1, ?2)')
-				.bind(client, new Date().toISOString()).run()
-			return html(renderLogin({ error: 'The token is incorrect.', next }), 401)
-		}
-		return redirect(next, sessionCookie(await openSession(grantId, env), sessionSeconds, url))
+		const session = await readSession(request, url, env.DB)
+		if (!session) return jsonError('Sign in to change the Books.', 401)
+		if (url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, env, session.actor)
+		if (accountPath.test(url.pathname)) return serveAccount(request, url, env, session)
+		if (/^\/ledger\/api\/(?:uploads|documents\/)/.test(url.pathname)) return writeDocuments(request, url, env, session.actor)
+		return jsonError('Method not allowed.', 405)
 	}
-	if (request.method === 'POST' && url.pathname === '/ledger/logout') {
-		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
-		// Sign-out ends the session in the database, so a copy of the cookie no longer opens it.
-		const token = sessionToken(request)
-		if (token) {
-			await env.DB.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE token_hash = ?2 AND ended_at IS NULL')
-				.bind(new Date().toISOString(), await sha256(token)).run()
-		}
-		return redirect('/ledger', sessionCookie('', 0, url))
-	}
-	if (request.method === 'POST' && url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, url, env)
-	if (request.method === 'POST' && /^\/ledger\/api\/(?:uploads|documents\/)/.test(url.pathname)) return writeDocuments(request, url, env)
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
-	const session = await browserSession(request, env)
+	const session = env.LEDGER_AGENT_TOKEN ? await readSession(request, url, env.DB) : null
 	if (url.pathname.startsWith('/ledger/api/')) {
 		if (!session) return jsonError('Sign in to read the Ledger.', 401)
-		if (url.pathname.startsWith('/ledger/api/exports/')) {
-			return serveExport(env, url, session.actor ?? viewTokenActor, '/ledger/api/exports/', ctx)
-		}
+		if (url.pathname.startsWith('/ledger/api/exports/')) return serveExport(env, url, session.actor, '/ledger/api/exports/', ctx)
+		if (accountPath.test(url.pathname)) return serveAccount(request, url, env, session)
 		return serveApi(url, env, session.actor)
 	}
-	if (!session) return html(renderLogin({ next: url.pathname + url.search }))
+	if (!session) {
+		if (!env.LEDGER_AGENT_TOKEN) return html(renderNotice({ title: 'Sign-in is not ready', text: 'Set the owner token on this Worker.' }), 503)
+		return loginPage(url, env, url.pathname + url.search)
+	}
 	if (scenarioPaths.test(url.pathname)) return serveScenarios(url, env)
 	return appPage(url, env)
-}
-
-/** A page of the browser app on this origin to open after sign-in, or the Ledger. */
-function ledgerPage(next: string | null, url: URL) {
-	if (!next || !next.startsWith('/ledger')) return '/ledger'
-	try {
-		const target = new URL(next, url)
-		return target.origin === url.origin && (appPaths.test(target.pathname) || scenarioPaths.test(target.pathname))
-			? target.pathname + target.search : '/ledger'
-	} catch {
-		return '/ledger'
-	}
 }
 
 export default {
@@ -1027,8 +791,7 @@ export default {
 				if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)
 				return await env.ASSETS.fetch(request)
 			}
-			if (appPaths.test(url.pathname) || scenarioPaths.test(url.pathname) || ['/ledger/login', '/ledger/logout'].includes(url.pathname)
-				|| url.pathname.startsWith('/ledger/api/')) {
+			if (appPaths.test(url.pathname) || scenarioPaths.test(url.pathname) || isAuthPath(url.pathname) || url.pathname.startsWith('/ledger/api/')) {
 				return await serveBrowser(request, url, env, ctx)
 			}
 			if (request.method === 'GET' && url.pathname === '/favicon.ico') return new Response(null, { status: 204 })

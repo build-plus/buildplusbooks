@@ -1,0 +1,384 @@
+import { listAccess, revokeAccess, revokeAccessSchema } from './access'
+import { hasRole, runAs } from './actor'
+import { LedgerError } from './core'
+import { boundedText, html, json, jsonBody, jsonError, ledgerPage, redirect } from './http'
+import { emailOf, type MailEnv, mailSender, type MailSender } from './mail'
+import {
+	authenticationOptions,
+	passkeyName,
+	passkeyStatement,
+	registrationOptions,
+	useVerification,
+	verifyAuthentication,
+	verifyRegistration,
+} from './passkeys'
+import {
+	enrollWithToken,
+	findInvite,
+	grantOfPerson,
+	hasOwnerAccount,
+	hasPeople,
+	invitePerson,
+	invitePersonSchema,
+	personOfEmail,
+	personStatements,
+	readAccount,
+	removePasskey,
+	renamePasskey,
+	setEmail,
+	setupOwner,
+} from './people'
+import {
+	clientKey,
+	endSession,
+	endSessionsOfPerson,
+	failureWait,
+	hasRecentPasskey,
+	isNewSession,
+	matchesSecret,
+	recordFailure,
+	sameOrigin,
+	type Session,
+	sessionCookie,
+	sessionSeconds,
+	sessionStatements,
+	sessionToken,
+	sha256,
+} from './session'
+import { renderEnroll, renderInvite, renderLogin, renderNotice, renderSetup } from './views'
+
+/**
+ * Sign-in to the Books in the browser. A person signs in with a passkey, or
+ * with a code sent by email when the Books send email. An invite link, the
+ * owner token at /ledger/setup, and a token of access at /ledger/enroll each
+ * lead to one page that registers a passkey. Each POST checks its Origin,
+ * and each JSON route takes JSON only.
+ */
+
+export type AuthEnv = MailEnv & { LEDGER_AGENT_TOKEN?: string }
+
+/** True for the paths of sign-in, which need no session. */
+export function isAuthPath(pathname: string) {
+	return ['/ledger/login', '/ledger/logout', '/ledger/setup', '/ledger/enroll'].includes(pathname)
+		|| pathname.startsWith('/ledger/auth/') || pathname.startsWith('/ledger/invite/')
+}
+
+/** The sign-in page, or the setup page while no person signs in to the Books. */
+export async function loginPage(url: URL, env: AuthEnv, next?: string | null) {
+	if (!await hasPeople(env.DB)) return redirect('/ledger/setup')
+	const target = ledgerPage(next, url)
+	return html(renderLogin({ next: target === '/ledger' ? undefined : target, codes: Boolean(mailSender(env, url)) }), 200, {}, { script: true })
+}
+
+const waitMessage = (wait: number) => {
+	const minutes = Math.ceil(wait / 60)
+	return `Too many sign-ins failed. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`
+}
+
+function nameOf(value: unknown) {
+	if (typeof value !== 'string') return null
+	const name = value.trim()
+	return name.length >= 1 && name.length <= 200 ? name : null
+}
+
+/** True when the error of a batch says that a proof in it was already used, or that its person or passkey exists. */
+function alreadyDone(error: unknown) {
+	return error instanceof Error && /verification_used|person_has_grant|UNIQUE constraint/.test(error.message)
+}
+
+// A sign-in code: 8 characters with no 0, 1, I, or O, which read alike.
+const codeAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const codeSeconds = 10 * 60
+const codeTries = 5
+const codesPerHour = 5
+
+function newCode() {
+	return Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => codeAlphabet[byte & 31]).join('')
+}
+
+/** Sends a sign-in code to the person of an email address. At most 5 codes go to one address in an hour. */
+async function sendCode(db: D1Database, send: MailSender, email: string, origin: string) {
+	const person = await personOfEmail(db, email)
+	if (!person) return
+	const now = new Date()
+	const id = crypto.randomUUID()
+	const code = newCode()
+	// One statement counts the codes of the hour and keeps the new one, so two requests cannot both pass the limit.
+	const kept = await db.prepare(`
+		INSERT INTO verifications (id, type, target, code_hash, person_id, created_at, expires_at)
+		SELECT ?1, 'sign-in-code', ?2, ?3, ?4, ?5, ?6
+		WHERE (SELECT COUNT(*) FROM verifications WHERE type = 'sign-in-code' AND target = ?2 AND created_at > ?7) < ?8
+	`).bind(id, email, await sha256(id + '\n' + code), person.personId, now.toISOString(), new Date(now.getTime() + codeSeconds * 1000).toISOString(),
+		new Date(now.getTime() - 60 * 60 * 1000).toISOString(), codesPerHour).run()
+	if (!kept.meta.changes) return
+	await send({
+		to: email,
+		subject: 'Your sign-in code for the Books',
+		text: [
+			`Your code to sign in to the Books at ${origin}:`,
+			'',
+			code.slice(0, 4) + '-' + code.slice(4),
+			'',
+			'It works once, for 10 minutes. If you did not ask for it, ignore this message. No one from the Books asks you for this code.',
+		].join('\n'),
+	})
+}
+
+export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: ExecutionContext) {
+	const db = env.DB
+	const path = url.pathname
+	const ownerToken = env.LEDGER_AGENT_TOKEN
+	if (!ownerToken) {
+		return request.method === 'GET'
+			? html(renderNotice({ title: 'Sign-in is not ready', text: 'Set the owner token on this Worker.' }), 503)
+			: jsonError('Set the owner token on this Worker.', 503)
+	}
+	if (request.method === 'GET') {
+		if (path === '/ledger/login') return loginPage(url, env, url.searchParams.get('next'))
+		if (path === '/ledger/setup') return html(renderSetup({ recovery: await hasOwnerAccount(db) }))
+		if (path === '/ledger/enroll') return html(renderEnroll())
+		if (path.startsWith('/ledger/invite/')) {
+			const code = path.slice('/ledger/invite/'.length)
+			const invite = await findInvite(db, code)
+			if (!invite) {
+				return html(renderNotice({ title: 'This link does not open', text: 'The link was used, has expired, or is not complete. Ask the owner of the Books for a new invite.' }), 404)
+			}
+			return html(renderInvite({ code, name: invite.personName ?? invite.grantName, role: invite.role, returning: Boolean(invite.personId) }), 200, {}, { script: true })
+		}
+		return jsonError('Method not allowed.', 405)
+	}
+	if (request.method !== 'POST') return jsonError('Method not allowed.', 405)
+	if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
+
+	if (path === '/ledger/logout') {
+		// Sign-out ends the session in the database, so a copy of the cookie no longer opens it.
+		const token = sessionToken(request, url)
+		if (token) await endSession(db, token)
+		return redirect('/ledger', sessionCookie('', 0, url))
+	}
+
+	// A client at the limit of failures waits, even with a correct proof.
+	const client = await clientKey(request, ownerToken)
+	const wait = await failureWait(db, client)
+	const signedIn = (token: string, next: unknown) => json(
+		{ next: ledgerPage(typeof next === 'string' ? next : null, url) }, 200, { 'Set-Cookie': sessionCookie(token, sessionSeconds, url) },
+	)
+
+	if (path === '/ledger/setup' || path === '/ledger/enroll') {
+		const setup = path === '/ledger/setup'
+		const page = async (error: string, status: number, headers: Record<string, string> = {}) => html(
+			setup ? renderSetup({ error, recovery: await hasOwnerAccount(db) }) : renderEnroll({ error }), status, headers,
+		)
+		if (wait) return page(waitMessage(wait), 429, { 'Retry-After': String(wait) })
+		const form = new URLSearchParams(await boundedText(request, 4096))
+		const token = form.get('token') ?? ''
+		if (!setup) {
+			const code = await enrollWithToken(db, token)
+			if (!code) {
+				await recordFailure(db, client)
+				return page('This token does not open the browser. Sign in with your passkey, or ask the owner of the Books for an invite.', 401)
+			}
+			return redirect('/ledger/invite/' + code)
+		}
+		if (!await matchesSecret(token, ownerToken)) {
+			await recordFailure(db, client)
+			return page('The owner token is incorrect.', 401)
+		}
+		const name = nameOf(form.get('name'))
+		if (!name) return page('Enter your name.', 400)
+		const given = form.get('email')?.trim()
+		const email = given ? emailOf(given) : null
+		if (given && !email) return page('Enter a valid email address, or none.', 400)
+		try {
+			return redirect('/ledger/invite/' + (await setupOwner(db, { name, email })).code)
+		} catch (error) {
+			if (error instanceof LedgerError) return page(error.message, error.status)
+			throw error
+		}
+	}
+
+	if (!path.startsWith('/ledger/auth/')) return jsonError('Not found.', 404)
+	if (wait) return jsonError(waitMessage(wait), 429, { 'Retry-After': String(wait) })
+	const body = await jsonBody(request)
+
+	if (path === '/ledger/auth/passkey/options') return json(await authenticationOptions(db, url))
+
+	if (path === '/ledger/auth/passkey/verify') {
+		const checked = await verifyAuthentication(db, url, body.response)
+		const grant = checked && await grantOfPerson(db, checked.personId)
+		if (!checked || !grant) {
+			await recordFailure(db, client)
+			return jsonError('This passkey does not open these Books.', 401)
+		}
+		// A sign-in gives a new session. The session of the cookie ends, so a passkey check replaces it.
+		const session = await sessionStatements(db, { grantId: grant.id, personId: checked.personId, passkey: true, replaces: sessionToken(request, url) })
+		try {
+			await db.batch([...checked.statements, ...session.statements])
+		} catch (error) {
+			if (alreadyDone(error)) return jsonError('This sign-in was already used. Try again.', 409)
+			throw error
+		}
+		return signedIn(session.token, body.next)
+	}
+
+	if (path === '/ledger/auth/invite/options' || path === '/ledger/auth/invite/verify') {
+		const invite = typeof body.code === 'string' ? await findInvite(db, body.code) : null
+		if (!invite) {
+			await recordFailure(db, client)
+			return jsonError('This invite link was used or has expired. Ask the owner of the Books for a new invite.', 404)
+		}
+		// A new person takes the ID of the invite, so the passkey names the person before the person exists.
+		const personId = invite.personId ?? invite.id
+		const name = invite.personName ?? nameOf(body.name)
+		if (!name) return jsonError('Enter your name.', 400)
+		if (path.endsWith('/options')) {
+			return json(await registrationOptions(db, url, {
+				target: `invite:${invite.id}`, personId, userName: invite.email ?? name, displayName: name,
+			}))
+		}
+		const checked = await verifyRegistration(db, url, `invite:${invite.id}`, body.response)
+		if (!checked) return jsonError('The passkey was not registered. Try again.', 400)
+		const session = await sessionStatements(db, { grantId: invite.grantId, personId, passkey: true, replaces: sessionToken(request, url) })
+		try {
+			await db.batch([
+				useVerification(db, checked.challengeId),
+				useVerification(db, invite.id),
+				...(invite.personId ? [] : await personStatements(db, invite, name)),
+				passkeyStatement(db, personId, checked.passkey, passkeyName(request.headers.get('user-agent'))),
+				...session.statements,
+			])
+		} catch (error) {
+			if (alreadyDone(error)) return jsonError('This invite link was already used. Sign in with your passkey.', 409)
+			throw error
+		}
+		return signedIn(session.token, null)
+	}
+
+	const send = mailSender(env, url)
+	if (path === '/ledger/auth/code') {
+		if (!send) return jsonError('These Books send no sign-in codes. Sign in with your passkey.', 404)
+		const email = emailOf(body.email)
+		if (!email) return jsonError('Enter a valid email address.', 400)
+		// The answer is the same for a known and an unknown address, and it does not wait for the send.
+		ctx.waitUntil(sendCode(db, send, email, url.origin).catch((error) => console.error('The sign-in code was not sent.', error)))
+		return json({ sent: true })
+	}
+
+	if (path === '/ledger/auth/code/verify') {
+		if (!send) return jsonError('These Books send no sign-in codes. Sign in with your passkey.', 404)
+		const email = emailOf(body.email)
+		const code = typeof body.code === 'string' ? body.code.toUpperCase().replace(/[\s-]/g, '') : ''
+		// The latest code of the address is the one that opens.
+		const row = email && code.length <= 16 ? await db.prepare(`
+			SELECT id, code_hash AS codeHash, person_id AS personId FROM verifications
+			WHERE type = 'sign-in-code' AND target = ?1 AND used_at IS NULL AND expires_at > ?2 AND failed_attempts < ?3
+			ORDER BY created_at DESC, id LIMIT 1
+		`).bind(email, new Date().toISOString(), codeTries).first<{ id: string; codeHash: string; personId: string }>() : null
+		const matches = row && row.codeHash === await sha256(row.id + '\n' + code)
+		const grant = row && matches ? await grantOfPerson(db, row.personId) : null
+		if (!row || !grant) {
+			if (row && !matches) await db.prepare('UPDATE verifications SET failed_attempts = failed_attempts + 1 WHERE id = ?1 AND used_at IS NULL').bind(row.id).run()
+			await recordFailure(db, client)
+			return jsonError('The code is incorrect or has expired.', 401)
+		}
+		const session = await sessionStatements(db, { grantId: grant.id, personId: row.personId, passkey: false, replaces: sessionToken(request, url) })
+		try {
+			await db.batch([useVerification(db, row.id), ...session.statements])
+		} catch (error) {
+			if (alreadyDone(error)) return jsonError('The code is incorrect or has expired.', 401)
+			throw error
+		}
+		return signedIn(session.token, body.next)
+	}
+
+	return jsonError('Not found.', 404)
+}
+
+const passkeyNeeded = () => jsonError('Confirm with your passkey to continue.', 403, undefined, { reauth: true })
+
+/**
+ * The sign-in of the person of a session, and the access of the Books for an
+ * owner: /ledger/api/account and /ledger/api/access. A change here needs a
+ * passkey check in the last 10 minutes. A session that opened with an
+ * emailed code in the last 10 minutes can add a passkey, which is how a
+ * person registers a new device.
+ */
+export async function serveAccount(request: Request, url: URL, env: AuthEnv, session: Session) {
+	const db = env.DB
+	const path = url.pathname.slice('/ledger/api/'.length)
+	const owner = hasRole(session.actor, 'owner')
+	const ownerOnly = () => jsonError('Only an owner changes the access to the Books.', 403)
+	if (request.method === 'GET') {
+		if (path === 'account') {
+			return json({
+				...await readAccount(db, session.personId),
+				grant: { id: session.actor.id, name: session.actor.name, role: session.actor.role },
+				emailCodes: Boolean(mailSender(env, url)),
+				passkeyCheck: hasRecentPasskey(session),
+			})
+		}
+		if (path === 'access') {
+			if (!owner) return ownerOnly()
+			return json({ ...await runAs(session.actor, () => listAccess(db)), emailCodes: Boolean(mailSender(env, url)) })
+		}
+		return jsonError('Not found.', 404)
+	}
+	// The caller checked the Origin of the POST.
+	const body = await jsonBody(request)
+
+	if (path === 'account/sign-out-everywhere') {
+		await endSessionsOfPerson(db, session.personId)
+		return json({ signedOut: true }, 200, { 'Set-Cookie': sessionCookie('', 0, url) })
+	}
+	if (path === 'account/passkeys/options' || path === 'account/passkeys') {
+		if (!hasRecentPasskey(session) && !isNewSession(session)) return passkeyNeeded()
+		const target = `person:${session.personId}` as const
+		if (path.endsWith('/options')) {
+			const { person } = await readAccount(db, session.personId)
+			return json(await registrationOptions(db, url, {
+				target, personId: session.personId, userName: person.email ?? person.name, displayName: person.name,
+			}))
+		}
+		const checked = await verifyRegistration(db, url, target, body.response)
+		if (!checked) return jsonError('The passkey was not registered. Try again.', 400)
+		const name = nameOf(body.name) ?? passkeyName(request.headers.get('user-agent'))
+		try {
+			await db.batch([useVerification(db, checked.challengeId), passkeyStatement(db, session.personId, checked.passkey, name)])
+		} catch (error) {
+			if (alreadyDone(error)) return jsonError('This passkey is already registered.', 409)
+			throw error
+		}
+		return json(await readAccount(db, session.personId))
+	}
+
+	if (!['account/email', 'account/passkeys/rename', 'account/passkeys/remove', 'access/invite', 'access/revoke'].includes(path)) {
+		return jsonError('Not found.', 404)
+	}
+	if (path.startsWith('access/') && !owner) return ownerOnly()
+	if (!hasRecentPasskey(session)) return passkeyNeeded()
+
+	if (path === 'account/email') {
+		const email = body.email === null || body.email === '' ? null : emailOf(body.email)
+		if (body.email && !email) return jsonError('Enter a valid email address.', 400)
+		await setEmail(db, session.personId, email)
+		return json(await readAccount(db, session.personId))
+	}
+	if (path === 'account/passkeys/rename' || path === 'account/passkeys/remove') {
+		if (typeof body.id !== 'string') return jsonError('Choose a passkey.', 400)
+		if (path.endsWith('/remove')) await removePasskey(db, session.personId, body.id)
+		else {
+			const name = nameOf(body.name)
+			if (!name) return jsonError('Enter a name for the passkey.', 400)
+			await renamePasskey(db, session.personId, body.id, name)
+		}
+		return json(await readAccount(db, session.personId))
+	}
+	if (path === 'access/invite') {
+		const parsed = invitePersonSchema.safeParse(body)
+		if (!parsed.success) return jsonError('Give a name and a role for the invite.', 400)
+		return json(await runAs(session.actor, () => invitePerson(db, parsed.data, { origin: url.origin, send: mailSender(env, url) })))
+	}
+	const parsed = revokeAccessSchema.safeParse(body)
+	if (!parsed.success) return jsonError('Give the grant and a reason for the revoke.', 400)
+	return json(await runAs(session.actor, () => revokeAccess(db, parsed.data)))
+}

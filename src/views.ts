@@ -1,7 +1,8 @@
 /**
- * The pages that the Worker renders itself: the sign-in form of the read-only
- * Ledger, and the scenarios page of src/scenario-page.ts. They work with no
- * script. After sign-in, the browser app at /ledger shows the Books.
+ * The pages that the Worker renders itself: the sign-in pages, and the
+ * scenarios page of src/scenario-page.ts. The sign-in pages load one script
+ * for the passkey ceremony, and the others work with no script. After
+ * sign-in, the browser app at /ledger shows the Books.
  */
 
 const css = `
@@ -20,6 +21,15 @@ input:focus { outline: 2px solid #0a0a0a; outline-offset: 1px; border-color: #0a
 button { margin-top: .5rem; border: 1px solid #0a0a0a; background: #0a0a0a; color: #fff; padding: .55rem .8rem; font-weight: 500; cursor: pointer; }
 button:hover { background: #262626; }
 button:focus-visible { outline: 2px solid #0a0a0a; outline-offset: 2px; }
+.secondary { border-color: #d4d4d4; background: #fff; color: #0a0a0a; }
+.secondary:hover { background: #f5f5f5; }
+button:disabled { opacity: .6; cursor: default; }
+main > button { width: 100%; margin-top: 0; }
+.or { text-align: center; margin: 1rem 0; font-size: 13px; }
+.optional { color: #737373; font-weight: 400; }
+.help { margin: 1.5rem 0 0; font-size: 13px; }
+.help a { color: inherit; }
+[hidden] { display: none !important; }
 .error { color: #b91c1c; border: 1px solid #fecaca; background: #fef2f2; border-radius: 6px; padding: .55rem .7rem; margin: 0 0 1rem; }
 `
 
@@ -43,19 +53,114 @@ export function renderDocument({ title, styles, body }: { title: string; styles:
 </html>`
 }
 
-/** The sign-in page. `next` is the page of the Ledger to open after sign-in. */
-export function renderLogin({ error, next }: { error?: string; next?: string } = {}) {
-	return renderDocument({ title: 'Open Ledger', styles: css, body: `
-	<main>
-		<p class="mark">BUILD+BOOKS</p>
-		<h1>Open Ledger</h1>
-		<p>Enter the view token for these Books, or the token of your access.</p>
-		${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ''}
-		<form action="/ledger/login" method="post">
-			<label for="token">View token</label>
-			<input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
-			${next ? `<input type="hidden" name="next" value="${escapeHtml(next)}">` : ''}
-			<button type="submit">Open Ledger</button>
+const mark = '<p class="mark">BUILD+BOOKS</p>'
+const alert = (error?: string) => `<p class="error" id="error" role="alert"${error ? '' : ' hidden'}>${error ? escapeHtml(error) : ''}</p>`
+// The one script of the sign-in pages: the passkey ceremony of web/src/auth/auth.ts.
+const script = '<script type="module" src="/ledger/assets/auth.js"></script>'
+const noScript = '<noscript><p class="error">A passkey needs JavaScript. Turn it on for this page.</p></noscript>'
+
+/**
+ * The sign-in page: a passkey, and a code by email when the Books send
+ * email. `next` is the page of the Ledger to open after sign-in.
+ */
+export function renderLogin({ error, next, codes = false }: { error?: string; next?: string; codes?: boolean } = {}) {
+	return renderDocument({ title: 'Sign in', styles: css, body: `
+	<main data-auth="login"${next ? ` data-next="${escapeHtml(next)}"` : ''}>
+		${mark}
+		<h1>Sign in</h1>
+		<p>Sign in to these Books with your passkey.</p>
+		${alert(error)}
+		${noScript}
+		<button id="passkey" type="button">Sign in with a passkey</button>
+		${codes ? `<p class="or">or</p>
+		<form id="code-form">
+			<label for="email">Email</label>
+			<input id="email" name="email" type="email" autocomplete="username webauthn" required>
+			<button type="submit" class="secondary">Email me a code</button>
 		</form>
+		<form id="verify-form" hidden>
+			<label for="code">Code from the email</label>
+			<input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required>
+			<button type="submit">Sign in</button>
+		</form>` : ''}
+		<p class="help">New here? Open the invite link from the owner of the Books.<br>
+			<a href="/ledger/enroll">I have a token of access</a> · <a href="/ledger/setup">I hold the owner token</a></p>
+	</main>
+	${script}` })
+}
+
+/**
+ * The page of the owner token. Before the Books have an owner account, it
+ * makes one. After that it is the way back in for an owner who lost their
+ * passkeys.
+ */
+export function renderSetup({ error, recovery = false }: { error?: string; recovery?: boolean } = {}) {
+	return renderDocument({ title: recovery ? 'Recover owner sign-in' : 'Set up the owner account', styles: css, body: `
+	<main>
+		${mark}
+		<h1>${recovery ? 'Recover owner sign-in' : 'Set up the owner account'}</h1>
+		<p>${recovery
+			? 'Enter the owner token of this deployment and the name of your owner account. You then register a new passkey.'
+			: 'Enter the owner token of this deployment and your name. You then register a passkey, and your work in the browser is recorded with your name.'}</p>
+		${alert(error)}
+		<form action="/ledger/setup" method="post">
+			<label for="token">Owner token</label>
+			<input id="token" name="token" type="password" autocomplete="off" required autofocus>
+			<label for="name">Your name</label>
+			<input id="name" name="name" autocomplete="name" maxlength="200" required>
+			${recovery ? '' : `<label for="email">Email <span class="optional">optional</span></label>
+			<input id="email" name="email" type="email" autocomplete="email" maxlength="254">`}
+			<button type="submit">Continue</button>
+		</form>
+		<p class="help">${recovery ? '<a href="/ledger">Back to sign-in</a>' : 'Not the owner? Open the invite link from the owner of the Books.'}<br>
+			<a href="/ledger/enroll">I have a token of access</a></p>
+	</main>` })
+}
+
+/** The page for a person with a token of access from before sign-in with a passkey. The token opens it once. */
+export function renderEnroll({ error }: { error?: string } = {}) {
+	return renderDocument({ title: 'Register a passkey', styles: css, body: `
+	<main>
+		${mark}
+		<h1>Register a passkey</h1>
+		<p>Enter the token of your access once. You then register a passkey, and sign in with it from now on.</p>
+		${alert(error)}
+		<form action="/ledger/enroll" method="post">
+			<label for="token">Token of your access</label>
+			<input id="token" name="token" type="password" autocomplete="off" required autofocus>
+			<button type="submit">Continue</button>
+		</form>
+		<p class="help"><a href="/ledger">Back to sign-in</a></p>
+	</main>` })
+}
+
+/** The page of an invite link: the person confirms their name and registers a passkey. */
+export function renderInvite({ code, name, role, returning }: { code: string; name: string; role: string; returning: boolean }) {
+	return renderDocument({ title: 'Register a passkey', styles: css, body: `
+	<main data-auth="invite" data-code="${escapeHtml(code)}">
+		${mark}
+		<h1>${returning ? 'Register a new passkey' : 'Join these Books'}</h1>
+		<p>${returning
+			? `Register a passkey for ${escapeHtml(name)} on this device.`
+			: `You are invited with the role ${escapeHtml(role)}. Confirm your name and register a passkey: your fingerprint, your face, or the PIN of this device signs you in.`}</p>
+		${alert()}
+		${noScript}
+		<form id="invite-form">
+			<label for="name">Your name</label>
+			<input id="name" name="name" autocomplete="name" maxlength="200" value="${escapeHtml(name)}" required${returning ? ' readonly' : ''}>
+			<button type="submit">Create a passkey</button>
+		</form>
+	</main>
+	${script}` })
+}
+
+/** A page with one message, such as an invite link that no longer opens. */
+export function renderNotice({ title, text }: { title: string; text: string }) {
+	return renderDocument({ title, styles: css, body: `
+	<main>
+		${mark}
+		<h1>${escapeHtml(title)}</h1>
+		<p>${escapeHtml(text)}</p>
+		<p class="help"><a href="/ledger">Go to sign-in</a></p>
 	</main>` })
 }

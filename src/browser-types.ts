@@ -29,10 +29,10 @@ export type BrowserConfig = {
 	dimensions: { id: string; name: string }[]
 	/** Whether the Books store documents, and the largest file that an upload takes. */
 	documents: { stored: boolean; maxUploadBytes: number }
-	/** The name of the grant whose token opened this session, or null for the view token. */
-	viewer: string | null
-	/** The role of that grant, or null for the view token. An accountant or an owner changes the settings. */
-	role: 'viewer' | 'bookkeeper' | 'accountant' | 'owner' | null
+	/** The name of the grant of the person who signed in. */
+	viewer: string
+	/** The role of that grant. An accountant or an owner changes the settings, and an owner changes the access. */
+	role: 'viewer' | 'bookkeeper' | 'accountant' | 'owner'
 }
 
 export type DocumentKind = 'statement_csv' | 'statement_pdf' | 'receipt' | 'source' | 'export'
@@ -343,3 +343,57 @@ export type ContactDetail = {
 	entryCount: number
 	changes: RecordChange[]
 }
+
+export type Role = BrowserConfig['role']
+
+/** A passkey of the person who signed in. */
+export type AccountPasskey = { id: string; name: string; createdAt: string; lastUsedAt: string | null; backedUp: boolean }
+
+/** The sign-in of the person of the session, from /ledger/api/account. */
+export type AccountView = {
+	person: { id: string; name: string; email: string | null }
+	passkeys: AccountPasskey[]
+	/** The open sessions of the person, with this one. */
+	sessions: number
+}
+
+export type AccountDetail = AccountView & {
+	grant: { id: string; name: string; role: Role }
+	/** Whether the Books send sign-in codes by email. */
+	emailCodes: boolean
+	/** Whether the passkey check of the session is at most 10 minutes old. */
+	passkeyCheck: boolean
+}
+
+/** A grant of access, with the person who signs in to it. */
+export type AccessGrant = {
+	id: string
+	name: string
+	kind: 'person' | 'agent'
+	role: Role
+	note: string | null
+	grantedAt: string
+	grantedBy: string | null
+	grantedByName: string | null
+	revokedAt: string | null
+	revokedBy: string | null
+	revokedByName: string | null
+	revokeReason: string | null
+	personId: string | null
+	personName: string | null
+	personEmail: string | null
+}
+
+/** An invite that no one has opened yet. */
+export type AccessInvite = { id: string; grantId: string; name: string; role: Role; email: string | null; createdAt: string; expiresAt: string }
+
+/** The access to the Books for an owner, from /ledger/api/access. */
+export type AccessView = {
+	current: { id: string; name: string; kind: 'person' | 'agent'; role: Role }
+	grants: AccessGrant[]
+	invites: AccessInvite[]
+	emailCodes: boolean
+}
+
+/** The result of an invite. The link shows once. */
+export type InviteResult = { grant: AccessGrant | null; invite: { link: string; expiresAt: string } | null; emailed: boolean }

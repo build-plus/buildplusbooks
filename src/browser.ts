@@ -72,8 +72,8 @@ export function queryOf(url: URL) {
 /** The settings that the browser changes: today the coding of posted entries. */
 export const browserSettingsSchema = z.strictObject({ postedCoding: z.enum(['fixed', 'open_periods', 'any_period']) })
 
-/** The settings of the Books for the browser, with who opened the session: null for the view token. */
-export async function readConfig(db: D1Database, actor: Actor | null, documents: BrowserConfig['documents']): Promise<BrowserConfig> {
+/** The settings of the Books for the browser, with the grant of the person who signed in. */
+export async function readConfig(db: D1Database, actor: Actor, documents: BrowserConfig['documents']): Promise<BrowserConfig> {
 	const config = await getBooksConfig(db)
 	const books = config.books
 	return {
@@ -95,8 +95,8 @@ export async function readConfig(db: D1Database, actor: Actor | null, documents:
 		accounts: config.accounts.map((account) => ({ ...account, description: account.description ?? null })),
 		dimensions: config.dimensions.map(({ id, name }) => ({ id, name })),
 		documents,
-		viewer: actor?.name ?? null,
-		role: actor?.role ?? null,
+		viewer: actor.name,
+		role: actor.role,
 	}
 }
 
