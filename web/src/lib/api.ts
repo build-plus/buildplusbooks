@@ -15,6 +15,8 @@ import type {
 	DocumentPage,
 	EntryDetail,
 	InviteResult,
+	MailProvider,
+	MailView,
 	InvoiceDetail,
 	InvoiceRow,
 	LedgerPage,
@@ -171,6 +173,20 @@ export const signOutEverywhere = () => write<{ signedOut: boolean }>('account/si
 export type InviteInput = { name: string; role: BrowserConfig['role']; email?: string; personId?: string }
 export const invitePerson = (input: InviteInput) => write<InviteResult>('access/invite', input)
 export const revokeGrant = (grantId: string, reason: string) => write<AccessGrant>('access/revoke', { grantId, reason })
+/** Gives a person another role: the Books revoke the grant and make a new one. */
+export const changeRole = (grantId: string, role: BrowserConfig['role']) => write<InviteResult>('access/role', { grantId, role })
+/** Replaces an invite that no one has opened with a new one. The result has the new link once. */
+export const renewInvite = (grantId: string) => write<InviteResult>('access/renew', { grantId })
+
+export const mailQuery = queryOptions({
+	queryKey: ['mail'],
+	queryFn: ({ signal }) => read<MailView>('mail', {}, signal),
+	staleTime: 60_000,
+})
+
+export type MailInput = { provider: MailProvider; from: string | null; resendKey?: string | null }
+export const saveMail = (input: MailInput) => write<MailView>('mail', input)
+export const sendTestMail = () => write<{ sent: boolean; to: string }>('mail/test')
 
 /**
  * Downloads an export of the Books and saves it as a file. The Worker names

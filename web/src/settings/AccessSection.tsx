@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bot, Copy, User } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
-import { type AccessGrant, accessQuery, type InviteResult, invitePerson, revokeGrant } from '../lib/api'
+import { type AccessGrant, accessQuery, changeRole, type InviteResult, invitePerson, renewInvite, revokeGrant } from '../lib/api'
 import { shortDate } from '../lib/format'
 import { secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
@@ -17,8 +17,8 @@ type RoleValue = (typeof ROLES)[number]['value']
 
 /**
  * The access to the Books, for an owner: each person and agent with their
- * role, the invites that no one has opened, an invite of a person, and a
- * revoke. A change asks for the passkey again when the last check is more
+ * role, the invites that no one has opened, an invite of a person, a change
+ * of a role, a new link for an invite, and a revoke. A change asks for the passkey again when the last check is more
  * than 10 minutes old. Agents get their token from grant_access.
  */
 export function AccessSection() {
@@ -41,13 +41,21 @@ export function AccessSection() {
 			void refresh()
 		},
 	})
+	const shown = (result: InviteResult) => {
+		setInvited(result)
+		void refresh()
+	}
+	const role = useMutation({ mutationFn: ({ grant, role: next }: { grant: AccessGrant; role: RoleValue }) => changeRole(grant.id, next), onSuccess: shown })
+	const renew = useMutation({ mutationFn: (grant: AccessGrant) => renewInvite(grant.id), onSuccess: shown })
 	const data = access.data
 	const open = data?.grants.filter((grant) => !grant.revokedAt && grant.id !== 'root') ?? []
 	const ended = data?.grants.filter((grant) => grant.revokedAt) ?? []
 	const inviteOf = (grant: AccessGrant) => data?.invites.find((item) => item.grantId === grant.id)
 	// A person whose grant was revoked and who has no grant now can take a new role with no new invite.
 	const withoutGrant = [...new Map(ended.filter((grant) => grant.personId && !open.some((held) => held.personId === grant.personId)).map((grant) => [grant.personId, grant])).values()]
-	const error = invite.isError ? errorText(invite.error) : revoke.isError ? errorText(revoke.error) : null
+	const failed = [invite, revoke, role, renew].find((mutation) => mutation.isError)
+	const error = failed ? errorText(failed.error) : null
+	const busy = invite.isPending || revoke.isPending || role.isPending || renew.isPending
 
 	return (
 		<section aria-labelledby="access-title">
@@ -59,7 +67,7 @@ export function AccessSection() {
 				/>
 			</div>
 			<p className="text-muted-foreground mt-1 text-[13px]">
-				Each person and agent works with one grant and its role, and each entry and change names the grant that made it. A role does not change: revoke the grant and give a new one.
+				Each person and agent works with one grant and its role, and each entry and change names the grant that made it. To change the role of a person, choose it on their row: the Books end the grant and give a new one, and the person signs in again.
 			</p>
 			{access.isError ? <p className="text-destructive mt-3 text-[13px]">{access.error.message}</p> : null}
 			{data && open.length > 0 ? (
@@ -88,6 +96,26 @@ export function AccessSection() {
 											{` · Since ${shortDate(grant.grantedAt.slice(0, 10))}`}
 										</p>
 									</div>
+									{grant.kind === 'person' && (grant.personId || pending) && grant.id !== data.current.id ? (
+										<select
+											aria-label={`Role of ${grant.personName ?? grant.name}`}
+											value={grant.role}
+											disabled={busy}
+											onChange={(event) => role.mutate({ grant, role: event.target.value as RoleValue })}
+											className={inputClass}
+										>
+											{ROLES.map((item) => (
+												<option key={item.value} value={item.value}>
+													{item.label}
+												</option>
+											))}
+										</select>
+									) : null}
+									{pending && !grant.personId ? (
+										<button type="button" className={secondaryButton} disabled={busy} title="End this link and make a new one" onClick={() => renew.mutate(grant)}>
+											New link
+										</button>
+									) : null}
 									<button type="button" className={secondaryButton} onClick={() => setRevoking({ grant, reason: '' })}>
 										Revoke
 									</button>

@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
-const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>] [--no-documents]'
+const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>] [--no-documents] [--email]'
 const databaseId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 function runWrangler(args, env, capture = false) {
@@ -150,7 +150,7 @@ function showWorkerUrls(output, workerName) {
 function main() {
 	const { values } = parseArgs({ options: {
 		book: { type: 'string' }, account: { type: 'string' },
-		'secrets-file': { type: 'string' }, 'no-documents': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+		'secrets-file': { type: 'string' }, 'no-documents': { type: 'boolean' }, email: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 	} })
 	if (values.help) {
 		console.log(usage)
@@ -176,6 +176,11 @@ function main() {
 	const config = withBrowserApp(existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName))
 	if (config.vars && 'LEDGER_TEST_MAIL' in config.vars) {
 		throw new Error(`The Books configuration at ${relative(root, path)} sets LEDGER_TEST_MAIL, which is for test runs only. Remove it and deploy again.`)
+	}
+	// --email adds the binding that Cloudflare sends email through. The configuration keeps it for later deploys.
+	// It needs a domain on Cloudflare DNS that is set up for Email Sending: see Settings > Email in the Books.
+	if (values.email && !config.send_email?.some((item) => item.name === 'EMAIL')) {
+		config.send_email = [...(config.send_email ?? []), { name: 'EMAIL' }]
 	}
 	const binding = config.d1_databases?.[0]
 	if (config.account_id !== account || config.name !== name || config.d1_databases?.length !== 1 || binding?.binding !== 'DB' || binding.database_name !== dbName) {

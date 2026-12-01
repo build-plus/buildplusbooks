@@ -5,6 +5,7 @@ import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { Layout } from '../shell/AppShell'
 import { AccessSection } from './AccessSection'
+import { EmailSection } from './EmailSection'
 import { SignInSection } from './SignInSection'
 import { Facts } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'
@@ -103,6 +104,7 @@ export function SettingsPage() {
 					</section>
 					<SignInSection />
 					{books.role === 'owner' ? <AccessSection /> : null}
+					{books.role === 'owner' ? <EmailSection /> : null}
 					<section aria-labelledby="books-title">
 						<div className="flex items-center gap-2">
 							<h2 id="books-title" className="text-base font-semibold">Books</h2>

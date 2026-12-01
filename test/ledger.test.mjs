@@ -33,7 +33,7 @@ function unusedPort() {
 }
 
 /** Starts the Worker on a new local database. `script` runs another entry, such as test/count-queries.ts. */
-async function startWorker(t, { withTaxKey = true, script } = {}) {
+async function startWorker(t, { withTaxKey = true, script, testMail = true } = {}) {
 	const storage = await mkdtemp(join(tmpdir(), 'build-plus-ledger-test-'))
 	const port = await unusedPort()
 	// LEDGER_TEST_NO_DOCUMENTS=1 runs the Worker with no bucket for documents.
@@ -45,7 +45,7 @@ async function startWorker(t, { withTaxKey = true, script } = {}) {
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
 		// A test run keeps each email of the Books in the test_mail table.
-		'--var', 'LEDGER_TEST_MAIL:1',
+		...(testMail ? ['--var', 'LEDGER_TEST_MAIL:1'] : []),
 		...(withTaxKey ? ['--var', 'LEDGER_TAX_KEY:' + taxKey] : []),
 	], { env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] })
 	let logs = ''
@@ -2165,6 +2165,62 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal((await (await fetch(taken.invite.link)).text()).includes('Email a code'), false)
 		assert.equal((await postJson(url, '/ledger/auth/invite/code', { code: taken.invite.link.split('/').at(-1), name: 'Second Emil' })).status, 404)
 
+		// An owner changes the role of a person in Settings. The role of a grant is fixed, so the Books end
+		// the grant and give a new one in one step. The person keeps their sign-in and signs in again.
+		const post = (path, body, cookie = checked.cookie) => postJson(url, '/ledger/api/' + path, body, { cookie })
+		const loneCookie = cookieOf(loneAgain)
+		assert.equal((await post('access/role', { grantId: lone.grant.id, role: 'bookkeeper' }, loneCookie)).status, 403)
+		const promoted = await post('access/role', { grantId: lone.grant.id, role: 'bookkeeper' })
+		assert.equal(promoted.status, 200)
+		const promotion = await promoted.json()
+		assert.deepEqual([promotion.grant.role, promotion.grant.personId, promotion.grant.grantedByName, promotion.invite], ['bookkeeper', lonePerson, 'Olivia Owner', null])
+		assert.equal(await opens(loneCookie), false)
+		const grantsNow = (await call('list_access')).grants
+		assert.deepEqual(grantsNow.filter(({ personId }) => personId === lonePerson).map(({ role, revokeReason }) => [role, revokeReason]),
+			[['viewer', 'The role changed from viewer to bookkeeper.'], ['bookkeeper', null]])
+		await ask('lone@example.com')
+		const loneBookkeeper = await verify('lone@example.com', codeOf((await waitForMail('lone@example.com', 4)).at(-1)), '203.0.113.47')
+		assert.equal((await (await fetch(url + '/ledger/api/config', { headers: { Cookie: cookieOf(loneBookkeeper) } })).json()).role, 'bookkeeper')
+		// An owner does not change their own role, the same role is no change, and an agent keeps its role.
+		const refusedRole = async (body, expected) => {
+			const response = await post('access/role', body)
+			assert.deepEqual([response.status, (await response.json()).error], [409, expected], JSON.stringify(body))
+		}
+		await refusedRole({ grantId: ownerGrant.id, role: 'viewer' }, 'You do not change your own role. Ask another owner.')
+		await refusedRole({ grantId: promotion.grant.id, role: 'bookkeeper' }, 'This person has the role bookkeeper already.')
+		await refusedRole({ grantId: access.accountant.grant.id, role: 'viewer' }, 'This person has a token and no sign-in. Revoke the grant, then invite them with the new role.')
+		assert.equal((await post('access/role', { grantId: 'no-such-grant', role: 'viewer' })).status, 404)
+		// A person who has not opened their invite gets a new invite with the new role, and the old link ends.
+		const changedInvite = await (await post('access/role', { grantId: plain.grant.id, role: 'accountant' })).json()
+		assert.deepEqual([changedInvite.grant.name, changedInvite.grant.role, changedInvite.grant.personId], ['No Address', 'accountant', null])
+		assert.deepEqual([(await fetch(plain.invite.link)).status, (await fetch(changedInvite.invite.link)).status], [404, 200])
+		// A new link replaces an invite that was lost. It keeps the name, the role, and the address.
+		const renewed = await (await post('access/renew', { grantId: taken.grant.id })).json()
+		assert.deepEqual([renewed.grant.name, renewed.grant.role, renewed.emailed], ['Second Emil', 'viewer', true])
+		assert.deepEqual([(await fetch(taken.invite.link)).status, (await fetch(renewed.invite.link)).status], [404, 200])
+		assert.equal((await post('access/renew', { grantId: promotion.grant.id })).status, 409)
+		// An agent with an owner grant does the same with change_role.
+		const byTool = await call('change_role', { grantId: renewed.grant.id, role: 'bookkeeper' })
+		assert.deepEqual([byTool.grant.role, (await fetch(renewed.invite.link)).status, (await fetch(byTool.invite.link)).status], ['bookkeeper', 404, 200])
+		await viewer.refused('change_role', { grantId: byTool.grant.id, role: 'owner' }, /needs the role owner/)
+
+		// An owner sees how the Books send email, and sends a test to their own address.
+		assert.equal((await fetch(url + '/ledger/api/mail', { headers: { Cookie: cookieOf(loneBookkeeper) } })).status, 403)
+		const mailView = async () => (await fetch(url + '/ledger/api/mail', { headers: { Cookie: checked.cookie } })).json()
+		assert.deepEqual(await mailView(), { provider: 'cloudflare', from: null, source: 'default', binding: false, resendKey: 'none', ready: true, problem: null })
+		const tested = await post('mail/test', {})
+		assert.deepEqual([tested.status, await tested.json()], [200, { sent: true, to: 'olivia@example.com' }])
+		assert.equal(mail('olivia@example.com').at(-1).subject, 'Test email from the Books')
+		// With email off, the sign-in page offers no code, no code goes out, and an invite needs a passkey.
+		assert.equal((await post('mail', { provider: 'off', from: null }, cookieOf(loneBookkeeper))).status, 403)
+		assert.deepEqual(await (await post('mail', { provider: 'off', from: null })).json(), { provider: 'off', from: null, source: 'settings', binding: false, resendKey: 'none', ready: false, problem: null })
+		assert.equal((await (await fetch(url + '/ledger')).text()).includes('Email me a code'), false)
+		assert.equal((await ask('olivia@example.com')).status, 404)
+		assert.equal((await (await fetch(byTool.invite.link)).text()).includes('Email a code'), false)
+		assert.equal((await post('mail/test', {})).status, 409)
+		assert.equal((await (await post('mail', { provider: 'cloudflare', from: 'Books@Example.com' })).json()).from, 'books@example.com')
+		assert.match(await (await fetch(url + '/ledger')).text(), /Email me a code/)
+
 		// The person sets the address that takes their codes, with a passkey check. Two people do not share one.
 		assert.equal((await write('email', { email: 'ines@example.com' })).status, 409)
 		assert.equal((await write('email', { email: 'not an address' })).status, 400)
@@ -2966,7 +3022,7 @@ test('The migration of the scenario rulebook keeps each saved scenario and start
 	database.close()
 })
 
-// A deployment from the Deploy to Cloudflare button has no LEDGER_TAX_KEY.
+// A deployment with no LEDGER_TAX_KEY in its secrets file.
 // The Worker then encrypts with a key derived from the owner token.
 // The rebuild of bank_import_rows in migration 0004 keeps each row. This test
 // loads the migrations before it, adds rows in SQLite, and runs it.
@@ -3695,4 +3751,45 @@ test('npm run deploy:book refuses the mail variable of a test run', async (t) =>
 	const result = spawnSync(process.execPath, ['scripts/deploy-book.mjs', '--book', 'test-mail', '--account', 'a'.repeat(32), '--secrets-file', secrets], { encoding: 'utf8' })
 	assert.equal(result.status, 1)
 	assert.match(result.stderr, /LEDGER_TEST_MAIL, which is for test runs only/)
+})
+
+test('An owner chooses how the Books send email, and the Books say what is missing', { timeout: 120_000 }, async (t) => {
+	// This Worker keeps no test mail, so it shows what a deployment shows.
+	const { url, storage } = await startWorker(t, { testMail: false })
+	const owner = await ownerSession(url, agentToken, { name: 'Olivia Owner', email: 'olivia@example.com' })
+	const view = async () => (await fetch(url + '/ledger/api/mail', { headers: { Cookie: owner.cookie } })).json()
+	const save = async (body) => {
+		const response = await postJson(url, '/ledger/api/mail', body, { cookie: owner.cookie })
+		return [response.status, await response.json()]
+	}
+	// Cloudflare is the default, and nothing is set: the Books send no email and say why.
+	const none = { provider: 'cloudflare', from: null, source: 'default', binding: false, resendKey: 'none', ready: false, problem: 'Enter the sender address.' }
+	assert.deepEqual(await view(), none)
+	assert.equal((await (await fetch(url + '/ledger')).text()).includes('Email me a code'), false)
+	const [, noBinding] = await save({ provider: 'cloudflare', from: 'books@example.com' })
+	assert.deepEqual([noBinding.source, noBinding.ready], ['settings', false])
+	assert.match(noBinding.problem, /no EMAIL binding\. Deploy it again with npm run deploy:book and the option --email/)
+	// Resend needs a key. The Books keep it encrypted and show it in no answer.
+	assert.deepEqual((await save({ provider: 'resend', from: 'books@example.com' }))[1].problem, 'Enter a Resend API key.')
+	assert.equal((await save({ provider: 'resend', from: 'not an address' }))[0], 400)
+	assert.equal((await save({ provider: 'pigeon', from: 'books@example.com' }))[0], 400)
+	const key = 're_test_only_0123456789abcdef'
+	const [status, withKey] = await save({ provider: 'resend', from: 'books@example.com', resendKey: key })
+	assert.deepEqual([status, withKey], [200, { provider: 'resend', from: 'books@example.com', source: 'settings', binding: false, resendKey: 'saved', ready: true, problem: null }])
+	assert.match(await (await fetch(url + '/ledger')).text(), /Email me a code/)
+	const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	t.after(() => database.close())
+	assert.equal(JSON.stringify([database.prepare('SELECT * FROM mail_secret').all(), database.prepare('SELECT * FROM mail_settings').all()]).includes(key), false)
+	assert.match(database.prepare('SELECT resend_key FROM mail_secret').get().resend_key, /^v1\./)
+	// A save with no key keeps the key, and null removes it.
+	assert.equal((await save({ provider: 'resend', from: 'ledger@example.com' }))[1].resendKey, 'saved')
+	assert.deepEqual((await save({ provider: 'resend', from: 'ledger@example.com', resendKey: null }))[1].problem, 'Enter a Resend API key.')
+	assert.equal(database.prepare('SELECT COUNT(*) AS count FROM mail_secret').get().count, 0)
+	// Each save is a revision with its owner, and the database keeps them.
+	const revisions = database.prepare('SELECT revision, provider, from_address, saved_by FROM mail_settings ORDER BY revision').all()
+	assert.deepEqual(revisions.map(({ revision, provider }) => [revision, provider]), [[1, 'cloudflare'], [2, 'resend'], [3, 'resend'], [4, 'resend'], [5, 'resend']])
+	assert.ok(revisions.every(({ saved_by }) => saved_by !== 'root'))
+	assert.throws(() => database.exec("UPDATE mail_settings SET provider = 'off'"), /mail_settings_fixed/)
+	assert.throws(() => database.exec('DELETE FROM mail_settings'), /mail_settings_fixed/)
+	assert.throws(() => database.exec("INSERT INTO mail_settings (revision, provider, saved_at, saved_by) VALUES (9, 'off', '2026-01-01', 'root')"), /mail_settings_revision/)
 })

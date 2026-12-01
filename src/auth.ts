@@ -2,7 +2,7 @@ import { listAccess, revokeAccess, revokeAccessSchema } from './access'
 import { hasRole, runAs } from './actor'
 import { LedgerError } from './core'
 import { boundedText, html, json, jsonBody, jsonError, ledgerPage, redirect } from './http'
-import { emailOf, type MailEnv, mailSender, type MailSender } from './mail'
+import { emailOf, type MailEnv, mailSender, type MailSender, mailSettingsSchema, mailState, saveMailSettings } from './mail'
 import {
 	authenticationOptions,
 	passkeyName,
@@ -13,6 +13,8 @@ import {
 	verifyRegistration,
 } from './passkeys'
 import {
+	changeRole,
+	changeRoleSchema,
 	enrollWithToken,
 	findInvite,
 	grantOfPerson,
@@ -26,6 +28,7 @@ import {
 	readAccount,
 	removePasskey,
 	renamePasskey,
+	renewInvite,
 	setEmail,
 	setupOwner,
 } from './people'
@@ -69,7 +72,7 @@ export function isAuthPath(pathname: string) {
 export async function loginPage(url: URL, env: AuthEnv, next?: string | null) {
 	if (!await hasPeople(env.DB)) return redirect('/ledger/setup')
 	const target = ledgerPage(next, url)
-	return html(renderLogin({ next: target === '/ledger' ? undefined : target, codes: Boolean(mailSender(env, url)) }), 200, {}, { script: true })
+	return html(renderLogin({ next: target === '/ledger' ? undefined : target, codes: Boolean(await mailSender(env, url)) }), 200, {}, { script: true })
 }
 
 const waitMessage = (wait: number) => {
@@ -188,7 +191,7 @@ export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: E
 			if (!invite) {
 				return html(renderNotice({ title: 'This link does not open', text: 'The link was used, has expired, or is not complete. Ask the owner of the Books for a new invite.' }), 404)
 			}
-			const byEmail = await joinsByEmail(db, invite, mailSender(env, url))
+			const byEmail = await joinsByEmail(db, invite, await mailSender(env, url))
 			return html(renderInvite({
 				code, name: invite.personName ?? invite.grantName, role: invite.role, returning: Boolean(invite.personId),
 				emailTo: byEmail ? maskEmail(invite.email!) : null,
@@ -287,7 +290,7 @@ export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: E
 		}
 		// A new person joins with a code to the address of the invite, and registers no passkey.
 		if (path === '/ledger/auth/invite/code' || path === '/ledger/auth/invite/code/verify') {
-			const send = mailSender(env, url)
+			const send = await mailSender(env, url)
 			if (!send || !await joinsByEmail(db, invite, send)) return jsonError('This invite needs a passkey.', 404)
 			const target = `invite:${invite.id}`
 			if (path.endsWith('/code')) {
@@ -334,7 +337,7 @@ export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: E
 		return signedIn(session.token, null)
 	}
 
-	const send = mailSender(env, url)
+	const send = await mailSender(env, url)
 	if (path === '/ledger/auth/code') {
 		if (!send) return jsonError('These Books send no sign-in codes. Sign in with your passkey.', 404)
 		const email = emailOf(body.email)
@@ -381,7 +384,7 @@ async function passkeyNeeded(db: D1Database, session: Session, adding = false) {
 
 /**
  * The sign-in of the person of a session, and the access of the Books for an
- * owner: /ledger/api/account and /ledger/api/access. A change here needs a
+ * owner: /ledger/api/account, /ledger/api/access, and /ledger/api/mail. A change here needs a
  * passkey check in the last 10 minutes. A session that opened with an
  * emailed code in the last 10 minutes can add a passkey, which is how a
  * person registers a new device.
@@ -396,13 +399,17 @@ export async function serveAccount(request: Request, url: URL, env: AuthEnv, ses
 			return json({
 				...await readAccount(db, session.personId),
 				grant: { id: session.actor.id, name: session.actor.name, role: session.actor.role },
-				emailCodes: Boolean(mailSender(env, url)),
+				emailCodes: Boolean(await mailSender(env, url)),
 				passkeyCheck: hasRecentPasskey(session),
 			})
 		}
 		if (path === 'access') {
 			if (!owner) return ownerOnly()
-			return json({ ...await runAs(session.actor, () => listAccess(db)), emailCodes: Boolean(mailSender(env, url)) })
+			return json({ ...await runAs(session.actor, () => listAccess(db)), emailCodes: Boolean(await mailSender(env, url)) })
+		}
+		if (path === 'mail') {
+			if (!owner) return ownerOnly()
+			return json((await mailState(env, url)).view)
 		}
 		return jsonError('Not found.', 404)
 	}
@@ -434,11 +441,35 @@ export async function serveAccount(request: Request, url: URL, env: AuthEnv, ses
 		return json(await readAccount(db, session.personId))
 	}
 
-	if (!['account/email', 'account/passkeys/rename', 'account/passkeys/remove', 'access/invite', 'access/revoke'].includes(path)) {
+	if (!['account/email', 'account/passkeys/rename', 'account/passkeys/remove', 'access/invite', 'access/revoke', 'access/role', 'access/renew', 'mail', 'mail/test'].includes(path)) {
 		return jsonError('Not found.', 404)
 	}
-	if (path.startsWith('access/') && !owner) return ownerOnly()
+	if ((path.startsWith('access/') || path.startsWith('mail')) && !owner) return ownerOnly()
 	if (!hasRecentPasskey(session)) return passkeyNeeded(db, session)
+
+	if (path === 'mail') {
+		const parsed = mailSettingsSchema.safeParse(body)
+		if (!parsed.success) return jsonError('Choose a provider and give a valid sender address.', 400)
+		await runAs(session.actor, () => saveMailSettings(env, parsed.data))
+		return json((await mailState(env, url)).view)
+	}
+	if (path === 'mail/test') {
+		// A test message to the address of the owner shows what the provider answers.
+		const state = await mailState(env, url)
+		if (!state.sender) return jsonError(state.view.problem ?? 'The Books send no email.', 409)
+		const { person } = await readAccount(db, session.personId)
+		if (!person.email) return jsonError('Save your own email address under Sign-in first. The test goes to it.', 409)
+		try {
+			await state.sender({
+				to: person.email,
+				subject: 'Test email from the Books',
+				text: `This is a test from the Books at ${url.origin}. ${person.name} sent it from Settings. The Books can send email to this address.`,
+			})
+		} catch (error) {
+			return jsonError(error instanceof Error ? error.message : 'The provider refused the message.', 502)
+		}
+		return json({ sent: true, to: person.email })
+	}
 
 	if (path === 'account/email') {
 		const email = body.email === null || body.email === '' ? null : emailOf(body.email)
@@ -459,7 +490,20 @@ export async function serveAccount(request: Request, url: URL, env: AuthEnv, ses
 	if (path === 'access/invite') {
 		const parsed = invitePersonSchema.safeParse(body)
 		if (!parsed.success) return jsonError('Give a name and a role for the invite.', 400)
-		return json(await runAs(session.actor, () => invitePerson(db, parsed.data, { origin: url.origin, send: mailSender(env, url) })))
+		const send = await mailSender(env, url)
+		return json(await runAs(session.actor, () => invitePerson(db, parsed.data, { origin: url.origin, send })))
+	}
+	if (path === 'access/role') {
+		const parsed = changeRoleSchema.safeParse(body)
+		if (!parsed.success) return jsonError('Give the grant and its new role.', 400)
+		const send = await mailSender(env, url)
+		return json(await runAs(session.actor, () => changeRole(db, parsed.data, { origin: url.origin, send })))
+	}
+	if (path === 'access/renew') {
+		if (typeof body.grantId !== 'string') return jsonError('Give the grant of the invite.', 400)
+		const send = await mailSender(env, url)
+		const grantId = body.grantId
+		return json(await runAs(session.actor, () => renewInvite(db, grantId, { origin: url.origin, send })))
 	}
 	const parsed = revokeAccessSchema.safeParse(body)
 	if (!parsed.success) return jsonError('Give the grant and a reason for the revoke.', 400)

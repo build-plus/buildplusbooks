@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { actorOfToken, type GrantRow, grantSelect, rootActor } from './access'
+import { actorOfToken, type GrantRow, grantSelect, revokeAccess, rootActor } from './access'
 import { type Actor, currentActor, roles } from './actor'
 import { LedgerError } from './core'
 import { emailOf, type MailSender } from './mail'
@@ -157,6 +157,83 @@ export async function invitePerson(
 		}
 	}
 	return { grant: await read(), invite: { link, expiresAt: invite.expiresAt }, emailed }
+}
+
+export const changeRoleSchema = z.strictObject({ grantId: text, role: z.enum(roles) })
+
+/** The grant of a person to change, or a refusal. An agent and a person with a token have no change here. */
+async function personGrant(db: D1Database, grantId: string) {
+	const grant = await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>()
+	if (!grant || grant.id === rootActor.id) throw new LedgerError('This access grant does not exist.', 404)
+	if (grant.revokedAt) throw new LedgerError('This grant was revoked. Invite the person again.', 409)
+	if (grant.kind !== 'person') throw new LedgerError('An agent keeps its role. Revoke its grant and call grant_access for a new one.', 409)
+	return grant
+}
+
+/** The open invite to a grant, or null. */
+function openInvite(db: D1Database, grantId: string) {
+	return db.prepare(`
+		SELECT id, email FROM verifications
+		WHERE type = 'invite' AND grant_id = ?1 AND person_id IS NULL AND used_at IS NULL AND expires_at > ?2
+		ORDER BY created_at DESC LIMIT 1
+	`).bind(grantId, new Date().toISOString()).first<{ id: string; email: string | null }>()
+}
+
+/**
+ * Gives a person another role. The role of a grant is fixed, so the grant is
+ * revoked and a new one is made in one batch. A person who signs in gets the
+ * new grant at once and signs in again. A person who has not opened their
+ * invite gets a new invite, and the result has its link once.
+ */
+export async function changeRole(
+	db: D1Database,
+	input: z.infer<typeof changeRoleSchema>,
+	context: { origin: string; send: MailSender | null },
+) {
+	const actor = currentActor()
+	const grant = await personGrant(db, input.grantId)
+	if (grant.id === actor.id) throw new LedgerError('You do not change your own role. Ask another owner.', 409)
+	if (grant.role === input.role) throw new LedgerError(`This person has the role ${input.role} already.`, 409)
+	const reason = `The role changed from ${grant.role} to ${input.role}.`
+	if (!grant.personId) {
+		const invite = await openInvite(db, grant.id)
+		if (!invite) throw new LedgerError('This person has a token and no sign-in. Revoke the grant, then invite them with the new role.', 409)
+		await revokeAccess(db, { grantId: grant.id, reason })
+		return invitePerson(db, { name: grant.name, role: input.role, ...(invite.email ? { email: invite.email } : {}), ...(grant.note ? { note: grant.note } : {}) }, context)
+	}
+	const now = new Date().toISOString()
+	const grantId = crypto.randomUUID()
+	try {
+		await db.batch([
+			db.prepare('UPDATE access_grants SET revoked_at = ?1, revoked_by = ?2, revoke_reason = ?3 WHERE id = ?4 AND revoked_at IS NULL')
+				.bind(now, actor.id, reason, grant.id),
+			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE grant_id = ?2 AND ended_at IS NULL').bind(now, grant.id),
+			await grantStatement(db, { id: grantId, name: grant.name, role: input.role, note: grant.note, grantedBy: actor.id }),
+			db.prepare('INSERT INTO person_grants (grant_id, person_id, linked_at, linked_by) VALUES (?1, ?2, ?3, ?4)')
+				.bind(grantId, grant.personId, now, actor.id),
+		])
+	} catch (error) {
+		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
+			throw new LedgerError('Only an owner with access changes a role.', 403)
+		}
+		throw error
+	}
+	return { grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(), invite: null, emailed: false }
+}
+
+/**
+ * Makes a new invite for a person who has not opened theirs: the link was
+ * lost, or it has expired. The earlier grant and its link end, and the
+ * result has the new link once.
+ */
+export async function renewInvite(db: D1Database, grantId: string, context: { origin: string; send: MailSender | null }) {
+	const grant = await personGrant(db, grantId)
+	if (grant.personId) throw new LedgerError('This person signs in already and needs no invite.', 409)
+	const invite = await db.prepare("SELECT email FROM verifications WHERE type = 'invite' AND grant_id = ?1 AND person_id IS NULL ORDER BY created_at DESC LIMIT 1")
+		.bind(grant.id).first<{ email: string | null }>()
+	if (!invite) throw new LedgerError('This grant has a token and no invite. Revoke it, then invite the person.', 409)
+	await revokeAccess(db, { grantId: grant.id, reason: 'A new invite replaced this one.' })
+	return invitePerson(db, { name: grant.name, role: grant.role, ...(invite.email ? { email: invite.email } : {}), ...(grant.note ? { note: grant.note } : {}) }, context)
 }
 
 /**

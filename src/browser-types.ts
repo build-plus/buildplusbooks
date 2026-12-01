@@ -397,3 +397,22 @@ export type AccessView = {
 
 /** The result of an invite. The link shows once. */
 export type InviteResult = { grant: AccessGrant | null; invite: { link: string; expiresAt: string } | null; emailed: boolean }
+
+export type MailProvider = 'cloudflare' | 'resend' | 'off'
+
+/** How the Books send email, for an owner, from /ledger/api/mail. */
+export type MailView = {
+	provider: MailProvider
+	/** The sender address, or null when none is set. */
+	from: string | null
+	/** Where the provider and the address come from: a save in Settings, the environment of the Worker, or neither. */
+	source: 'settings' | 'environment' | 'default'
+	/** Whether the Worker has the EMAIL binding that Cloudflare sends through. */
+	binding: boolean
+	/** The Resend API key: saved in Settings, set in the environment, saved but unreadable since the owner token changed, or none. No response shows the key. */
+	resendKey: 'saved' | 'environment' | 'unreadable' | 'none'
+	/** Whether the Books can send now. */
+	ready: boolean
+	/** What is missing, when the Books cannot send. */
+	problem: string | null
+}
