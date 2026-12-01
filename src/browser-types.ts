@@ -1,5 +1,5 @@
 /**
- * The JSON that the read-only Ledger in the browser reads from /ledger/api.
+ * The JSON that the Ledger in the browser reads from /ledger/api.
  * The Worker and the browser app share these types. Amounts are signed
  * integer strings in minor units, with debits positive, as in the MCP tools.
  */

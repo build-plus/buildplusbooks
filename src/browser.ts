@@ -23,7 +23,7 @@ import { balanceDueSelect as invoiceBalanceDue, getInvoice, settlementOf } from 
 import { documentKinds, documentsFor, entryRefs } from './storage'
 
 /**
- * The reads of the read-only Ledger in the browser. Each one serves a page of
+ * The reads of the Ledger in the browser. Each one serves a page of
  * the browser app, so a page needs one request: the rows of the Journal carry
  * their accounts, coding, contact, and document, and the lists carry their
  * balances due. Nothing here writes.

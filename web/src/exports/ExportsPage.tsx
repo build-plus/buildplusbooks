@@ -201,7 +201,7 @@ export function ExportsPage() {
 							{withTaxIds ? null : <Lock className="size-3.5 shrink-0" />}
 							{withTaxIds
 								? `The list holds full tax identification numbers, because you have the role ${books.role}. Keep the zip as private as a tax return.`
-								: 'The list leaves out tax identification numbers. An accountant or an owner, signed in with the token of their access, gets them.'}
+								: 'The list leaves out tax identification numbers. An accountant or an owner gets them.'}
 						</p>
 						<p role="status" className="mt-2 min-h-5 text-[13px]">
 							{status('year-end')}

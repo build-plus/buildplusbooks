@@ -16,7 +16,8 @@ Each role can do what the role before it can do.
 
 The owner token in the Worker secrets is the root grant with the owner role.
 It sets up the Books and grants each other access. An owner gets the token of
-a new grant once. A lost token needs a new grant.
+a new grant once. A lost token needs a new grant. A person who signs in to the
+browser gets an invite link in place of a token.
 [Access implementation](../../src/access.ts)
 [Roles of the tools](../../src/index.ts)
 
@@ -72,19 +73,48 @@ A review says that a second grant looked at the entry. It does not hold the
 source document, and it is not an approval before the posting: the entry
 posts first, and the close waits for the review.
 
-## Browser sessions
+## People and browser sign-in
 
-The browser Ledger opens with the view token or the token of a grant. Sign-in
-gives the browser a random session token. The `browser_sessions` table keeps
-its hash, its grant, and its end, so sign-out ends the session on the Worker
-and a copy of the cookie stops working. A session lasts 12 hours. It also ends
-when its grant is revoked, for the view token when the view token changes, and
-for each session when the owner token changes. The cookie is `SameSite=Lax`: a link from an email keeps
-the session, each GET only reads, and each POST checks its `Origin`. Sign-in
-stops for an IP address after 10 failures in 15 minutes. The database keeps an
-HMAC of the address, not the address. Sessions and failures are not records of
-the Books, so the Worker ends sessions and deletes old rows.
-[Browser sessions table](../../migrations/0007_browser_sessions.sql)
+A person signs in to the browser with a passkey, and each session runs as the
+grant of that person. A grant stays the one identity of attribution and the
+one role model: the `people` and `person_grants` tables say whose grant it
+is, and the triggers of the Books keep checking the grant. A person has one
+grant with access at a time. A role change is a revoke and a new grant for
+the same person.
+
+The sign-in is a small module in the Worker, on Web Crypto and D1, with
+SimpleWebAuthn for the passkey checks. It has no password, so a sign-in costs
+one signature check and fits the CPU limit of Workers Free, and each set of
+Books signs in with no central service. An auth framework with its own users,
+roles, and upgrade steps would add a second role model next to the grants.
+
+- **The owner token makes the owner account** at `/ledger/setup`, and stays
+  the way back in for an owner without a passkey. It makes no second owner.
+- **An owner invites each other person.** The invite is a link that opens
+  once, for 7 days. The grant of an invited person has a token that no one
+  holds, so it opens only through sign-in.
+- **A token no longer opens the browser.** The view token is gone. The token
+  of a person grant from before this change opens `/ledger/enroll` once, to
+  register a passkey.
+- **Email is optional.** With a mail sender, a code by email signs a person
+  in on a new device. A session of a code changes no access.
+- **A change of access needs a passkey check** in the last 10 minutes: an
+  invite, a revoke, and a change to a passkey or an email address.
+
+Sign-in gives the browser a random session ID. The `browser_sessions` table
+keeps its hash, its person, its grant, and its end, so sign-out ends the
+session on the Worker and a copy of the cookie stops working. No session
+depends on the owner token. A session ends 7 days after sign-in, 12 hours
+after its last request, and when its grant is revoked. The cookie is
+`SameSite=Lax`: a link from an email keeps the session, each GET only reads,
+and each POST needs the `Origin` of the Worker. Sign-in stops for an IP
+address after 10 failures in 15 minutes. The database keeps an HMAC of the
+address, not the address. Sessions, failures, codes, and challenges are not
+records of the Books, so the Worker ends sessions and deletes old rows. A
+person, a passkey, and an invite are records of access and stay.
+[People, passkeys, and sessions](../../migrations/0017_people.sql)
+[Sign-in routes](../../src/auth.ts)
+[Guide](../guide.md#sign-in-to-the-browser)
 
 ## Changes outside the Journal
 

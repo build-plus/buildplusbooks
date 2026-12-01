@@ -63,7 +63,7 @@ setting, while a report without a basis stays accrual.
 The list of Contacts paid at or above a threshold is for 1099 review, which
 needs the full tax identification number. The package holds it in clear text
 only for an owner or an accountant, the roles that already change the
-settings and close periods. For a viewer, a bookkeeper, and the view token,
+settings and close periods. For a viewer and a bookkeeper,
 the file has no tax ID column, not even the last four characters. The Worker
 decrypts each number while it writes the file. No tool result and no log holds
 it.

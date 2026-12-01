@@ -23,10 +23,12 @@ npm run dev
 `npm run dev` builds the browser app in `web/` and builds it again when it
 changes. For hot reload while you work on the browser app, also run
 `npm run dev:web` and open the address it prints. It sends the reads and the
-sign-in to `npm run dev`.
+writes to `npm run dev`. A passkey belongs to one address, so sign in at
+`http://localhost:8787/ledger` first, and open both servers as `localhost`:
+the session then reaches the hot-reload server too.
 
-In `.dev.vars`, set `LEDGER_AGENT_TOKEN` and `LEDGER_VIEW_TOKEN` to two
-different values. Generate each with `openssl rand -hex 32`.
+In `.dev.vars`, set `LEDGER_AGENT_TOKEN`. Generate it with
+`openssl rand -hex 32`.
 `LEDGER_AGENT_TOKEN` is the owner token. `LEDGER_TAX_KEY` is optional. It
 encrypts tax registration numbers. Without it, a key derived from the owner
 token encrypts them. To keep that key apart from the owner token, generate one
@@ -37,7 +39,7 @@ has the steps.
 
 ### Deploy to Cloudflare
 
-The **Deploy to Cloudflare** button on the website asks for the two tokens
+The **Deploy to Cloudflare** button on the website asks for the owner token
 and copies this repository into your GitHub account. If it reports that your
 GitHub authorization has expired, uninstall the **Cloudflare Workers and
 Pages** app at <https://github.com/settings/installations>, revoke it at
@@ -46,7 +48,7 @@ Pages** app at <https://github.com/settings/installations>, revoke it at
 To deploy from the command line instead: each set of Books gets its own
 deployment and its own tokens. Before you
 deploy, confirm the Cloudflare account and the name of the Books. Keep one
-secrets file per Books outside the repository. It uses the same three names as
+secrets file per Books outside the repository. It uses the same names as
 `.dev.vars.example`.
 
 ```sh
@@ -69,13 +71,15 @@ that changes the schema, run `npm run backup -- --book my-books`.
    currency, time zone, fiscal year start, business details, control accounts,
    chart of accounts, and coding. The [guide](./docs/guide.md#example-settings-and-chart)
    has example settings.
-3. Use `grant_access` to give each person and agent its own token and role.
-   Use the owner token only for setup and for access changes.
-4. Open `<worker-url>/ledger` with the view token to see the read-only Ledger.
-   It has the Journal and each Ledger Account as a sheet, and the Invoices,
-   Payables, Contacts, Exports, and Settings. The token of a grant also opens
-   it. An accountant or owner signed in with their own token can change the
-   coding setting of posted entries on the Settings page.
+3. Use `grant_access` to give each agent its own token and role. Use the
+   owner token only for setup and for access changes.
+4. Open `<worker-url>/ledger/setup`, enter the owner token and your name, and
+   register a passkey. From then on you sign in at `<worker-url>/ledger` with
+   the passkey. The Ledger has the Journal and each Ledger Account as a
+   sheet, and the Invoices, Payables, Contacts, Exports, and Settings.
+   Invite each other person from **Settings** > **Access**, or ask your agent
+   to call `invite_person`: they open the link once and register their own
+   passkey. See [Sign in to the browser](./docs/guide.md#sign-in-to-the-browser).
 5. Take the Books away: **Exports** downloads the Journal, the general
    ledger, and each report as CSV, and the year-end package for your tax
    preparer as one zip. Agents call `export_csv` and

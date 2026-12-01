@@ -125,8 +125,10 @@ seller. The Books keep no entity type or tax filing status.
 ## Access and roles
 
 `LEDGER_AGENT_TOKEN` is the owner token of the deployment. Use it to grant
-access to each other person and agent, so each one has its own token. A grant
-names a person or an agent and gives one role.
+access to each other person and agent, so each one has its own grant. A grant
+names a person or an agent and gives one role. An agent works with the token
+of its grant. A person [signs in to the browser](#sign-in-to-the-browser)
+with a passkey, and works as their grant.
 
 | Role | Can do |
 | --- | --- |
@@ -136,15 +138,20 @@ names a person or an agent and gives one role.
 | `owner` | Also grant and revoke access, read the access records, and turn `dualControl` on and off. |
 
 `grant_access` returns the token of the new grant once. The Worker keeps its
-hash. `revoke_access` ends the access with a reason. `list_access` shows each
-grant and revoke with its time and its owner. No tool deletes a grant, and the
+hash. Use it for an agent, and for a person who works through a tool with a
+token, such as the CLI. `invite_person` makes the grant of a person who signs
+in to the browser, and returns an invite link in place of a token.
+`revoke_access` ends the access with a reason, and with it the browser
+sessions of the grant and an invite that no one has opened. `list_access`
+shows each grant and revoke with its time and its owner, the person who signs
+in to each grant, and the open invites. No tool deletes a grant, and the
 database refuses a change to one. The records hold grants and revokes, not
 each read.
 
 Each Journal Entry records the grant that posted it, and each close and
 reopen records its grant. The database also checks the role at each posting
 and close. To replace the owner token, change the Worker secret. Browser
-sessions end when it changes. Without `LEDGER_TAX_KEY`, the Worker encrypts
+sessions and passkeys do not depend on it. Without `LEDGER_TAX_KEY`, the Worker encrypts
 tax registration numbers with a key derived from the owner token, and a number
 saved that way cannot be read after the owner token changes. Its last four
 characters still show. `get_books_config` returns `taxIds`: how many numbers
@@ -710,7 +717,7 @@ before you file.
 For an owner or an accountant, `contacts-paid.csv` holds the full tax
 identification number of each Contact, decrypted as the file is written, and
 `tax_id_status` (`present`, `missing`, or `unreadable` when the key that
-encrypted it is gone). For a viewer, a bookkeeper, and the view token, the
+encrypted it is gone). For a viewer and a bookkeeper, the
 file has no tax ID column, not even the last four characters. Keep a package
 with tax IDs as private as a tax return.
 
@@ -869,8 +876,8 @@ into a note or a record.
 
 A download is always an attachment with a length, and it answers a `Range`
 request, so a download that ended early goes on. The browser Ledger asks for
-a URL when a person chooses **Download**. A session of the view token gets no
-download: a statement shows account numbers, and a shared link should not.
+a URL when a person chooses **Download**, and each person who signs in works
+as their own grant.
 
 ### Retention, hold, and purge
 
@@ -1037,8 +1044,9 @@ revisions and its latest 20 recorded runs. `?bundled=1` adds the
 [bundled scenarios](./accounting-scenarios.md), which prove the Ledger code
 and not your Books.
 
-To share the page with an accountant, grant a person the viewer role with
-`grant_access` and give them the token. They sign in at `/ledger` with it.
+To share the page with an accountant, invite them with the viewer role from
+**Settings** > **Access** or with `invite_person`, and send them the link.
+They register a passkey and sign in at `/ledger`.
 
 ## Verification
 
@@ -1087,8 +1095,8 @@ are later work.
 
 ## The browser Ledger
 
-Open `<worker-url>/ledger` and sign in with the view token or the token of a
-grant. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
+Open `<worker-url>/ledger` and [sign in](#sign-in-to-the-browser) with your
+passkey. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
 the Documents, the Exports, the Settings, and a link to the
 [scenarios page](#the-scenarios-page), and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
@@ -1126,7 +1134,7 @@ The next rows read as you scroll.
 **Exports** downloads a CSV file of the Journal or a report for the dates you
 choose, and the year-end package of a fiscal year. Enter the amount for the
 list of Contacts paid. Signed in with an accountant or owner grant, the
-package holds full tax IDs. With the view token or another role, it does not.
+package holds full tax IDs. With another role, it does not.
 With document storage, the page also lists the stored exports, each with its
 download, and shows a bar while one builds. See
 [Export the Books](#export-the-books).
@@ -1135,46 +1143,158 @@ download, and shows a bar while one builds. See
 for each file. It takes several files at once, and a photo from the camera
 of a phone. The page lists the uploads of each person and agent that are on
 their way or failed, the files that wait for a link as **Receipts to match**,
-and each stored document. A bookkeeper, an accountant, or an owner, signed in
-with the token of their access, uploads and links. Each grant downloads. The
-view token sees the lists and downloads nothing. The details of a Journal
+and each stored document. A bookkeeper, an accountant, or an owner uploads
+and links. Each person who signs in downloads. The details of a Journal
 Entry, an Invoice, and a Bill show their documents. See
 [Documents](#documents).
 
-**Settings** shows the settings of the Books. An accountant or an owner,
-signed in with the token of their access, changes the coding of posted
-entries there: **Fixed**, **Open periods** (the default), or **Any period**,
-the `postedCoding` of `configure_books`. The change log records the change
-with their grant. With the view token or another role, the page only shows
-the settings.
+**Settings** shows the settings of the Books. An accountant or an owner
+changes the coding of posted entries there: **Fixed**, **Open periods** (the
+default), or **Any period**, the `postedCoding` of `configure_books`. The
+change log records the change with their grant. With another role, the page
+only shows the settings. **Sign-in** has your passkeys, and **Access**, for
+an owner, has the people and agents of the Books. See
+[Sign in to the browser](#sign-in-to-the-browser).
 
 The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
-browser session, and downloads exports from `/ledger/api/exports`. It writes a setting with `POST /ledger/api/settings`, which takes
-only `postedCoding`, a JSON body, an `Origin` of the Worker, and a session of
-a grant with the role accountant or owner. The Documents page asks for an
-upload, a download URL, or a link with a POST under `/ledger/api/uploads`
-and `/ledger/api/documents`, with the same `Origin` and a session of a
-grant. The file of an upload goes to the signed URL, not to these routes. The page CSP allows scripts
+browser session, and downloads exports from `/ledger/api/exports`. Its writes
+are `POST /ledger/api/settings`, which takes only `postedCoding` and a session
+of a grant with the role accountant or owner, the sign-in and access routes
+under `/ledger/api/account` and `/ledger/api/access`, and the routes of the
+Documents page: a POST under `/ledger/api/uploads` and
+`/ledger/api/documents` asks for an upload, a download URL, or a link. Each
+write takes a JSON body and runs as the grant of the session. The file of an
+upload goes to the signed URL, not to these routes. The page CSP allows scripts
 from the Worker only, and connections to the Worker and to the GitHub API for
 the version notice.
 
-Sign-in sets a cookie with a random session token. The Worker keeps only the
-SHA-256 of the token, in the `browser_sessions` table. A session ends after
-12 hours and at **Sign out**. Sign out ends the session on the Worker, so a
-copy of the cookie no longer opens the Ledger. A session of a grant ends when
-the grant is revoked. A session of the view token ends when the view token
-changes. Each session ends when the owner token changes. The cookie is `SameSite=Lax`, so a link from an email
-or another site opens the Ledger in the session. Each browser GET only reads.
-Each POST, the sign-in, the sign-out, and the settings, checks the `Origin`,
-so a page of another site cannot send it.
+## Sign in to the browser
 
-After 10 failed sign-ins from one IP address in 15 minutes, the Worker refuses
-sign-in from that address with status 429 and a `Retry-After` header, even with
-a correct token. It tries again once the oldest of those failures is 15
-minutes old. A successful sign-in does not clear the failures. The
-`browser_login_failures` table keeps an HMAC of the address with the owner
-token, not the address, and each sign-in deletes the failures older than 15
-minutes and the sessions that have expired.
+A person signs in at `<worker-url>/ledger` with a passkey: the fingerprint,
+the face, or the PIN of their device, or a security key. The Books keep no
+password. Each person signs in to their own grant, so each change in the
+browser names who made it. Agents and the CLI keep their bearer tokens.
+
+### The owner account
+
+Open `<worker-url>/ledger/setup`, enter the owner token and your name, and
+register a passkey. The Worker makes an owner grant for you, granted by the
+owner token, and your work in the browser names that grant and not the owner
+token. Until a person signs in to the Books, `/ledger` opens this page.
+
+The owner token stays the way back in. If you lose each passkey, open
+`/ledger/setup` again, enter the owner token and the name of your owner
+account as it is written in **Settings**, and register a new passkey. The
+page makes no second owner: an owner invites the others. Keep the owner token
+in a password manager and use it for nothing else in the browser.
+
+A passkey works on one address. After a move from `workers.dev` to a custom
+domain, each person needs a new passkey: you through `/ledger/setup`, and the
+others through a new invite or a code by email.
+
+### Invite a person
+
+An owner invites a person from **Settings** > **Access**, or an agent with an
+owner grant calls `invite_person` with a name, a role, and an optional email
+address. The Worker makes the grant and returns a link. The link shows once,
+opens once, and works for 7 days. Send it to the person through a private
+channel. They open it, confirm their name, and register a passkey. No one
+holds a token of that grant: it opens only through sign-in.
+
+- **Revoke** ends the access of a grant with a reason. Its browser sessions
+  end at once, and so does an invite to it that no one has opened.
+- A role does not change. To give a person another role, revoke their grant,
+  then invite them again and choose them in the list of people who sign in
+  already (`personId` of `invite_person`). They keep their passkeys and get
+  the new grant with no new link.
+- A lost passkey is a new invite, unless the person has another passkey or
+  an email address for codes.
+- A person with a grant and a token from before sign-in with a passkey opens
+  `/ledger/enroll`, enters the token once, and registers a passkey. After
+  that the token no longer opens the browser. It still works for `/mcp` and
+  the CLI until the grant is revoked.
+
+**Settings** > **Sign-in** shows your passkeys. Add one on each device, name
+them, and remove one you no longer use. The last passkey stays. **Sign out
+everywhere** ends each of your sessions.
+
+A change of access needs a recent proof that it is you: an invite, a revoke,
+a new name or the removal of a passkey, and a change of your email address
+need a passkey check in the last 10 minutes. The browser shows the passkey
+prompt when the check is older.
+
+### Codes by email
+
+With a mail sender, a person can also sign in with a code sent to their email
+address, which helps on a device with no passkey yet, and the Worker sends
+each invite link to the address of the invite. It is off until you set a
+sender:
+
+- `LEDGER_MAIL_FROM`, the sender address, and
+- a Resend API key in the secret `RESEND_API_KEY`, with the domain of the
+  sender verified at Resend, or
+- a `send_email` binding of Cloudflare named `EMAIL`. Add it to
+  `wrangler.jsonc`, or to `.books/<slug>.json` for `npm run deploy:book`:
+  `"send_email": [{"name": "EMAIL"}]`. Cloudflare sends from a domain on
+  Cloudflare DNS. On Workers Free it sends only to addresses that you
+  verified, which is enough for an owner alone.
+
+A code has 8 characters, works once for 10 minutes, and ends after 5 wrong
+tries. At most 5 codes go to one address in an hour. The answer of the page
+is the same for a known and an unknown address. A session that opened with a
+code reads and works as the grant, and can register a passkey for the new
+device in its first 10 minutes. It changes no access and no other sign-in
+setting: those need a passkey.
+
+An email address is a second way into the account of a person: whoever reads
+that mailbox can sign in as them. Each person sets or clears their own
+address in **Settings** > **Sign-in**. Leave it empty to sign in with
+passkeys only.
+
+### Sessions
+
+Sign-in sets a cookie with a random session ID: `__Host-ledger_session`,
+`HttpOnly`, `Secure`, and `SameSite=Lax` (on a local `http` address,
+`ledger_session` with no `Secure`). The Worker keeps only the SHA-256 of the
+ID, in the `browser_sessions` table, so a copy of the database opens no
+session. A session ends 7 days after sign-in, 12 hours after its last
+request, at **Sign out**, and when its grant is revoked. A person holds 10
+sessions, and one more ends the oldest. Sign out ends the session on the
+Worker, so a copy of the cookie no longer opens the Ledger. A change of the
+owner token ends no session. `/mcp` and `/exports/` take no cookie.
+
+The cookie is `SameSite=Lax`, so a link from an email or another site opens
+the Ledger in the session. Each browser GET only reads. Each POST under
+`/ledger` needs the `Origin` of the Worker, or `Sec-Fetch-Site: same-origin`
+when the browser sends no `Origin`, so a page of another site cannot send it.
+
+After 10 failures from one IP address in 15 minutes (a wrong passkey, code,
+invite link, or token), the Worker refuses sign-in from that address with
+status 429 and a `Retry-After` header, even with a correct proof. It tries
+again once the oldest of those failures is 15 minutes old. A successful
+sign-in does not clear the failures. The `browser_login_failures` table keeps
+an HMAC of the address with the owner token, not the address, and each
+sign-in deletes the failures older than 15 minutes and the sessions that have
+expired.
+
+The `people`, `person_grants`, `passkeys`, and `verifications` tables hold
+who signs in. The database keeps a public key for each passkey and a hash for
+each invite link, code, and session. It refuses a second grant with access
+for one person, a link of a person to the grant of an agent or to the owner
+token, a second use of an invite, and the delete of a person, a passkey, or
+an invite.
+
+### Upgrade from sign-in with a token
+
+Before this version, the browser opened with the view token
+`LEDGER_VIEW_TOKEN` or the token of a grant. After the upgrade:
+
+1. Each open browser session ends. Open `/ledger/setup` and make the owner
+   account.
+2. Invite each person who used the view token, with the viewer role.
+3. Each person with a grant and a token opens `/ledger/enroll` once.
+4. Remove the `LEDGER_VIEW_TOKEN` secret: `npx wrangler secret delete
+   LEDGER_VIEW_TOKEN`. The Worker no longer reads it.
 
 ## Change the Ledger
 

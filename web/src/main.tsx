@@ -16,7 +16,7 @@ const client = new QueryClient({
 	defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
 })
 
-/** The read-only Ledger. The Worker serves this app at /ledger after sign-in. */
+/** The Ledger in the browser. The Worker serves this app at /ledger after sign-in. */
 function App() {
 	const config = useQuery(configQuery)
 	if (config.isPending) return <Screen>Reading the Books…</Screen>
