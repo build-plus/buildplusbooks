@@ -1174,7 +1174,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		`).get())
 		const before = fingerprint()
 		const cashSale = "(SELECT id FROM journal_entries WHERE memo = 'Cash sale')"
-		const directEntry = (id, date, posted = 0, actor = "'root'") => `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, posted) VALUES ('${id}', '${date}', '${id}', 'direct', '2026-03-01T00:00:00.000Z', ${actor}, ${posted})`
+		const directEntry = (id, date, posted = 0, actor = "'root'") => `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, posted) VALUES ('${id}', '${date}', '${id}', 'direct', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ${actor}, ${posted})`
 		const directPost = (id, number = '(SELECT MAX(sequence) + 1 FROM journal_entries)') => `UPDATE journal_entries SET posted = 1, sequence = ${number} WHERE id = '${id}'`
 		const balanced = (id, date, actor) => [directEntry(id, date, 0, actor), directLine(id + 'a', id, 1, 'cash', 100), directLine(id + 'b', id, 2, 'capital', -100)]
 		const directLine = (id, entry, number, accountId, amount) => `INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES ('${id}', '${entry}', ${number}, '${accountId}', ${amount})`
@@ -1202,6 +1202,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			['Post an entry with one side', [directEntry('direct-1', '2026-03-01'), directLine('direct-1a', 'direct-1', 1, 'cash', 100), directLine('direct-1b', 'direct-1', 2, 'capital', -99), directPost('direct-1')].join('; '), /at least two nonzero lines that sum to zero/],
 			['Post a balanced entry dated in the closed period', [...balanced('direct-2', '2026-01-15'), directPost('direct-2')].join('; '), /books_closed/],
 			['Post a balanced entry with a skipped entry number', [...balanced('direct-4', '2026-03-01'), directPost('direct-4', 500)].join('; '), /journal_sequence_invalid/],
+			['Post a balanced entry dated in the year 2206', [...balanced('direct-7', '2206-03-01'), directPost('direct-7')].join('; '), /journal_date_out_of_range/],
+			['Post a balanced entry with an earlier time of posting', [directEntry('direct-8', '2026-03-01').replace("strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", "'2026-03-01T00:00:00.000Z'"), directLine('direct-8a', 'direct-8', 1, 'cash', 100), directLine('direct-8b', 'direct-8', 2, 'capital', -100), directPost('direct-8')].join('; '), /journal_recorded_at_invalid/],
 			['Change the totals of a close record', `UPDATE period_closes SET snapshot = '{}'`, /period_close_fixed/],
 			['Delete the close records', 'DELETE FROM period_closes', /period_close_fixed/],
 			['Insert a close for a period that has not ended', `INSERT INTO period_closes (id, period_end, closed_at, closed_by, checks, snapshot) VALUES ('direct', '2999-12-31', '2026-03-01T00:00:00.000Z', 'root', '[]', '{}')`, /period_not_ended/],

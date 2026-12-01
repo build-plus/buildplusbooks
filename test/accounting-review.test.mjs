@@ -233,3 +233,16 @@ test('The sections of the accounts give the classified Balance Sheet, the multi-
 	assert.equal(manifest.totals.cashFlow.netChange, '67300')
 	assert.equal((await fetch(url + '/exports/csv/cash-flow?from=2026-01-01&to=2026-12-31', { headers: { Authorization: 'Bearer ' + agentToken } })).status, 200)
 })
+
+test('A posting date with a mistyped year is refused', async (t) => {
+	const { owner, key, post } = await books(t)
+	const entry = (postingDate, more = {}) => ({ postingDate, idempotencyKey: key(), lines: [line('cash', '100'), line('capital', '-100')], ...more })
+	await owner.refused('post_journal_entry', entry('2206-01-01'), /more than one year after today/)
+	await owner.refused('post_journal_entry', entry('0001-01-01'), /before 1900/)
+	await owner.refused('post_journal_entry', entry('2026-01-01', { eventDate: '2062-01-01' }), /more than one year after today/)
+	// A date within a year from today posts, such as an entry of next month.
+	const nextMonth = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10)
+	assert.equal((await post(nextMonth, [line('cash', '100'), line('capital', '-100')])).postingDate, nextMonth)
+	assert.equal((await post('1999-12-31', [line('cash', '100'), line('capital', '-100')], { eventDate: '1999-12-30' })).eventDate, '1999-12-30')
+	assert.equal((await owner.call('list_journal_entries', {})).entries.length, 2)
+})

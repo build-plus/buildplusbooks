@@ -528,7 +528,7 @@ test('A ledger of 50,000 lines exports in one request', { timeout: 600_000 }, as
 	const entries = Number(process.env.EXPORT_TEST_ENTRIES ?? 12_500)
 	const insertEntry = database.prepare(`
 		INSERT INTO journal_entries (id, posting_date, memo, idempotency_key, request_hash, recorded_at, contact_id, posted_by)
-		VALUES (?, ?, ?, ?, 'bulk', '2026-11-30T00:00:00.000Z', NULL, 'root')
+		VALUES (?, ?, ?, ?, 'bulk', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), NULL, 'root')
 	`)
 	const insertLine = database.prepare('INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount) VALUES (?, ?, ?, ?, ?)')
 	const insertCoding = database.prepare(`INSERT INTO journal_line_coding (line_id, dimension_id, value) VALUES (?, 'project', ?)`)
