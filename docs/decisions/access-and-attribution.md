@@ -11,8 +11,8 @@ Each role can do what the role before it can do.
 | --- | --- |
 | Viewer | Read the Journal, the documents, and the reports. |
 | Bookkeeper | Post and reverse entries. Work with Contacts, Invoices, Bills, payments, and bank files. |
-| Accountant | Change the settings and chart. Close and reopen periods. Write off Invoices. Post a manual entry that names an Invoice, a Bill, or a customer credit as its source. |
-| Owner | Grant and revoke access. Read the access records. |
+| Accountant | Change the settings and chart. Close and reopen periods. Write off Invoices. Review entries. Post a manual entry that names an Invoice, a Bill, or a customer credit as its source, or that has a line on the receivable, payable, or customer credit account of the Books. |
+| Owner | Grant and revoke access. Read the access records. Turn dual control on and off. |
 
 The owner token in the Worker secrets is the root grant with the owner role.
 It sets up the Books and grants each other access. An owner gets the token of
@@ -34,6 +34,43 @@ a lower role, and a grant or revoke by a grant that is not an owner.
 A person and the agent of that person have separate grants, so an entry
 shows which one posted it. The grant does not link an agent to its person.
 The name carries that link.
+
+## Control accounts
+
+The receivable, payable, and customer credit accounts of the Books are
+control accounts: the Invoices, the Bills, and the customer credits explain
+their balances. A manual entry with a line on one of them needs the
+accountant role, with or without a document as its source, and so does a bank
+row that posts to one with no Invoice or Bill. A bookkeeper uses the tools of
+the documents, which keep each balance due. The close still checks that the
+lines with no document net to zero.
+
+## Dual control
+
+Many Books have one owner and one agent, so one grant can post, reconcile,
+and close. `dualControl` in the Books settings is for Books with more than
+one person. It is off by default, and only an owner changes it, since it
+limits what an accountant does alone. With it on:
+
+- **Each manual entry has a review before the close.** A manual entry is one
+  that no document tool and no bank row posted, and a reversal is one. An
+  accountant or an owner records the review with `review_journal_entries`.
+  The database refuses the review of an entry by the grant that posted it,
+  and keeps each review. The close check `manual_entries_reviewed` lists the
+  entries that wait.
+- **The grant that posts to an account does not reconcile it.** A
+  reconciliation completes by a grant that posted no entry with a line of
+  the account in its period.
+- **A close over a failed check needs an owner.**
+
+With or without dual control, a close over a failed check gives its reason
+in `note`, and no close accepts a Journal that does not balance.
+[Review table](../../migrations/0014_dual_control.sql)
+[Period close](./period-close.md)
+
+A review says that a second grant looked at the entry. It does not hold the
+source document, and it is not an approval before the posting: the entry
+posts first, and the close waits for the review.
 
 ## Browser sessions
 

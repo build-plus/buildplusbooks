@@ -1028,6 +1028,21 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 	}
 	const statement = report.statement
 	if (!statement) throw new Error('A reconciliation with no statement balance has an exception.')
+	// With dual control, the grant that posted to the account in the period does not also reconcile it.
+	const books = await currentBooks(db)
+	if (books?.dualControl) {
+		const own = await db.prepare(`
+			SELECT COUNT(DISTINCT entry.id) AS entries FROM journal_entries AS entry JOIN journal_lines AS line ON line.entry_id = entry.id
+			WHERE entry.posted = 1 AND entry.posted_by = ?1 AND line.account_id = ?2
+				AND entry.posting_date <= ?3 AND (?4 IS NULL OR entry.posting_date >= ?4)
+		`).bind(currentActor().id, input.accountId, input.through, report.start.periodStart).first<{ entries: number }>()
+		if (own?.entries) {
+			throw new LedgerError(
+				`These Books use dual control. You posted ${own.entries} entries of ${report.account.name} in this period. A grant that posted none completes the reconciliation.`,
+				403,
+			)
+		}
+	}
 	const id = crypto.randomUUID()
 	const { journal, reconciliation, ...result } = report
 	try {

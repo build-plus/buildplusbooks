@@ -54,8 +54,13 @@ import {
 	LedgerError,
 	listJournalEntries,
 	listJournalEntriesSchema,
+	controlAccountError,
+	controlAccounts,
+	currentBooks,
 	postJournalEntry,
 	postJournalEntrySchema,
+	reviewJournalEntries,
+	reviewJournalEntriesSchema,
 	recodeJournalEntry,
 	recodeJournalEntrySchema,
 	reverseJournalEntry,
@@ -193,6 +198,15 @@ async function matchesToken(candidate: string, secret: string | undefined) {
 async function actorOfBearer(token: string, env: Env): Promise<Actor | null> {
 	if (await matchesToken(token, env.LEDGER_AGENT_TOKEN)) return rootActor
 	return actorOfToken(env.DB, token)
+}
+
+/** Posts an entry of post_journal_entry. A line on a control account of the Books needs an accountant. */
+async function postManualEntry(db: D1Database, actor: Actor, args: z.infer<typeof postJournalEntrySchema>) {
+	if (!hasRole(actor, 'accountant')) {
+		const control = controlAccounts(await currentBooks(db))
+		if (args.lines.some((line) => control.includes(line.accountId))) throw new LedgerError(controlAccountError, 403)
+	}
+	return postJournalEntry(db, args)
 }
 
 // The source types that decide the balance due of a document and the credit of a customer.
@@ -425,15 +439,16 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
 	}))
 	tool('accountant', 'configure_books', 'Set up Books or save settings: name, currency, time zone, fiscal year start, business details, control accounts, chart, coding, postedCoding (fixed, open_periods, or any_period: when the coding of a posted entry can change), and reportBasis (accrual or cash: the basis the owner files taxes on, which agents pass to reports). Account classes are fixed after posting. Set reconcile on a bank or card account to require a current reconciliation before each close; an account that leaves out reconcile keeps its value. Give each account its section for the classified Balance Sheet, the multi-step P&L, and the statement of cash flows: an Asset is cash, current, or noncurrent; a Liability is current or noncurrent; a Revenue account is operating or other; an Expense account is cost_of_sales, operating, or other. cashFlow overrides the activity of an account in the statement of cash flows, such as operating for accumulated depreciation.', configureBooksSchema, (args) => configureBooks(db, args))
-	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive.', postJournalEntrySchema, (args) => {
+	tool('bookkeeper', 'post_journal_entry', 'Post a balanced Journal Entry. Use signed integer strings in minor units. Debits are positive. A line on the receivable, payable, or customer credit account of the Books needs the role accountant: use the tools of the Invoice or the Bill.', postJournalEntrySchema, (args) => {
 		// A line with one of these sources changes the balance due of a document, so it needs the role that writes off.
 		const sources = [args.source, ...args.lines.map((line) => line.source)]
 		if (sources.some((source) => source && balanceSources.includes(source.type)) && !hasRole(actor, 'accountant')) {
 			throw new LedgerError('A Journal Entry with the source invoice, bill, or customer_credit changes a balance due. It needs the role accountant or a higher role. Use the tools of the Invoice or the Bill.', 403)
 		}
-		return postJournalEntry(db, args)
+		return postManualEntry(db, actor, args)
 	})
 	tool('bookkeeper', 'reverse_journal_entry', 'Post an equal and opposite Journal Entry on the selected posting date. The date is on or after the original date and in the open period. For the entry of an Invoice or a Bill, use void_invoice or void_bill. A reversal has no reversal: to bring back a reversed entry, post it again.', reverseJournalEntrySchema, (args) => reverseJournalEntry(db, args))
+	tool('accountant', 'review_journal_entries', 'Record your review of posted Journal Entries: you checked the accounts, the amounts, the dates, and the support of each one. A review is permanent. The grant that posted an entry does not review it. With the dualControl setting of the Books, a close checks that each manual entry of the period has a review: get_close_status with periodEnd lists the entries that wait in the manual_entries_reviewed check.', reviewJournalEntriesSchema, (args) => reviewJournalEntries(db, args))
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
 	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
@@ -507,7 +522,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	}, false)
 	tool('viewer', 'list_changes', 'List the change records of Contacts, Invoices, Bills, the Books settings and chart, and accounting scenarios, latest first. Each record names the grant, the time, the action, and the old and new values of the fields that changed. Filter by entityType, entityId, grantId, and an inclusive UTC date range. Use the returned cursor for the next page. Postings are in the Journal.', listChangesSchema, (args) => listChanges(db, args))
 	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing.', closeStatusSchema, (args) => getCloseStatus(db, args))
-	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true. Reconcile each account marked reconcile through periodEnd first.', closePeriodSchema, (args) => closePeriod(db, args))
+	tool('accountant', 'close_period', 'Close the Books through periodEnd. No entry posts on or before that date after the close. A failed check stops the close unless acceptFailedChecks is true, with the reason in note. No close accepts a Journal that does not balance. With the dualControl setting, a close with failed checks needs an owner. Reconcile each account marked reconcile through periodEnd first.', closePeriodSchema, (args) => closePeriod(db, args))
 	tool('accountant', 'reopen_period', 'Reopen the latest closed period with a reason. The close record stays for review.', reopenPeriodSchema, (args) => reopenPeriod(db, args))
 	tool('bookkeeper', 'seal_journal', 'Seal the entries posted after the latest seal: store a SHA-256 hash of them, chained to the seal before. A later change to a sealed entry that went around the Worker shows in verify_journal. Seal after each period close and before a year-end package. One call seals at most 20,000 entries: call again while unsealedEntries is above zero. Give the owner the hash of the seal to keep outside the Books.', sealJournalSchema, (args) => sealJournal(db, args))
 	tool('viewer', 'verify_journal', 'Compute each seal of the Journal again from the posted entries and compare it with the stored hash. verified is true when each sealed entry is as it was sealed. failures lists each seal that differs. Entries after the latest seal are not covered: unsealedEntries counts them. Compare latestSeal.hash with the copy that the owner keeps.', verifyJournalSchema, () => verifyJournal(db))

@@ -132,8 +132,8 @@ names a person or an agent and gives one role.
 | --- | --- |
 | `viewer` | Read the Journal, the documents, and the reports. Open the browser Ledger. |
 | `bookkeeper` | Also post and reverse entries, save Contacts, work with Invoices and Bills, record payments and credits, and import bank CSVs. |
-| `accountant` | Also change the Books settings and chart, close and reopen periods, write off Invoices, and post a manual entry with the source `invoice`, `bill`, or `customer_credit`. |
-| `owner` | Also grant and revoke access and read the access records. |
+| `accountant` | Also change the Books settings and chart, close and reopen periods, write off Invoices, review entries, and post a manual entry with the source `invoice`, `bill`, or `customer_credit` or with a line on the receivable, payable, or customer credit account of the Books. |
+| `owner` | Also grant and revoke access, read the access records, and turn `dualControl` on and off. |
 
 `grant_access` returns the token of the new grant once. The Worker keeps its
 hash. `revoke_access` ends the access with a reason. `list_access` shows each
@@ -191,7 +191,8 @@ copy.
 - Reconciliation: `record_statement_balance`, `reconcile_account`,
   `reopen_reconciliation`, `list_reconciliations`. See
   [Reconcile a bank account](#reconcile-a-bank-account).
-- Close: `get_close_status`, `close_period`, `reopen_period`.
+- Close: `get_close_status`, `close_period`, `reopen_period`,
+  `review_journal_entries`.
 - Seals: `seal_journal` stores a hash of the entries posted after the latest
   seal, and `verify_journal` checks each seal against the entries. See
   [Seals of the Journal](./decisions/access-and-attribution.md#seals-of-the-journal).
@@ -577,7 +578,16 @@ also checks that each account with `reconcile` and no `reconcileFrom` after
 the period end has a reconciliation that covers the period end: it starts on or before the day after it, ends on or
 after it, and nothing dated through the period end changed after it
 (`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
-failed check stops the close unless the request sets `acceptFailedChecks`.
+failed check stops the close unless the request sets `acceptFailedChecks` and
+gives its reason in `note`. No close accepts a Journal that does not balance.
+
+With `dualControl: true` in the Books settings, the close also checks that
+each manual entry of the period has a review (`manual_entries_reviewed`): an
+accountant or an owner who did not post the entry records it with
+`review_journal_entries({entryIds, note})`. A reconciliation then completes
+by a grant that posted no line of the account in its period, and a close over
+a failed check needs an owner. Only an owner changes the setting. See
+[Dual control](./decisions/access-and-attribution.md#dual-control).
 
 The close record keeps the result of each check, the Balance Sheet totals at
 the period end, and the profit of the period. `reopen_period` reopens the

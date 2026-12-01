@@ -452,3 +452,68 @@ test('Tax registration numbers move to LEDGER_TAX_KEY before the owner token cha
 	const text = method === 0 ? data.toString('utf8') : inflateRawSync(data, { finishFlush: 2 }).toString('utf8')
 	assert.match(text, /987654321,present/)
 })
+
+test('Control accounts, close overrides, and dual control limit what one grant does alone', { timeout: 120_000 }, async (t) => {
+	const { url, owner, key, post, contact } = await books(t)
+	const grant = async (name, role) => connect(t, url, (await owner.call('grant_access', { name, kind: 'agent', role })).token)
+	const bookkeeper = await grant('Bookkeeping Agent', 'bookkeeper')
+	const accountant = await grant('Ana Reyes', 'accountant')
+	const entry = (postingDate, lines, more = {}) => ({ postingDate, idempotencyKey: key(), lines, ...more })
+	await post('2025-12-31', [line('cash', '100000'), line('capital', '-100000')])
+
+	// A line on a control account of the Books needs an accountant. The tax payable account does not.
+	for (const id of ['receivables', 'payables', 'customer-credits']) {
+		await bookkeeper.refused('post_journal_entry', entry('2026-01-10', [line('cash', '100'), line(id, '-100')]), /needs the role accountant/)
+	}
+	await bookkeeper.call('post_journal_entry', entry('2026-01-10', [line('sales-tax', '100'), line('cash', '-100')]))
+	const csv = 'Date,Details,Amount\n2026-01-12,Deposit,250.00\n'
+	const mapping = { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } }
+	const row = (offsetAccountId) => ({ mode: 'post', csv, accountId: 'cash', mapping, rows: [{ rowNumber: 2, offsetAccountId }] })
+	const refusedRow = await bookkeeper.call('import_bank_csv', row('receivables'))
+	assert.deepEqual([refusedRow.rows[0].status, /needs the role accountant/.test(refusedRow.rows[0].error)], ['needs_review', true])
+	assert.equal((await bookkeeper.call('import_bank_csv', row('sales'))).rows[0].status, 'posted')
+
+	// A close over a failed check names its reason.
+	const customer = await contact('Kay')
+	await owner.call('save_invoice', { contactId: customer, number: 'INV-50', issueDate: '2026-01-20', lines: [{ description: 'Work', revenueAccountId: 'sales', unitPrice: '10000' }] })
+	await accountant.refused('close_period', { periodEnd: '2026-01-31' }, /draft_invoices/)
+	await accountant.refused('close_period', { periodEnd: '2026-01-31', acceptFailedChecks: true }, /Give the reason in note/)
+	const january = await accountant.call('close_period', { periodEnd: '2026-01-31', acceptFailedChecks: true, note: 'The draft is a quote for March' })
+	assert.deepEqual(january.checks.filter(({ passed }) => !passed).map(({ check }) => check), ['draft_invoices'])
+	assert.equal(january.checks.some(({ check }) => check === 'manual_entries_reviewed'), false)
+
+	// Only an owner turns dual control on or off.
+	await accountant.refused('configure_books', { dualControl: true }, /Only an owner/)
+	assert.equal((await owner.call('configure_books', { dualControl: true })).books.dualControl, true)
+	await accountant.call('configure_books', { name: 'Review Books' })
+
+	// With dual control, each manual entry of the period needs the review of a grant that did not post it.
+	const byAgent = await bookkeeper.call('post_journal_entry', entry('2026-02-05', [line('rent', '12000'), line('cash', '-12000')], { memo: 'Rent' }))
+	const byAccountant = await accountant.call('post_journal_entry', entry('2026-02-28', [line('interest', '300'), line('loan', '-300')], { memo: 'Interest accrued' }))
+	const waiting = (await accountant.call('get_close_status', { periodEnd: '2026-02-28' })).review.checks.find(({ check }) => check === 'manual_entries_reviewed')
+	assert.deepEqual([waiting.passed, waiting.count, waiting.entryIds], [false, 2, [byAgent.id, byAccountant.id]])
+	await accountant.refused('close_period', { periodEnd: '2026-02-28' }, /manual_entries_reviewed/)
+	await accountant.refused('close_period', { periodEnd: '2026-02-28', acceptFailedChecks: true, note: 'No time' }, /needs an owner/)
+	await bookkeeper.refused('review_journal_entries', { entryIds: [byAgent.id] }, /needs the role accountant/)
+	await accountant.refused('review_journal_entries', { entryIds: [byAgent.id, byAccountant.id] }, /does not review it/)
+	assert.deepEqual(await accountant.call('review_journal_entries', { entryIds: [byAgent.id], note: 'Lease, page 2' }), { reviewed: 1, alreadyReviewed: 0 })
+	assert.deepEqual(await accountant.call('review_journal_entries', { entryIds: [byAgent.id] }), { reviewed: 0, alreadyReviewed: 1 })
+	assert.deepEqual(await owner.call('review_journal_entries', { entryIds: [byAccountant.id] }), { reviewed: 1, alreadyReviewed: 0 })
+	const reviewed = await owner.call('get_journal_entry', { entryId: byAgent.id })
+	assert.deepEqual([reviewed.review.reviewedBy.name, reviewed.review.note], ['Ana Reyes', 'Lease, page 2'])
+
+	// With dual control, the grant that posted to an account in the period does not complete its reconciliation.
+	// The bank has not shown the rent of February yet, so the statement does not move and the rent waits.
+	await owner.call('record_statement_balance', { accountId: 'cash', statementDate: '2026-02-28', closingBalance: '124900', periodStart: '2026-02-01', openingBalance: '124900' })
+	const reconcile = { accountId: 'cash', through: '2026-02-28', complete: true, acceptWarnings: true }
+	await bookkeeper.refused('reconcile_account', reconcile, /You posted 1 entries of Checking/)
+	const done = await accountant.call('reconcile_account', reconcile)
+	assert.equal(done.reconciliation.completedBy.name, 'Ana Reyes')
+
+	// The draft of January still waits, so the close of February is an override, and an owner makes it.
+	const override = { periodEnd: '2026-02-28', acceptFailedChecks: true, note: 'The draft is a quote for March' }
+	await accountant.refused('close_period', override, /needs an owner/)
+	const february = await owner.call('close_period', override)
+	assert.deepEqual(february.checks.filter(({ passed }) => !passed).map(({ check }) => check), ['draft_invoices'])
+	assert.equal(february.checks.find(({ check }) => check === 'manual_entries_reviewed').passed, true)
+})

@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import { databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntry, postJournalEntrySchema, replaceJournalEntry } from './core'
-import { currentActor } from './actor'
+import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntry, postJournalEntrySchema, replaceJournalEntry } from './core'
+import { currentActor, hasRole } from './actor'
 import { getBillPayable } from './bills'
 import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
@@ -473,6 +473,10 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 			}
 			const offsetAccountId = receipt?.accountId ?? payment?.accountId ?? selection.offsetAccountId
 			if (!offsetAccountId || offsetAccountId === input.accountId) throw new LedgerError('Choose a different offset account.')
+			// A line of a control account with no document needs the role that posts such a line by hand.
+			if (!receipt && !payment && controlAccounts(books).includes(offsetAccountId) && !hasRole(currentActor(), 'accountant')) {
+				throw new LedgerError(controlAccountError, 403)
+			}
 			// The part of a receipt above the balance due of its Invoice is a credit of the customer.
 			const excess = receipt && amount > receivableDue ? amount - receivableDue : 0n
 			const document = selection.invoiceId

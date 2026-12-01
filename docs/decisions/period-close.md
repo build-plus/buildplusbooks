@@ -27,7 +27,11 @@ receivable or payable account with no Invoice or Bill as their source net to
 zero. It also checks that each account marked to reconcile has a
 reconciliation on or after the period end that is not stale, unless the
 reconciliation of the account starts after the period end. A failed check
-stops the close unless the request accepts it. The close record keeps the
+stops the close unless the request accepts it and gives its reason in `note`.
+No close accepts a Journal that does not balance. With the `dualControl`
+setting, the close also checks that each manual entry of the period has a
+review by a grant that did not post it, and a close over a failed check needs
+an owner. The close record keeps the
 result of each check, the Balance Sheet totals at the period end, and the
 profit of the period.
 [Bank reconciliation](./bank-reconciliation.md)

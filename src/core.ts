@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { currentActor } from "./actor";
+import { currentActor, hasRole } from "./actor";
 import { type Basis, cashAdjustments, type DocumentEntryLine, unappliedAccounts } from "./cash";
 import { booksEntityId, changeStatement, diff, diffByKey, isEmpty } from "./changes";
 
@@ -144,6 +144,8 @@ export const configureBooksSchema = z.object({
   fiscalYearStartMonth: fiscalYearStartMonth.optional(),
   business: businessSchema.optional(),
   postedCoding: postedCoding.optional(),
+  dualControl: z.boolean().optional()
+    .describe("Dual control, off by default. With it on, a close checks that each manual entry of the period has a review by a grant that did not post it, a reconciliation completes by a grant that posted no line of the account in its period, and a close over a failed check needs an owner. Only an owner changes it."),
   reportBasis: reportBasis.optional()
     .describe("The basis the owner files taxes on: accrual or cash, or null when unknown. Agents pass it as the basis of reports. Reports use accrual when a request names no basis."),
   accounts: z.array(accountSchema).max(250).optional(),
@@ -222,6 +224,7 @@ const booksSchema = z.object({
   business: businessSchema,
   postedCoding,
   reportBasis,
+  dualControl: z.boolean(),
 });
 export type Books = z.infer<typeof booksSchema>;
 type BooksConfig = {
@@ -241,7 +244,8 @@ const booksJson = `
     'receivableAccountId', receivable_account_id, 'taxPayableAccountId', tax_payable_account_id,
     'payableAccountId', payable_account_id, 'customerCreditAccountId', customer_credit_account_id,
     'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business),
-    'postedCoding', posted_coding, 'reportBasis', report_basis
+    'postedCoding', posted_coding, 'reportBasis', report_basis,
+    'dualControl', json(CASE WHEN dual_control = 1 THEN 'true' ELSE 'false' END)
   ) FROM books WHERE id = 1
 `;
 
@@ -461,12 +465,17 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     business: setting(config.business, existing?.business, {}),
     postedCoding: setting(config.postedCoding, existing?.postedCoding, "open_periods"),
     reportBasis: setting(config.reportBasis, existing?.reportBasis, null),
+    dualControl: setting(config.dualControl, existing?.dualControl, false),
   };
+  // Dual control limits what an accountant does alone, so an accountant does not turn it on or off.
+  if (books.dualControl !== (existing?.dualControl ?? false) && !hasRole(currentActor(), "owner")) {
+    throw new LedgerError("Only an owner changes the dualControl setting.", 403);
+  }
   statements.push(db.prepare(`
     INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
       payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding,
-      report_basis)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      report_basis, dual_control)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name, currency = excluded.currency, currency_scale = excluded.currency_scale,
       receivable_account_id = excluded.receivable_account_id,
@@ -474,11 +483,12 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
       payable_account_id = excluded.payable_account_id,
       customer_credit_account_id = excluded.customer_credit_account_id,
       time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
-      business = excluded.business, posted_coding = excluded.posted_coding, report_basis = excluded.report_basis
+      business = excluded.business, posted_coding = excluded.posted_coding, report_basis = excluded.report_basis,
+      dual_control = excluded.dual_control
   `).bind(
     books.name, books.currency, books.currencyScale, books.receivableAccountId, books.taxPayableAccountId,
     books.payableAccountId, books.customerCreditAccountId, books.timeZone, books.fiscalYearStartMonth,
-    JSON.stringify(books.business), books.postedCoding, books.reportBasis,
+    JSON.stringify(books.business), books.postedCoding, books.reportBasis, Number(books.dualControl),
   ));
 
   const change = configChange(current, books, config);
@@ -719,6 +729,72 @@ async function reversalInput(
   });
 }
 
+/**
+ * The control accounts of the Books: the documents and the customer credits
+ * keep their balances, so a line with no document on one of them is an
+ * unlinked balance.
+ */
+export const controlAccounts = (books: Pick<Books, "receivableAccountId" | "payableAccountId" | "customerCreditAccountId"> | null) =>
+  [books?.receivableAccountId, books?.payableAccountId, books?.customerCreditAccountId].filter((id): id is string => Boolean(id));
+
+export const controlAccountError =
+  "A line on the receivable, payable, or customer credit account of the Books needs the role accountant or a higher role. Use the tools of the Invoice or the Bill, or name the Invoice or the Bill of a bank row.";
+
+export const reviewJournalEntriesSchema = z.strictObject({
+  entryIds: z.array(identifier).min(1).max(200)
+    .refine((ids) => new Set(ids).size === ids.length, "List each Journal Entry once."),
+  note: z.string().trim().min(1).max(2000).optional(),
+});
+
+/**
+ * The entries that a close counts as manual: no document tool and no bank
+ * row posted them. A person or an agent chose their accounts and amounts, so
+ * with dual control a second grant reviews each one. A reversal is one.
+ */
+export const manualEntrySql = (alias: string) => `(${alias}.source_type IS NULL OR ${alias}.source_type NOT IN (
+  'invoice', 'bill', 'invoice_payment', 'invoice_credit', 'invoice_write_off', 'customer_credit_application',
+  'bill_payment', 'bank_csv'))`;
+
+/**
+ * Records the review of posted entries by the grant of the request. A review
+ * is permanent, and the grant that posted an entry does not review it. An
+ * entry with a review stays as it is, so a retry changes nothing.
+ */
+export async function reviewJournalEntries(db: D1Database, input: z.infer<typeof reviewJournalEntriesSchema>) {
+  const actor = currentActor();
+  const ids = JSON.stringify(input.entryIds);
+  const { results } = await db.prepare(`
+    SELECT entry.id, entry.sequence, entry.posted_by AS postedBy,
+      EXISTS (SELECT 1 FROM journal_entry_reviews WHERE entry_id = entry.id) AS reviewed
+    FROM journal_entries AS entry WHERE entry.posted = 1 AND entry.id IN (SELECT value FROM json_each(?))
+  `).bind(ids).all<{ id: string; sequence: number; postedBy: string; reviewed: number }>();
+  const missing = input.entryIds.find((id) => !results.some((entry) => entry.id === id));
+  if (missing) throw new LedgerError(`Journal Entry ${missing} not found.`, 404);
+  const own = results.filter((entry) => entry.postedBy === actor.id && !entry.reviewed);
+  if (own.length) {
+    throw new LedgerError(
+      `You posted entry ${own.map(({ sequence }) => sequence).join(", ")}. The grant that posted an entry does not review it.`,
+      403,
+    );
+  }
+  try {
+    const written = await db.prepare(`
+      INSERT INTO journal_entry_reviews (entry_id, reviewed_at, reviewed_by, note)
+      SELECT value, ?2, ?3, ?4 FROM json_each(?1)
+      WHERE NOT EXISTS (SELECT 1 FROM journal_entry_reviews WHERE entry_id = value)
+    `).bind(ids, new Date().toISOString(), actor.id, input.note ?? null).run();
+    return { reviewed: written.meta.changes, alreadyReviewed: input.entryIds.length - written.meta.changes };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("journal_review_actor_invalid")) {
+      throw new LedgerError("Your access cannot review a Journal Entry.", 403);
+    }
+    if (error instanceof Error && error.message.includes("journal_review_by_poster")) {
+      throw new LedgerError("The grant that posted an entry does not review it.", 403);
+    }
+    return databaseError(db, error);
+  }
+}
+
 export async function replaceJournalEntry(
   db: D1Database,
   entryId: string,
@@ -806,6 +882,8 @@ type JournalEntryRow = {
   reversedByEntryId: string | null;
   postedById: string;
   postedByName: string;
+  /** The review of the entry by a second grant, as JSON. */
+  review: string | null;
 };
 
 type JournalLineRow = {
@@ -826,12 +904,15 @@ export async function getJournalEntry(db: D1Database, id: string) {
       entry.posted_by AS postedById,
       (SELECT name FROM access_grants WHERE id = entry.posted_by) AS postedByName,
       (SELECT reversal.id FROM journal_entries AS reversal
-        WHERE reversal.reverses_entry_id = entry.id AND reversal.posted = 1) AS reversedByEntryId
+        WHERE reversal.reverses_entry_id = entry.id AND reversal.posted = 1) AS reversedByEntryId,
+      (SELECT json_object('reviewedAt', review.reviewed_at, 'note', review.note, 'reviewedBy', json_object(
+          'id', review.reviewed_by, 'name', (SELECT name FROM access_grants WHERE id = review.reviewed_by)))
+        FROM journal_entry_reviews AS review WHERE review.entry_id = entry.id) AS review
     FROM journal_entries AS entry WHERE entry.id = ? AND entry.posted = 1
   `).bind(id).first<JournalEntryRow>();
 
   if (!entry) throw new LedgerError("Journal Entry not found.", 404);
-  const { sourceType, sourceId, postedById, postedByName, ...header } = entry;
+  const { sourceType, sourceId, postedById, postedByName, review, ...header } = entry;
   const entrySource = sourceRef(sourceType, sourceId);
   const { results } = await db.prepare(`
     SELECT line.id, account.id AS accountId, account.name AS accountName, CAST(line.amount AS TEXT) AS amount,
@@ -872,6 +953,8 @@ export async function getJournalEntry(db: D1Database, id: string) {
     statementRows,
     codingChanges,
     postedBy: { id: postedById, name: postedByName },
+    // The review of the entry by a grant that did not post it.
+    ...(review ? { review: JSON.parse(review) as { reviewedAt: string; note: string | null; reviewedBy: { id: string; name: string } } } : {}),
     source: entrySource,
     lines: results.map(({ sourceType: type, sourceId: ref, coding, ...line }) => ({
       ...line,
