@@ -1,7 +1,10 @@
-# The owner token of the deployment. It has the owner role and signs browser sessions.
+# The owner token of the deployment. It has the owner role, and it sets up the
+# owner account of the browser at /ledger/setup.
 LEDGER_AGENT_TOKEN=replace-with-a-random-owner-token
-# Opens the read-only browser Ledger only.
-LEDGER_VIEW_TOKEN=replace-with-a-different-random-view-token
 # Optional. Encrypts tax registration numbers. Without it, a key derived from
 # the owner token encrypts them. Generate one with `openssl rand -base64 32`.
 # LEDGER_TAX_KEY=
+# Optional. Email for sign-in codes and invite links: a sender address, and a
+# Resend API key or a send_email binding named EMAIL. See docs/guide.md.
+# LEDGER_MAIL_FROM=
+# RESEND_API_KEY=

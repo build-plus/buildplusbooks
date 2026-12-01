@@ -134,7 +134,7 @@ function showWorkerUrls(output, workerName) {
 		return
 	}
 	const origin = new URL(host.startsWith('https://') ? host : `https://${host}`).origin
-	console.log(`Agent endpoint ${origin}/mcp\nRead-only view ${origin}/ledger`)
+	console.log(`Agent endpoint ${origin}/mcp\nBrowser ${origin}/ledger\nOwner account ${origin}/ledger/setup`)
 }
 
 function main() {
@@ -152,6 +152,10 @@ function main() {
 	}
 	const secretPath = values['secrets-file'] ? resolve(values['secrets-file']) : null
 	if (secretPath && (!existsSync(secretPath) || !statSync(secretPath).isFile())) throw new Error('The supplied secrets file does not exist.')
+	// LEDGER_TEST_MAIL keeps the email of a test run in a table. A deployment sends its email or sends none.
+	if (secretPath && /^\s*(?:export\s+)?["']?LEDGER_TEST_MAIL\b/m.test(readFileSync(secretPath, 'utf8'))) {
+		throw new Error('The secrets file sets LEDGER_TEST_MAIL, which is for test runs only. Remove it and deploy again.')
+	}
 	if (!existsSync(wrangler)) throw new Error('Run npm ci before deployment.')
 
 	const name = `ledger-${values.book}`
@@ -160,6 +164,9 @@ function main() {
 	const path = join(root, '.books', `${values.book}.json`)
 	const existing = existsSync(path)
 	const config = withBrowserApp(existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName))
+	if (config.vars && 'LEDGER_TEST_MAIL' in config.vars) {
+		throw new Error(`The Books configuration at ${relative(root, path)} sets LEDGER_TEST_MAIL, which is for test runs only. Remove it and deploy again.`)
+	}
 	const binding = config.d1_databases?.[0]
 	if (config.account_id !== account || config.name !== name || config.d1_databases?.length !== 1 || binding?.binding !== 'DB' || binding.database_name !== dbName) {
 		throw new Error(`The saved Books configuration at ${relative(root, path)} points to different resources.`)

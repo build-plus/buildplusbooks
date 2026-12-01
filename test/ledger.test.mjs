@@ -3625,3 +3625,14 @@ test('Cash-basis reports match the SlowBooks Pro reference fixture', { timeout: 
 	assert.deepEqual(await sheet('2026-02-28', 'cash'), ['20800', '800', '20000'])
 	assert.deepEqual(await sheet('2026-01-31', 'accrual'), ['23800', '3800', '20000'])
 })
+
+test('npm run deploy:book refuses the mail variable of a test run', async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), 'build-plus-ledger-deploy-test-'))
+	t.after(() => rm(directory, { recursive: true, force: true }))
+	const secrets = join(directory, 'secrets.env')
+	await writeFile(secrets, 'LEDGER_AGENT_TOKEN=test-only\nLEDGER_TEST_MAIL=1\n')
+	// The command stops before it reaches Cloudflare.
+	const result = spawnSync(process.execPath, ['scripts/deploy-book.mjs', '--book', 'test-mail', '--account', 'a'.repeat(32), '--secrets-file', secrets], { encoding: 'utf8' })
+	assert.equal(result.status, 1)
+	assert.match(result.stderr, /LEDGER_TEST_MAIL, which is for test runs only/)
+})
