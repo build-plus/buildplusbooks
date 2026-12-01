@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { agentToken, connect, databaseFile, startWorker } from './worker.mjs'
+import { statementRowsBetween } from '../scripts/statement-file.mjs'
 
 // The accounting rules of the decisions in docs/decisions: the allowance for
 // credit losses, contract liabilities, the statements, and the guards of the
@@ -1031,4 +1032,17 @@ test('Expired invites remain visible and renewable, and email-only invite join r
 	} finally {
 		db3.close()
 	}
+})
+
+test('statementRowsBetween slices large card CSVs by postDate when mapped', () => {
+	const lines = ['Transaction Date,Post Date,Description,Amount']
+	lines.push('2026-01-31,2026-02-01,Cross-period dinner,-50.00')
+	lines.push('2026-02-28,2026-03-01,Next-period hotel,-120.00')
+	for (let i = 0; i < 1050; i++) lines.push(`2026-01-15,2026-01-16,Filler ${i},-1.00`)
+	const bigCsv = lines.join('\n') + '\n'
+	const mapping = { date: 'Transaction Date', postDate: 'Post Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	const feb = statementRowsBetween(bigCsv, mapping, { from: '2026-02-01', through: '2026-02-28' })
+	assert.deepEqual(feb.rowNumbers, [2])
+	assert.match(feb.csv, /Cross-period dinner/)
+	assert.doesNotMatch(feb.csv, /Next-period hotel/)
 })

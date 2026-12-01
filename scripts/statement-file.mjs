@@ -113,15 +113,18 @@ export function splitStatementCsv(csv, { mapping, maxRows = MAX_ROWS, maxChars =
 }
 
 /**
- * The rows of a statement CSV dated from `from` through `through`, as a CSV
- * with the same header. Either bound can be null. A row whose date does not
- * read stays, so the Books report it.
+ * The rows of a statement CSV whose post date (when `mapping.postDate` is set)
+ * or transaction date falls from `from` through `through`, as a CSV with the
+ * same header. Either bound can be null. A row whose date does not read stays,
+ * so the Books report it.
  */
 export function statementRowsBetween(csv, mapping, { from, through }) {
 	const file = readStatementCsv(csv)
 	const dateColumn = column(file.names, mapping.date)
+	const postDateColumn = mapping.postDate ? column(file.names, mapping.postDate) : -1
 	const rows = file.rows.filter(({ values }) => {
-		const date = statementDate(values[dateColumn] ?? '', mapping.dateFormat)
+		const posted = postDateColumn >= 0 ? statementDate(values[postDateColumn] ?? '', mapping.dateFormat) : null
+		const date = posted ?? statementDate(values[dateColumn] ?? '', mapping.dateFormat)
 		return !date || ((!from || date >= from) && (!through || date <= through))
 	})
 	if (!rows.length) return { csv: '', rowNumbers: [], firstRow: null, lastRow: null }

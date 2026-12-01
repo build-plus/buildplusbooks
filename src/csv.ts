@@ -249,8 +249,10 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 			if (exact.bank_date === row.postingDate && exact.amount === row.amount) {
 				if (exact.is_reversed && !superseded.has(exact.source_key)) row.status = 'reversed_transaction'
 				else {
+					const live = latest(exact)
 					row.status = 'already_posted'
-					row.journalEntryId = latest(exact).journal_entry_id
+					row.previous = live
+					row.journalEntryId = live.journal_entry_id
 					row.candidates.push(importedCandidate('duplicate', exact))
 					// A row that a later row replaced keeps no post date: the later row has its own file.
 					if (!superseded.has(exact.source_key) && !exact.post_date) row.postDateTarget = exact
