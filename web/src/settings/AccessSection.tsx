@@ -105,6 +105,7 @@ export function AccessSection() {
 											disabled={busy}
 											onChange={(event) => {
 												const next = event.target.value as RoleValue
+												setRevoking(null)
 												setChangingRole(next === grant.role ? null : { grant, role: next })
 											}}
 											className={inputClass}
@@ -121,7 +122,7 @@ export function AccessSection() {
 											New link
 										</button>
 									) : null}
-									<button type="button" className={secondaryButton} onClick={() => setRevoking({ grant, reason: '' })}>
+									<button type="button" className={secondaryButton} onClick={() => { setChangingRole(null); setRevoking({ grant, reason: '' }) }}>
 										Revoke
 									</button>
 								</div>

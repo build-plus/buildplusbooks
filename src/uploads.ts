@@ -323,10 +323,10 @@ export async function receiveUpload(request: Request, url: URL, db: D1Database, 
 		return fail('The Books could not record the document.', 500)
 	}
 	if (!recorded) {
-		await store.delete(objectKey(upload.sha256)).catch(() => {})
 		const purgedDuring = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
 			.bind(upload.sha256).first<{ id: string; purgedAt: string }>()
 		if (purgedDuring) {
+			await store.delete(objectKey(upload.sha256)).catch(() => {})
 			return fail(`The Books purged the document of this file (${purgedDuring.id}) on ${purgedDuring.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409, false)
 		}
 		return fail('The Books could not record the document.', 500)

@@ -926,7 +926,7 @@ export async function yearEndPackage(
 	const seal = await latestSeal(db)
 	const { trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
 	const today = dayIn(books.timeZone)
-	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
+	const yearClosed = Boolean(close.closedThrough && close.closedThrough >= to)
 	const folder = `year-end-${input.fiscalYear}/`
 	const files: { name: string; description: string; rows: number | null; bytes: number }[] = []
 	const add = async (name: string, description: string, write: (file: FileWriter) => Promise<{ rows: number } | void>) => {
@@ -1058,7 +1058,7 @@ export async function yearEndPackage(
 		format: 'build-plus-books/year-end-package',
 		formatVersion: 1,
 		books: { name: books.name, currency: books.currency, currencyScale: scale, fiscalYearStartMonth: books.fiscalYearStartMonth },
-		fiscalYear: { year: input.fiscalYear, from, to, ended: to < today, closed: yearClosed, closedThrough: config.closedThrough },
+		fiscalYear: { year: input.fiscalYear, from, to, ended: to < today, closed: yearClosed, closedThrough: close.closedThrough },
 		generatedAt,
 		generatedBy: { name: context.actor.name, role: context.actor.role },
 		throughEntryNumber: through,

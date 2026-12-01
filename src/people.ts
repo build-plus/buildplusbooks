@@ -201,27 +201,49 @@ async function replaceInviteGrant(
 	const actor = currentActor()
 	const now = new Date().toISOString()
 	const grantId = crypto.randomUUID()
-	const invite = await inviteStatement(db, { grantId, email: next.email, createdBy: actor.id, seconds: inviteSeconds })
+	const code = randomSecret()
+	const expiresAt = new Date(Date.now() + inviteSeconds * 1000).toISOString()
+	const [tokenHash, codeHash] = await Promise.all([sha256('bpb_' + randomSecret()), sha256(code)])
 	try {
-		await db.batch([
-			db.prepare('UPDATE access_grants SET revoked_at = ?1, revoked_by = ?2, revoke_reason = ?3 WHERE id = ?4 AND revoked_at IS NULL')
-				.bind(now, actor.id, next.reason, grant.id),
-			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE grant_id = ?2 AND ended_at IS NULL').bind(now, grant.id),
-			db.prepare("UPDATE verifications SET used_at = ?1 WHERE grant_id = ?2 AND type = 'invite' AND used_at IS NULL").bind(now, grant.id),
-			await grantStatement(db, { id: grantId, name: grant.name, role: next.role, note: grant.note, grantedBy: actor.id }),
-			invite.statement,
+		const [revoked] = await db.batch([
+			db.prepare(`
+				UPDATE access_grants SET revoked_at = ?1, revoked_by = ?2, revoke_reason = ?3
+				WHERE id = ?4 AND revoked_at IS NULL
+					AND NOT EXISTS (SELECT 1 FROM person_grants WHERE grant_id = ?4)
+			`).bind(now, actor.id, next.reason, grant.id),
+			db.prepare(`
+				INSERT INTO access_grants (id, name, kind, role, token_hash, note, granted_at, granted_by)
+				SELECT ?1, ?2, 'person', ?3, ?4, ?5, ?6, ?7 FROM (SELECT 1) WHERE changes() = 1
+			`).bind(grantId, grant.name, next.role, tokenHash, grant.note ?? null, now, actor.id),
+			db.prepare(`
+				INSERT INTO verifications (id, type, target, code_hash, grant_id, person_id, email, created_at, created_by, expires_at)
+				SELECT ?1, 'invite', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8
+				FROM (SELECT 1) WHERE EXISTS (SELECT 1 FROM access_grants WHERE id = ?4)
+			`).bind(crypto.randomUUID(), 'grant:' + grantId, codeHash, grantId, next.email, now, actor.id, expiresAt),
+			db.prepare(`
+				UPDATE browser_sessions SET ended_at = ?1
+				WHERE grant_id = ?2 AND ended_at IS NULL AND EXISTS (SELECT 1 FROM access_grants WHERE id = ?3)
+			`).bind(now, grant.id, grantId),
+			db.prepare(`
+				UPDATE verifications SET used_at = ?1
+				WHERE grant_id = ?2 AND type = 'invite' AND used_at IS NULL AND EXISTS (SELECT 1 FROM access_grants WHERE id = ?3)
+			`).bind(now, grant.id, grantId),
 		])
+		if (!revoked?.meta.changes) {
+			throw new LedgerError('This invite was already accepted, replaced, or revoked. Reload access and try again.', 409)
+		}
 	} catch (error) {
+		if (error instanceof LedgerError) throw error
 		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
 			throw new LedgerError('Only an owner with access changes access.', 403)
 		}
 		throw error
 	}
-	const link = context.origin + '/ledger/invite/' + invite.code
+	const link = context.origin + '/ledger/invite/' + code
 	const delivery = await sendInviteEmail(context, { name: grant.name, role: next.role, email: next.email, link })
 	return {
 		grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(),
-		invite: { link, expiresAt: invite.expiresAt },
+		invite: { link, expiresAt },
 		emailed: delivery.emailed,
 		...(delivery.emailError ? { emailError: delivery.emailError } : {}),
 	}
