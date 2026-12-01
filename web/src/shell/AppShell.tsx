@@ -4,6 +4,7 @@ import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
 import { cn } from '../lib/format'
 import { useDesktop, useStoredState } from '../lib/hooks'
+import { FeedbackDialog, FeedbackTrigger } from './FeedbackDialog'
 import { VersionNotice } from './VersionNotice'
 
 const NAV = [
@@ -48,26 +49,29 @@ export function AppShell() {
 	}, [setCollapsed])
 
 	return (
-		<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
-			<div className="flex h-full min-h-0">
-				{desktop ? (
-					<div
-						data-collapsed={collapsed || undefined}
-						className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
-					>
-						<Sidebar className="w-60" />
+		<FeedbackDialog>
+			<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
+				<div className="flex h-full min-h-0">
+					{desktop ? (
+						<div
+							data-collapsed={collapsed || undefined}
+							inert={collapsed}
+							className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
+						>
+							<Sidebar className="w-60" />
+						</div>
+					) : drawer ? (
+						<div className="fixed inset-0 z-50 flex">
+							<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-foreground/20 animate-fade-in" onClick={() => setDrawer(false)} />
+							<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
+						</div>
+					) : null}
+					<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
+						<Outlet />
 					</div>
-				) : drawer ? (
-					<div className="fixed inset-0 z-50 flex">
-						<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-black/20 animate-fade-in" onClick={() => setDrawer(false)} />
-						<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
-					</div>
-				) : null}
-				<div className="bg-card flex min-w-0 flex-1 flex-col border-l md:shadow-[0_0_8px_-6px_rgba(0,0,0,0.5)]">
-					<Outlet />
 				</div>
-			</div>
-		</SidebarContext>
+			</SidebarContext>
+		</FeedbackDialog>
 	)
 }
 
@@ -76,7 +80,7 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 	return (
 		<nav aria-label="Books" className={cn('bg-background flex h-full flex-col', className)}>
 			<div className="flex h-14 shrink-0 items-center gap-2.5 px-4">
-				<span aria-hidden className="bg-foreground text-card grid size-7 shrink-0 place-items-center rounded-md text-[13px] font-semibold">
+				<span aria-hidden className="bg-foreground text-card grid size-7 shrink-0 place-items-center rounded-md text-detail font-semibold">
 					{books.books.name.trim().charAt(0).toUpperCase()}
 				</span>
 				<div className="min-w-0 flex-1 leading-tight">
@@ -104,7 +108,7 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 								)
 							}
 						>
-							<Icon className="size-4 shrink-0" strokeWidth={1.75} />
+							<Icon className="size-4 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
 							{label}
 						</NavLink>
 					</li>
@@ -115,15 +119,16 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 						href="/ledger/scenarios"
 						className="text-muted-foreground hover:bg-accent/70 hover:text-foreground flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors"
 					>
-						<ClipboardCheck className="size-4 shrink-0" strokeWidth={1.75} />
+						<ClipboardCheck className="size-4 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
 						Scenarios
 					</a>
 				</li>
 			</ul>
-			<div className="mt-auto border-t px-4 py-3">
+			<div className="mt-auto space-y-2 border-t-thin px-4 py-3">
 				<VersionNotice />
+				<FeedbackTrigger />
 				<form method="post" action="/ledger/logout">
-					<button type="submit" className="text-muted-foreground hover:text-foreground -mx-1 flex items-center gap-2 rounded px-1 py-0.5 text-xs">
+					<button type="submit" className="text-muted-foreground hover:text-foreground -mx-1 flex items-center gap-2 rounded-sm px-1 py-0.5 text-xs">
 						<LogOut className="size-3.5" />
 						Sign out
 					</button>
@@ -159,7 +164,7 @@ export function Layout({
 	})
 	return (
 		<div className="flex h-full min-h-0 w-full flex-col">
-			<header className="bg-card flex h-14 w-full shrink-0 items-center gap-3 border-b px-4 sm:gap-4 sm:px-6">
+			<header className="bg-card flex h-14 w-full shrink-0 items-center gap-3 border-b-thin px-4 sm:gap-4 sm:px-6">
 				<button
 					type="button"
 					onClick={toggle}
@@ -167,9 +172,9 @@ export function Layout({
 					title={`${collapsed ? 'Show' : 'Hide'} the sidebar (⌘B)`}
 					className="hover:bg-accent text-muted-foreground hover:text-foreground -ml-1.5 grid size-8 shrink-0 place-items-center rounded-md"
 				>
-					<PanelLeft className="size-4" strokeWidth={1.75} />
+					<PanelLeft className="size-4 [stroke-width:var(--books-icon-stroke-fine)]" />
 				</button>
-				<span aria-hidden className="bg-border hidden h-4 w-px sm:block" />
+				<span aria-hidden className="bg-border hidden h-4 w-(--books-border-width) sm:block" />
 				<nav aria-label="Breadcrumbs" className="min-w-0 flex-1">
 					<ol className="flex min-w-0 items-center gap-2.5 overflow-hidden whitespace-nowrap text-sm">
 						<li className="shrink-0 font-semibold">

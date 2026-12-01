@@ -5,6 +5,7 @@ import { type EntryDetail, entryQuery } from '../lib/api'
 import { type Books, useBooks } from '../lib/books'
 import { longDate, plural, timestamp } from '../lib/format'
 import { Facts, PanelBar, PanelLoading, Section, TextLink } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 import { documentHref, documentLabel } from './model'
 
 const entryHref = (id: string) => `/?${new URLSearchParams({ period: 'all', entry: id })}`
@@ -29,11 +30,20 @@ export function EntryPanel({
 }) {
 	const books = useBooks()
 	const entry = useQuery(entryQuery(entryId))
+	const record = entry.data
 	return (
 		<aside aria-label="Journal Entry" className="flex min-h-0 flex-1 flex-col">
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-				<PanelBar onPrevious={onPrevious} onNext={onNext} next={next} onClose={onClose} />
-				{entry.data ? <EntryBody entry={entry.data} books={books} /> : <PanelLoading error={entry.error} />}
+				<PanelBar onPrevious={onPrevious} onNext={onNext} next={next} onClose={onClose}>
+					<PromptSuggestion
+						variant="icon"
+						context={{
+							request: 'Explain this Journal Entry. Summarize the debits and credits and trace its source and any related entries.',
+							subject: `${record ? `Journal Entry #${record.sequence}, posted ${record.postingDate}` : 'Journal Entry'}, ID ${JSON.stringify(entryId)}`,
+						}}
+					/>
+				</PanelBar>
+				{record ? <EntryBody entry={record} books={books} /> : <PanelLoading error={entry.error} />}
 			</div>
 		</aside>
 	)
@@ -94,7 +104,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 				<Facts facts={facts} />
 			</div>
 			<Section title="Journal Lines" aside={plural(entry.lines.length, 'line')}>
-				<table className="w-full table-fixed text-[13px]">
+				<table className="w-full table-fixed text-detail">
 					<thead>
 						<tr className="text-muted-foreground text-xs">
 							<th className="pb-1.5 text-left font-medium">Account</th>
@@ -109,7 +119,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 							const lineHref = documentHref(line.document)
 							const changes = changesOf(line.id)
 							return (
-								<tr key={line.id} className="border-t align-top">
+								<tr key={line.id} className="border-t-thin align-top">
 									<td className="py-2 pr-3">
 										<TextLink to={`/?${new URLSearchParams({ account: line.accountId, period: 'all', entry: entry.id })}`} className="font-medium no-underline hover:underline">
 											{line.accountName}
@@ -117,7 +127,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 										{coding.length ? (
 											<span className="mt-1 flex flex-wrap gap-1">
 												{coding.map(([dimension, value]) => (
-													<span key={dimension} className="bg-muted inline-flex max-w-full items-center gap-1 truncate rounded px-1.5 py-0.5 text-[11px]">
+													<span key={dimension} className="bg-muted inline-flex max-w-full items-center gap-1 truncate rounded-sm px-1.5 py-0.5 text-caption">
 														<span className="text-muted-foreground">{books.dimensionName(dimension)}</span>
 														{value}
 													</span>
@@ -141,7 +151,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 								</tr>
 							)
 						})}
-						<tr className="border-foreground border-t font-medium">
+						<tr className="border-foreground border-t-thin font-medium">
 							<td className="py-2">Total</td>
 							<td className="tabular py-2 text-right">{books.money(debit)}</td>
 							<td className="tabular py-2 text-right">{books.money(credit)}</td>
@@ -151,7 +161,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 			</Section>
 			{entry.statementRows.length ? (
 				<Section title="Bank statement" aside={plural(entry.statementRows.length, 'row')}>
-					<ul className="flex flex-col gap-3 text-[13px]">
+					<ul className="flex flex-col gap-3 text-detail">
 						{entry.statementRows.map((row) => (
 							<li key={`${row.fileFingerprint}:${row.rowNumber}`} className="flex items-start gap-4">
 								<div className="min-w-0 flex-1">

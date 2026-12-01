@@ -7,6 +7,7 @@ import { Layout } from '../shell/AppShell'
 import { AccessSection } from './AccessSection'
 import { SignInSection } from './SignInSection'
 import { Facts } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 const CODING_CHOICES: { value: Settings['postedCoding']; label: string; detail: (closedThrough: string | null) => string }[] = [
 	{ value: 'fixed', label: 'Fixed', detail: () => 'The coding of a posted entry never changes.' },
@@ -42,14 +43,21 @@ export function SettingsPage() {
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
 				<div className="mx-auto flex max-w-2xl flex-col gap-10 px-4 py-8 sm:px-6">
 					<section aria-labelledby="coding-title">
-						<h2 id="coding-title" className="text-base font-semibold">
-							Coding of posted entries
-						</h2>
-						<p className="text-muted-foreground mt-1 text-[13px]">
+						<div className="flex items-center gap-2">
+							<h2 id="coding-title" className="text-base font-semibold">Coding of posted entries</h2>
+							<PromptSuggestion
+								variant="icon"
+								context={{
+									request: 'Explain which posted entries I can recode under the current policy and how to check an entry before correcting its coding.',
+									subject: `Posted coding policy ${books.books.postedCoding}${books.closedThrough ? `, closed through ${books.closedThrough}` : ''}`,
+								}}
+							/>
+						</div>
+						<p className="text-muted-foreground mt-1 text-detail">
 							When the coding of a posted Journal Entry can change, such as its Project or Department. The amounts, accounts, and dates of a posted entry never change. The entry keeps a record of
 							each change and who made it.
 						</p>
-						<div role="radiogroup" aria-labelledby="coding-title" className="mt-4 flex flex-col overflow-hidden rounded-lg border">
+						<div role="radiogroup" aria-labelledby="coding-title" className="mt-4 flex flex-col overflow-hidden rounded-lg border-thin">
 							{CODING_CHOICES.map((choice) => {
 								const checked = current === choice.value
 								return (
@@ -61,25 +69,25 @@ export function SettingsPage() {
 										disabled={!canEdit || save.isPending}
 										onClick={() => !checked && save.mutate({ postedCoding: choice.value })}
 										className={cn(
-											'flex items-start gap-3 border-b px-4 py-3 text-left last:border-b-0 disabled:cursor-default',
+											'flex items-start gap-3 border-b-thin px-4 py-3 text-left last:border-b-0 disabled:cursor-default',
 											checked ? 'bg-selection' : canEdit && 'hover:bg-muted',
 										)}
 									>
-										<span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border', checked && 'border-foreground bg-foreground text-card')}>
-											{checked ? <Check className="size-3" strokeWidth={3} /> : null}
+										<span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-pill border-thin', checked && 'border-foreground bg-foreground text-card')}>
+											{checked ? <Check className="size-3 [stroke-width:var(--books-icon-stroke-bold)]" /> : null}
 										</span>
 										<span className="min-w-0">
 											<span className="block text-sm font-medium">
 												{choice.label}
 												{choice.value === 'open_periods' ? <span className="text-muted-foreground ml-1.5 text-xs font-normal">Default</span> : null}
 											</span>
-											<span className="text-muted-foreground block text-[13px]">{choice.detail(books.closedThrough)}</span>
+											<span className="text-muted-foreground block text-detail">{choice.detail(books.closedThrough)}</span>
 										</span>
 									</button>
 								)
 							})}
 						</div>
-						<p role="status" className="mt-2 min-h-5 text-[13px]">
+						<p role="status" className="mt-2 min-h-5 text-detail">
 							{!canEdit ? (
 								<span className="text-muted-foreground flex items-center gap-1.5">
 									<Lock className="size-3.5" />
@@ -96,10 +104,11 @@ export function SettingsPage() {
 					<SignInSection />
 					{books.role === 'owner' ? <AccessSection /> : null}
 					<section aria-labelledby="books-title">
-						<h2 id="books-title" className="text-base font-semibold">
-							Books
-						</h2>
-						<p className="text-muted-foreground mt-1 mb-4 text-[13px]">Your agent sets these with configure_books.</p>
+						<div className="flex items-center gap-2">
+							<h2 id="books-title" className="text-base font-semibold">Books</h2>
+							<PromptSuggestion variant="icon" context={{ request: 'Review my Build Plus Books settings and chart of accounts. Explain any missing control accounts and what each is needed for.' }} />
+						</div>
+						<p className="text-muted-foreground mt-1 mb-4 text-detail">Your agent sets these with configure_books.</p>
 						<Facts
 							facts={[
 								['Name', books.books.name],

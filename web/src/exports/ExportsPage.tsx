@@ -8,6 +8,7 @@ import { cn, longDate } from '../lib/format'
 import { periodRange } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { secondaryButton } from '../ui/parts'
+import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 
 /** A stored export or its build, with a bar of the rows written against the Journal Lines of its dates. */
 function StoredExport({ item }: { item: StoredExportRow }) {
@@ -26,6 +27,13 @@ function StoredExport({ item }: { item: StoredExportRow }) {
 								: `Not stored: ${item.failure ?? 'the build failed'}`}
 					</p>
 				</div>
+				<PromptSuggestion
+					variant="icon"
+					context={{
+						request: 'Check the status of this Build Plus Books export. Explain which closed period it covers and whether the file is available.',
+						subject: `Export ID ${JSON.stringify(item.id)}, period ending ${item.close.periodEnd}`,
+					}}
+				/>
 				{item.status === 'stored' && item.document ? <DownloadButton documentId={item.document.id} fileName={item.fileName} disabled={item.document.purged} /> : null}
 			</div>
 			{item.status === 'building' ? (
@@ -58,7 +66,7 @@ const REPORTS: Report[] = [
 	{ id: 'payables-aging', label: 'Payables aging', dates: 'asOf' },
 ]
 
-const input = 'bg-card h-8 rounded-md border px-2.5 text-[13px] tabular-nums focus-visible:outline-2 focus-visible:outline-offset-1'
+const input = 'bg-card h-8 rounded-md border-thin px-2.5 text-detail tabular-nums'
 const label = 'text-muted-foreground flex flex-col gap-1 text-xs'
 
 /** The fiscal year that ends in `year`, as its first and last day. */
@@ -106,6 +114,16 @@ export function ExportsPage() {
 		...(report.basis && basis === 'cash' ? { basis } : {}),
 	}
 	const csvValid = report.dates === 'range' ? Boolean(from && to && from <= to) : Boolean(asOf)
+	const reportContext = {
+		request: csvValid
+			? 'Export this Build Plus Books report as CSV, summarize its totals, and give me the download link.'
+			: 'Help me choose valid dates to export this Build Plus Books report as CSV.',
+		subject: [
+			report.label,
+			csvValid ? (report.dates === 'range' ? `${from} through ${to}` : `as of ${asOf}`) : null,
+			report.basis ? `${basis} basis` : null,
+		].filter(Boolean).join(', '),
+	}
 
 	const client = useQueryClient()
 	const download = useMutation({
@@ -144,10 +162,19 @@ export function ExportsPage() {
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
 				<div className="mx-auto flex max-w-2xl flex-col gap-10 px-4 py-8 sm:px-6">
 					<section aria-labelledby="package-title">
-						<h2 id="package-title" className="text-base font-semibold">
-							Year-end package
-						</h2>
-						<p className="text-muted-foreground mt-1 text-[13px]">
+						<div className="flex items-center gap-2">
+							<h2 id="package-title" className="text-base font-semibold">Year-end package</h2>
+							<PromptSuggestion
+								variant="icon"
+								context={{
+									request: thresholdMinor
+										? 'Prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and summarize any checks that need attention.'
+										: 'Help me prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and ask for the payment threshold for 1099 review.',
+									subject: `Fiscal year ${year} (${range.from} through ${range.to}), ${basis} basis${thresholdMinor ? `, threshold ${books.money(thresholdMinor)}` : ''}`,
+								}}
+							/>
+						</div>
+						<p className="text-muted-foreground mt-1 text-detail">
 							One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
 							above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
 							manifest lists each file and the checks it ran against the reports.
@@ -190,29 +217,30 @@ export function ExportsPage() {
 								Download zip
 							</button>
 						</form>
-						<p className="mt-3 text-[13px]">
+						<p className="mt-3 text-detail">
 							{closed
 								? `The Books are closed through ${longDate(books.closedThrough!)}, so the numbers of this year are final.`
 								: range.to < books.today
 									? `This year is not closed. Entries can still post on or before ${longDate(range.to)}. Close it first for final numbers.`
 									: 'This year has not ended. The package is a draft.'}
 						</p>
-						<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-[13px]">
+						<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-detail">
 							{withTaxIds ? null : <Lock className="size-3.5 shrink-0" />}
 							{withTaxIds
 								? `The list holds full tax identification numbers, because you have the role ${books.role}. Keep the zip as private as a tax return.`
 								: 'The list leaves out tax identification numbers. An accountant or an owner gets them.'}
 						</p>
-						<p role="status" className="mt-2 min-h-5 text-[13px]">
+						<p role="status" className="mt-2 min-h-5 text-detail">
 							{status('year-end')}
 						</p>
 					</section>
 
 					<section aria-labelledby="csv-title">
-						<h2 id="csv-title" className="text-base font-semibold">
-							Reports as CSV
-						</h2>
-						<p className="text-muted-foreground mt-1 text-[13px]">
+						<div className="flex items-center gap-2">
+							<h2 id="csv-title" className="text-base font-semibold">Reports as CSV</h2>
+							<PromptSuggestion variant="icon" context={reportContext} />
+						</div>
+						<p className="text-muted-foreground mt-1 text-detail">
 							Amounts are plain decimals that a spreadsheet reads as numbers. They match the reports of the same dates.
 						</p>
 						<form
@@ -255,16 +283,19 @@ export function ExportsPage() {
 								Download CSV
 							</button>
 						</form>
-						<p role="status" className="mt-2 min-h-5 text-[13px]">
+						<p role="status" className="mt-2 min-h-5 text-detail">
 							{status('csv')}
 						</p>
 					</section>
 
 					{books.documents.stored ? (
 						<section aria-labelledby="stored-title">
-							<h2 id="stored-title" className="text-base font-semibold">
-								Stored exports
-							</h2>
+							<div className="flex items-center gap-2">
+								<h2 id="stored-title" className="text-base font-semibold">Stored exports</h2>
+								{stored.data?.exports.length ? (
+									<PromptSuggestion variant="icon" context={{ request: 'Review my stored exports in Build Plus Books. Summarize which closed periods have exports and flag any failed builds.' }} />
+								) : null}
+							</div>
 							<p className="text-muted-foreground mt-1 text-[13px]">
 								An export of a closed period is stored at its first download, so the Books keep what a tax preparer received. A later download gives the same file. A package with tax identification
 								numbers is never stored.
@@ -275,8 +306,15 @@ export function ExportsPage() {
 										<StoredExport key={item.id} item={item} />
 									))}
 								</ul>
+							) : stored.error ? (
+								<p role="alert" className="text-destructive mt-3 text-detail">{stored.error.message}</p>
+							) : stored.isPending ? (
+								<p className="text-muted-foreground mt-3 text-detail">Reading the stored exports…</p>
 							) : (
-								<p className="mt-3 text-[13px]">{stored.error ? stored.error.message : stored.isPending ? 'Reading the stored exports…' : 'No export is stored yet.'}</p>
+								<EmptyState
+									title="No stored exports yet"
+									context={{ request: 'Check which periods are closed in Build Plus Books and help me choose a report to export and store.' }}
+								/>
 							)}
 						</section>
 					) : null}

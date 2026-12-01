@@ -4,6 +4,7 @@ import { type FormEvent, useState } from 'react'
 import { type AccessGrant, accessQuery, type InviteResult, invitePerson, revokeGrant } from '../lib/api'
 import { shortDate } from '../lib/format'
 import { secondaryButton } from '../ui/parts'
+import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 import { errorText, inputClass, primaryButton } from './SignInSection'
 
 const ROLES = [
@@ -50,14 +51,18 @@ export function AccessSection() {
 
 	return (
 		<section aria-labelledby="access-title">
-			<h2 id="access-title" className="text-base font-semibold">
-				Access
-			</h2>
+			<div className="flex items-center gap-2">
+				<h2 id="access-title" className="text-base font-semibold">Access</h2>
+				<PromptSuggestion
+					variant="icon"
+					context={{ request: 'Review the active access grants in Build Plus Books. Summarize access by role and help me check that each person or agent has the access they need.' }}
+				/>
+			</div>
 			<p className="text-muted-foreground mt-1 text-[13px]">
 				Each person and agent works with one grant and its role, and each entry and change names the grant that made it. A role does not change: revoke the grant and give a new one.
 			</p>
 			{access.isError ? <p className="text-destructive mt-3 text-[13px]">{access.error.message}</p> : null}
-			{data ? (
+			{data && open.length > 0 ? (
 				<ul className="mt-4 flex flex-col overflow-hidden rounded-lg border">
 					{open.map((grant) => {
 						const pending = inviteOf(grant)
@@ -116,8 +121,14 @@ export function AccessSection() {
 							</li>
 						)
 					})}
-					{open.length === 0 ? <li className="text-muted-foreground px-4 py-3 text-[13px]">No one has a grant yet.</li> : null}
 				</ul>
+			) : null}
+			{data && open.length === 0 ? (
+				<EmptyState
+					title="No active grants"
+					description="Invite a person to sign in with a passkey, or ask your agent to help set up access."
+					context={{ request: 'Help me choose a Build Plus Books role for my first person or agent. Ask what they need to do, recommend the least access they need, and walk me through setting up the grant.' }}
+				/>
 			) : null}
 			{data ? <InviteForm pending={invite.isPending} emailCodes={data.emailCodes} people={withoutGrant} onInvite={(input) => invite.mutate(input)} /> : null}
 			{invited ? <Invited result={invited} /> : null}

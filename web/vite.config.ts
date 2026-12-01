@@ -20,17 +20,22 @@ export default defineConfig({
 		emptyOutDir: true,
 		assetsDir: 'ledger/assets',
 		rolldownOptions: {
-			// The app, and the script of the sign-in pages that the Worker renders. That page
-			// names its script, so the script keeps one name: /ledger/assets/auth.js.
-			input: { index: root + 'index.html', auth: root + 'src/auth/auth.ts' },
+			// Worker-rendered pages refer to their scripts by stable paths.
+			input: {
+				index: root + 'index.html',
+				auth: root + 'src/auth/auth.ts',
+				'scenario-prompts': root + 'src/scenario-prompts.tsx',
+			},
 			output: {
-				entryFileNames: (chunk) => (chunk.name === 'auth' ? 'ledger/assets/auth.js' : 'ledger/assets/[name]-[hash].js'),
+				entryFileNames: ({ name }) => name === 'auth' || name === 'scenario-prompts'
+					? 'ledger/assets/[name].js'
+					: 'ledger/assets/[name]-[hash].js',
 			},
 		},
 	},
 	server: {
 		proxy: {
-			...Object.fromEntries(['api', 'auth', 'login', 'logout', 'setup', 'enroll', 'invite', 'scenarios'].map((path) => ['/ledger/' + path, proxy])),
+			...Object.fromEntries(['api', 'auth', 'login', 'logout', 'setup', 'enroll', 'invite', 'scenarios', 'assets'].map((path) => ['/ledger/' + path, proxy])),
 			'/documents': proxy,
 		},
 	},

@@ -5,6 +5,7 @@ import { accountQuery, addPasskey, type AccountView, removePasskey, renamePasske
 import { useBooks } from '../lib/books'
 import { plural, timestamp } from '../lib/format'
 import { secondaryButton } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 export const inputClass = 'bg-card h-8 min-w-0 rounded-md border border-input px-2.5 text-[13px]'
 export const primaryButton = 'bg-foreground text-card inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium disabled:opacity-50'
@@ -38,9 +39,13 @@ export function SignInSection() {
 
 	return (
 		<section aria-labelledby="sign-in-title">
-			<h2 id="sign-in-title" className="text-base font-semibold">
-				Sign-in
-			</h2>
+			<div className="flex items-center gap-2">
+				<h2 id="sign-in-title" className="text-base font-semibold">Sign-in</h2>
+				<PromptSuggestion
+					variant="icon"
+					context={{ request: 'Explain how passkeys and email sign-in work in Build Plus Books. Walk me through adding a passkey on another device so I can sign in there.' }}
+				/>
+			</div>
 			<p className="text-muted-foreground mt-1 text-[13px]">
 				{data ? `${data.person.name} signs in with a passkey, and works with the role ${data.grant.role}.` : 'You sign in with a passkey.'} A passkey works on this address of
 				the Books only. Add one on each device you use.

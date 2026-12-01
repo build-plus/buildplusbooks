@@ -1,0 +1,121 @@
+/* Shared by the Tailwind app and the Worker-rendered pages. */
+:root {
+	--books-color-ink: #010C15;
+	--books-color-background: #f7f7f6;
+	--books-color-foreground: var(--books-color-ink);
+	--books-color-card: #ffffff;
+	--books-color-muted: #f4f4f3;
+	--books-color-muted-foreground: #6b6b6b;
+	--books-color-border: #e6e6e4;
+	--books-color-strong-border: #cfcfcc;
+	--books-color-input: #d6d6d3;
+	--books-color-ring: var(--books-color-ink);
+	--books-color-accent: #efefed;
+	--books-color-selection: #ececea;
+	--books-color-range: #eaeae7;
+	--books-color-destructive: #b42318;
+	--books-color-transparent: transparent;
+	--books-color-shadow: var(--books-color-ink);
+
+	--books-font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+	--books-font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
+	--books-font-features: 'cv11', 'ss01';
+	--books-numerals-tabular: tabular-nums;
+	--books-text-micro: 10px;
+	--books-text-caption: 11px;
+	--books-text-compact: 12px;
+	--books-text-detail: 13px;
+	--books-text-xs: 0.75rem;
+	--books-text-sm: 0.875rem;
+	--books-text-base: 1rem;
+	--books-text-lg: 1.125rem;
+	--books-text-xl: 1.25rem;
+	--books-weight-normal: 400;
+	--books-weight-medium: 500;
+	--books-weight-semibold: 600;
+	--books-weight-bold: 700;
+	--books-tracking-wide: 0.025em;
+	--books-leading-single: 1;
+	--books-leading-tight: 1.25;
+	--books-leading-snug: 1.375;
+	--books-leading-body: 1.45;
+	--books-leading-normal: 1.5;
+	--books-leading-xs: calc(1 / 0.75);
+	--books-leading-sm: calc(1.25 / 0.875);
+	--books-leading-base: calc(1.5 / 1);
+	--books-leading-lg: calc(1.75 / 1.125);
+	--books-leading-xl: calc(1.75 / 1.25);
+
+	--books-space-none: 0;
+	--books-space: 0.25rem;
+	--books-radius-none: 0;
+	--books-radius-sm: 0.25rem;
+	--books-radius-md: 0.375rem;
+	--books-radius-lg: 0.5rem;
+	--books-radius-xl: 0.75rem;
+	--books-radius-full: 9999px;
+	--books-border-none: 0;
+	--books-border-width: 1px;
+	--books-border-width-emphasis: 2px;
+	--books-border-style: solid;
+	--books-border-style-dashed: dashed;
+	--books-focus-width: var(--books-border-width-emphasis);
+	--books-focus-offset: var(--books-border-width);
+	--books-underline-offset-link: 3px;
+	--books-underline-offset-trigger: 6px;
+	--books-decoration-thickness-trigger: 1.5px;
+
+	--books-icon-stroke: 2;
+	--books-icon-stroke-fine: 1.75;
+	--books-icon-stroke-strong: 2.5;
+	--books-icon-stroke-bold: 3;
+
+	--books-shadow-lg:
+		0 10px 15px -3px color-mix(in srgb, var(--books-color-shadow) 10%, var(--books-color-transparent)),
+		0 4px 6px -4px color-mix(in srgb, var(--books-color-shadow) 10%, var(--books-color-transparent));
+	--books-shadow-xl:
+		0 20px 25px -5px color-mix(in srgb, var(--books-color-shadow) 10%, var(--books-color-transparent)),
+		0 8px 10px -6px color-mix(in srgb, var(--books-color-shadow) 10%, var(--books-color-transparent));
+	--books-shadow-sidebar: 0 0 8px -6px color-mix(in srgb, var(--books-color-shadow) 50%, var(--books-color-transparent));
+	--books-shadow-selection: inset 3px 0 0 0 var(--books-color-foreground);
+	--books-shadow-active-cell: inset 0 0 0 var(--books-focus-width) var(--books-color-strong-border);
+	--books-shadow-focused-cell: inset 0 0 0 var(--books-focus-width) var(--books-color-ring);
+
+	/* Worker-rendered documents and their print styles. */
+	--books-color-document-background: #fafafa;
+	--books-color-document-muted-foreground: #525252;
+	--books-color-document-border: #e5e5e5;
+	--books-color-print-border: #a3a3a3;
+	--books-color-login-input: #d4d4d4;
+	--books-color-inverse-hover: #262626;
+	--books-color-success-foreground: #166534;
+	--books-color-success-border: #bbf7d0;
+	--books-color-success-background: #f0fdf4;
+	--books-color-error-foreground: #b91c1c;
+	--books-color-error-border: #fecaca;
+	--books-color-error-background: #fef2f2;
+	--books-text-document-base: 14px;
+	--books-text-document-heading: 16px;
+	--books-text-login-title: 20px;
+	--books-text-scenarios-title: 22px;
+	--books-leading-document-title: 1.3;
+	--books-leading-document-heading: 1.35;
+	--books-tracking-brand: 0.04em;
+	--books-tracking-document-heading: 0.06em;
+	--books-underline-offset-document: 2px;
+	--books-focus-offset-spacious: var(--books-border-width-emphasis);
+	--books-radius-login-field: 6px;
+	--books-radius-scenario: 8px;
+	--books-padding-login-field: calc(var(--books-space) * 2.2) calc(var(--books-space) * 2.8);
+	--books-padding-login-button: calc(var(--books-space) * 2.2) calc(var(--books-space) * 3.2);
+
+	/* Prompts and empty states appear in both the app and the scenarios page. */
+	--books-color-tooltip-background: #202020;
+	--books-color-tooltip-muted-foreground: #dedede;
+	--books-shadow-tooltip: 0 2px 8px color-mix(in srgb, var(--books-color-shadow) 18%, var(--books-color-transparent));
+	--books-text-prompt: 0.8125rem;
+	--books-leading-prompt: 1.4;
+	--books-text-empty-state-title: 0.9375rem;
+	--books-size-prompt-icon: calc(var(--books-space) * 4);
+	--books-layer-tooltip: 60;
+}

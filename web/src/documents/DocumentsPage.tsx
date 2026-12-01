@@ -6,7 +6,8 @@ import { useBooks } from '../lib/books'
 import { cn, plural, shortDate, timestamp } from '../lib/format'
 import { Layout } from '../shell/AppShell'
 import { secondaryButton } from '../ui/parts'
-import { DownloadButton, fileSize, KIND_LABEL } from './parts'
+import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
+import { DocumentPrompt, DownloadButton, fileSize, KIND_LABEL } from './parts'
 
 const input = 'bg-card h-8 rounded-md border px-2.5 text-[13px] focus-visible:outline-2 focus-visible:outline-offset-1'
 const label = 'text-muted-foreground flex flex-col gap-1 text-xs'
@@ -49,13 +50,11 @@ export function DocumentsPage() {
 	if (!books.documents.stored) {
 		return (
 			<Layout title="Documents">
-				<div className="mx-auto max-w-2xl px-4 py-8 text-[13px] sm:px-6">
-					<p className="font-medium">These Books store no documents.</p>
-					<p className="text-muted-foreground mt-1">
-						The Worker has no bucket for them. Run <code className="font-mono">npm run deploy:book</code> again, or add an R2 bucket with the binding DOCUMENTS, to keep statement files, receipts, and
-						exports of closed periods.
-					</p>
-				</div>
+				<EmptyState
+					title="Document storage is unavailable"
+					description="These Books need an R2 bucket to store receipts, statement files, and exports of closed periods."
+					context={{ request: 'Help me enable document storage in Build Plus Books. Review the existing deployment and explain how to add the DOCUMENTS R2 binding. Show me the proposed changes before deploying.' }}
+				/>
 			</Layout>
 		)
 	}
@@ -107,9 +106,18 @@ function Stored() {
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
 				<div className="mx-auto flex max-w-3xl flex-col gap-10 px-4 py-8 sm:px-6">
 					<section aria-labelledby="upload-title">
-						<h2 id="upload-title" className="text-base font-semibold">
-							Upload
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="upload-title" className="text-base font-semibold">Upload</h2>
+							<PromptSuggestion
+								variant="icon"
+								context={{
+									request: canWrite
+										? 'Help me upload a document in Build Plus Books. Ask for the file and check its type before starting the upload.'
+										: 'Explain which Build Plus Books role can upload a document and how I can ask someone with access to help.',
+									subject: `Document kind ${KIND_LABEL[kind.kind]}`,
+								}}
+							/>
+						</div>
 						<p className="text-muted-foreground mt-1 text-[13px]">
 							A receipt, the PDF of a statement, or a source file such as the Bill of a supplier, at most {fileSize(books.documents.maxUploadBytes)}. The Books check each file against its hash and keep it
 							in your own Cloudflare account.
@@ -175,9 +183,12 @@ function Stored() {
 					) : null}
 
 					<section aria-labelledby="receipts-title">
-						<h2 id="receipts-title" className="text-base font-semibold">
-							Receipts to match
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="receipts-title" className="text-base font-semibold">Receipts to match</h2>
+							{waiting.length ? (
+								<PromptSuggestion variant="icon" context={{ request: 'Find my unlinked receipts in Build Plus Books and propose a matching Journal Entry or statement row for each one. Show me the matches before saving them.' }} />
+							) : null}
+						</div>
 						<p className="text-muted-foreground mt-1 text-[13px]">
 							Files with no link to a record yet. Your agent matches each one to its Journal Entry or to the statement row of its card charge, or you link it here.
 						</p>
@@ -187,15 +198,23 @@ function Stored() {
 									<DocumentRow key={document.id} document={document} canLink={canWrite} onLinked={refresh} />
 								))}
 							</ul>
-						) : (
-							<p className="mt-3 text-[13px]">{documents.isPending ? 'Reading the documents…' : 'No file waits for a link.'}</p>
-						)}
+						) : documents.isPending ? (
+							<p className="text-muted-foreground mt-3 text-detail">Reading the documents…</p>
+						) : documents.data ? (
+							<EmptyState
+								title="No files are waiting for a link"
+								context={{ request: 'Help me add a receipt to Build Plus Books and find the Journal Entry or statement row it supports. Show me the match before linking it.' }}
+							/>
+						) : null}
 					</section>
 
 					<section aria-labelledby="all-title">
-						<h2 id="all-title" className="text-base font-semibold">
-							All documents
-						</h2>
+						<div className="flex items-center gap-2">
+							<h2 id="all-title" className="text-base font-semibold">All documents</h2>
+							{documents.data?.documents.length ? (
+								<PromptSuggestion variant="icon" context={{ request: 'Summarize the documents my Books store, grouped by kind. Flag files that still need a link to a record.' }} />
+							) : null}
+						</div>
 						<p className="text-muted-foreground mt-1 text-[13px]">
 							{documents.data ? `${documents.data.nextCursor ? 'The latest ' : ''}${plural(documents.data.documents.length, 'document')}, latest first.` : 'Statement files, receipts, source files, and exports of closed periods.'}
 						</p>
@@ -207,7 +226,11 @@ function Stored() {
 								))}
 							</ul>
 						) : documents.data ? (
-							<p className="mt-3 text-[13px]">The Books hold no document yet. A statement import keeps its CSV by itself.</p>
+							<EmptyState
+								title="No documents yet"
+								description="The Books keep a copy of each imported statement CSV."
+								context={{ request: 'Help me choose which receipts, statements, or other source files to store in Build Plus Books. Ask for the files I have.' }}
+							/>
 						) : null}
 					</section>
 				</div>
@@ -262,6 +285,7 @@ function DocumentRow({ document, canLink, onLinked }: { document: StoredDocument
 						Link
 					</button>
 				) : null}
+				<DocumentPrompt document={document} needsLink={!document.links.length && !document.purged && document.kind !== 'export'} />
 				<DownloadButton documentId={document.id} fileName={document.fileName} disabled={Boolean(document.purged)} />
 			</div>
 			{open ? (

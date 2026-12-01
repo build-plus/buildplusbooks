@@ -5,7 +5,10 @@
   "compatibility_date": "2026-11-29",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "rules": [{"type": "Text", "globs": ["**/*.md"], "fallthrough": true}],
+  "rules": [
+    {"type": "Text", "globs": ["**/design-tokens.css"], "fallthrough": true},
+    {"type": "Text", "globs": ["**/*.md"], "fallthrough": true}
+  ],
   // The browser app. Vite builds it before each dev run and deploy. The Worker
   // runs first on each request, so the app page opens only with a session.
   "build": {"command": "npm run build:web", "watch_dir": ["web/src", "src/browser-types.ts", "src/version.ts"]},

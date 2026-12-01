@@ -90,12 +90,22 @@ function initialConfig(account, name, dbName) {
 /**
  * Points a Books configuration at the browser app that this script builds.
  * The script runs the build itself, so the configuration has no build step.
- * A configuration saved before the browser app gets the same settings.
+ * Saved configurations also pick up the browser assets and required text modules.
  */
 function withBrowserApp(config) {
 	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
 	const { build: _build, ...rest } = config
-	return { ...rest, assets: { ...base.assets, directory: relative(join(root, '.books'), resolve(root, base.assets.directory)) } }
+	const textGlobs = base.rules.flatMap((rule) => rule.type === 'Text' ? rule.globs : [])
+	const customRules = (rest.rules ?? []).flatMap((rule) => {
+		if (rule.type !== 'Text') return [rule]
+		const customGlobs = rule.globs.filter((glob) => !textGlobs.includes(glob))
+		return customGlobs.length ? [{ ...rule, globs: customGlobs }] : []
+	})
+	return {
+		...rest,
+		rules: [...base.rules, ...customRules],
+		assets: { ...base.assets, directory: relative(join(root, '.books'), resolve(root, base.assets.directory)) },
+	}
 }
 
 function writeConfig(path, config) {

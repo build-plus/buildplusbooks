@@ -1,5 +1,19 @@
 # Changes
 
+## 0.4.0
+
+### Changelog
+
+- Centered empty states offer a copyable next step for your agent. Detail panels and key pages have contextual prompts you can preview and copy.
+- The sidebar Feedback dialog files bug reports and feature requests in the same inbox as `submit_feedback` and displays the ticket ID.
+- Shared design tokens align the Ledger, Scenarios, and sign-in styles.
+
+### Upgrade from 0.3.0
+
+Check out `v0.4.0`, run `npm ci`, and redeploy your existing Books with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`.
+
+This release adds no D1 migrations. Browser feedback uses the public inbox at `buildplusbooks.com`. If upgrading from 0.2.x or earlier, follow the [0.3.0 passkey and storage migration steps](#migrate-from-020) as part of the upgrade.
+
 ## 0.3.0
 
 Breaking: the browser signs in with passkeys. `LEDGER_VIEW_TOKEN` is retired.

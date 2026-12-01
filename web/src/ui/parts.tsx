@@ -5,7 +5,7 @@ import type { Settlement } from '../lib/api'
 import { cn } from '../lib/format'
 
 export const iconButton =
-	'text-muted-foreground hover:text-foreground hover:bg-accent grid size-7 shrink-0 place-items-center rounded-md disabled:opacity-30 disabled:hover:bg-transparent'
+	'text-muted-foreground hover:text-foreground hover:bg-accent grid size-7 shrink-0 place-items-center rounded-md disabled:opacity-30 disabled:hover:bg-clear'
 
 /**
  * The bar of a details panel, as in the work bench of Build Plus: the row
@@ -27,7 +27,7 @@ export function PanelBar({
 	children?: ReactNode
 }) {
 	return (
-		<header className="bg-card sticky top-0 z-10 flex h-11 shrink-0 items-center gap-1 border-b px-3 sm:px-5">
+		<header className="bg-card sticky top-0 z-10 flex h-11 shrink-0 items-center gap-1 border-b-thin px-3 sm:px-5">
 			{onPrevious !== undefined ? (
 				<>
 					<button type="button" className={iconButton} aria-label="Previous row" title="Previous row (↑)" disabled={!onPrevious} onClick={() => onPrevious?.()}>
@@ -59,7 +59,7 @@ export function PanelBar({
 /** A label and its value in the details of a row. */
 export function Facts({ facts }: { facts: [label: string, value: ReactNode][] }) {
 	return (
-		<dl className="grid grid-cols-[minmax(7rem,max-content)_1fr] gap-x-6 gap-y-2 text-[13px]">
+		<dl className="grid grid-cols-[minmax(7rem,max-content)_1fr] gap-x-6 gap-y-2 text-detail">
 			{facts.map(([label, value]) => (
 				<div key={label} className="contents">
 					<dt className="text-muted-foreground">{label}</dt>
@@ -72,9 +72,9 @@ export function Facts({ facts }: { facts: [label: string, value: ReactNode][] })
 
 export function Section({ title, aside, children, className }: { title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
 	return (
-		<section aria-label={title} className={cn('border-t px-4 py-5 sm:px-6', className)}>
+		<section aria-label={title} className={cn('border-t-thin px-4 py-5 sm:px-6', className)}>
 			<div className="mb-3 flex items-baseline gap-2">
-				<h3 className="text-[13px] font-semibold">{title}</h3>
+				<h3 className="text-detail font-semibold">{title}</h3>
 				{aside ? <span className="text-muted-foreground text-xs">{aside}</span> : null}
 			</div>
 			{children}
@@ -84,11 +84,11 @@ export function Section({ title, aside, children, className }: { title: string; 
 
 /** A link in the details of a row: plain text with an underline on hover. */
 export function TextLink(props: ComponentProps<typeof Link>) {
-	return <Link {...props} className={cn('decoration-strong-border underline underline-offset-[3px] hover:decoration-current', props.className)} />
+	return <Link {...props} className={cn('decoration-strong-border underline underline-offset-link hover:decoration-current', props.className)} />
 }
 
 const STATUS: Record<string, { label: string; className: string }> = {
-	draft: { label: 'Draft', className: 'border-dashed text-muted-foreground' },
+	draft: { label: 'Draft', className: 'border-style-dashed text-muted-foreground' },
 	open: { label: 'Open', className: 'border-foreground' },
 	partial: { label: 'Part paid', className: 'border-foreground' },
 	settled: { label: 'Paid', className: 'bg-foreground text-card border-foreground' },
@@ -99,7 +99,7 @@ const STATUS: Record<string, { label: string; className: string }> = {
 export function StatusPill({ status, settlement }: { status: string; settlement: Settlement }) {
 	const key = status === 'draft' || status === 'void' ? status : (settlement ?? 'open')
 	const { label, className } = STATUS[key] ?? STATUS.open!
-	return <span className={cn('inline-flex h-5 items-center rounded-full border px-2 text-[11px] leading-none font-medium whitespace-nowrap', className)}>{label}</span>
+	return <span className={cn('inline-flex h-5 items-center rounded-pill border-thin px-2 text-caption leading-single font-medium whitespace-nowrap', className)}>{label}</span>
 }
 
 /**
@@ -122,9 +122,9 @@ export function SearchInput({
 	children?: ReactNode
 }) {
 	return (
-		<div className="bg-card flex shrink-0 items-center gap-2 border-b pr-4 pl-4 sm:pr-6 sm:pl-6">
+		<div className="bg-card flex shrink-0 items-center gap-2 border-b-thin pr-4 pl-4 sm:pr-6 sm:pl-6">
 			<label className="relative flex min-w-0 flex-1 items-center">
-				<Search aria-hidden className="text-muted-foreground pointer-events-none absolute left-0 size-5" strokeWidth={1.75} />
+				<Search aria-hidden className="text-muted-foreground pointer-events-none absolute left-0 size-5 [stroke-width:var(--books-icon-stroke-fine)]" />
 				<span className="sr-only">{label}</span>
 				<input
 					type="search"
@@ -140,7 +140,7 @@ export function SearchInput({
 					autoComplete="off"
 					data-1p-ignore
 					data-lpignore="true"
-					className="placeholder:text-muted-foreground w-full min-w-0 bg-transparent py-4 pr-8 pl-8 text-lg outline-none focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
+					className="placeholder:text-muted-foreground w-full min-w-0 bg-clear py-4 pr-8 pl-8 text-lg outline-none focus-visible:outline-none [&::-webkit-search-cancel-button]:hidden"
 				/>
 				{value ? (
 					<button type="button" aria-label="Clear the search" onClick={() => onChange('')} className="text-muted-foreground hover:text-foreground absolute right-0 grid size-7 place-items-center rounded-md">
@@ -153,16 +153,7 @@ export function SearchInput({
 	)
 }
 
-export function EmptyState({ children, action }: { children: ReactNode; action?: ReactNode }) {
-	return (
-		<div className="mx-4 my-10 flex flex-col items-start gap-3 rounded-lg border border-dashed px-5 py-6 text-sm sm:mx-6">
-			<p className="text-muted-foreground">{children}</p>
-			{action}
-		</div>
-	)
-}
-
-export const secondaryButton = 'hover:bg-accent inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-[13px] font-medium'
+export const secondaryButton = 'hover:bg-accent inline-flex h-8 items-center gap-1.5 rounded-md border-thin px-3 text-detail font-medium'
 
 export function PanelLoading({ error }: { error?: Error | null }) {
 	if (error)
@@ -174,7 +165,7 @@ export function PanelLoading({ error }: { error?: Error | null }) {
 	return (
 		<div role="status" aria-label="Reading the details" className="flex flex-col gap-3 px-4 py-6 sm:px-6">
 			{[60, 40, 80, 70, 50].map((width, index) => (
-				<div key={index} className="bg-muted h-3.5 animate-pulse rounded" style={{ width: `${width}%` }} />
+				<div key={index} className="bg-muted h-3.5 animate-pulse rounded-sm" style={{ width: `${width}%` }} />
 			))}
 		</div>
 	)

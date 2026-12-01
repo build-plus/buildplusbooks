@@ -4,6 +4,7 @@ import { type DocumentKind, downloadDocument, type RecordDocument } from '../lib
 import { useBooks } from '../lib/books'
 import { plural, shortDate } from '../lib/format'
 import { iconButton, Section } from '../ui/parts'
+import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 export const KIND_LABEL: Record<DocumentKind, string> = {
 	statement_csv: 'Statement CSV',
@@ -43,6 +44,20 @@ export function DownloadButton({ documentId, fileName, disabled }: { documentId:
 	)
 }
 
+export function DocumentPrompt({ document, needsLink = false }: { document: Pick<RecordDocument, 'id' | 'kind'>; needsLink?: boolean }) {
+	return (
+		<PromptSuggestion
+			variant="icon"
+			context={{
+				request: needsLink
+					? 'Review this stored document and find the record it supports. Show me the proposed link before saving it.'
+					: 'Review this stored document. Explain which records it supports and whether the file is still available.',
+				subject: `${KIND_LABEL[document.kind]}, document ID ${JSON.stringify(document.id)}`,
+			}}
+		/>
+	)
+}
+
 /** The stored files of a record, in the details of the record. Nothing shows for a record with none. */
 export function RecordDocuments({ documents }: { documents: RecordDocument[] }) {
 	if (!documents.length) return null
@@ -59,6 +74,7 @@ export function RecordDocuments({ documents }: { documents: RecordDocument[] }) 
 								{document.purged ? ' · Purged' : ''}
 							</p>
 						</div>
+						<DocumentPrompt document={document} />
 						<DownloadButton documentId={document.id} fileName={document.fileName} disabled={document.purged} />
 					</li>
 				))}

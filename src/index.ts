@@ -228,7 +228,7 @@ async function postManualEntry(db: D1Database, actor: Actor, args: z.infer<typeo
 // The source types that decide the balance due of a document and the credit of a customer.
 const balanceSources = ['invoice', 'bill', 'customer_credit']
 
-/** The page of the browser app. Its scripts and styles come from this origin, and it reads only /ledger/api. */
+/** The page of the browser app. Its scripts and styles come from this origin. */
 async function appPage(url: URL, env: Env) {
 	const page = env.ASSETS && await env.ASSETS.fetch(new Request(new URL('/', url)))
 	if (!page?.ok) return html(renderNotice({ title: 'This Worker has no browser app', text: 'Run npm run build:web and deploy again.' }), 503)
@@ -236,8 +236,7 @@ async function appPage(url: URL, env: Env) {
 		headers: {
 			...securityHeaders,
 			'Content-Type': 'text/html; charset=utf-8',
-			// The app reads the Books from this origin, and the latest release from GitHub to tell of a newer version.
-			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com https://buildplusbooks.com/api/feedback; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		},
 	})
 }
@@ -721,7 +720,7 @@ async function serveScenarios(url: URL, env: Env) {
 			},
 		})
 	}
-	return html(renderScenarioPage(model), status)
+	return html(renderScenarioPage(model), status, {}, { script: 'static' })
 }
 
 /**

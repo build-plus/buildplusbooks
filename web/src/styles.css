@@ -1,27 +1,62 @@
 @import 'tailwindcss';
+@import './design-tokens.css' layer(theme);
 
-/*
- * Black on white, with gray for what is secondary. The active cell, the
- * focus, and the selected row are black, so the eye finds them first.
- */
-@theme {
-	--font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
-	--font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
+@theme inline {
+	--color-*: initial;
+	--color-background: var(--books-color-background);
+	--color-foreground: var(--books-color-foreground);
+	--color-card: var(--books-color-card);
+	--color-muted: var(--books-color-muted);
+	--color-muted-foreground: var(--books-color-muted-foreground);
+	--color-border: var(--books-color-border);
+	--color-strong-border: var(--books-color-strong-border);
+	--color-input: var(--books-color-input);
+	--color-accent: var(--books-color-accent);
+	--color-selection: var(--books-color-selection);
+	--color-range: var(--books-color-range);
+	--color-destructive: var(--books-color-destructive);
+	--color-clear: var(--books-color-transparent);
 
-	--color-background: #f7f7f6;
-	--color-foreground: #0a0a0a;
-	--color-card: #ffffff;
-	--color-muted: #f4f4f3;
-	--color-muted-foreground: #6b6b6b;
-	--color-border: #e6e6e4;
-	--color-strong-border: #cfcfcc;
-	--color-input: #d6d6d3;
-	--color-ring: #0a0a0a;
-	--color-accent: #efefed;
-	--color-selection: #ececea;
-	--color-range: #eaeae7;
-	--color-destructive: #b42318;
+	--font-sans: var(--books-font-sans);
+	--font-mono: var(--books-font-mono);
+	--text-micro: var(--books-text-micro);
+	--text-caption: var(--books-text-caption);
+	--text-compact: var(--books-text-compact);
+	--text-detail: var(--books-text-detail);
+	--text-xs: var(--books-text-xs);
+	--text-xs--line-height: var(--books-leading-xs);
+	--text-sm: var(--books-text-sm);
+	--text-sm--line-height: var(--books-leading-sm);
+	--text-base: var(--books-text-base);
+	--text-base--line-height: var(--books-leading-base);
+	--text-lg: var(--books-text-lg);
+	--text-lg--line-height: var(--books-leading-lg);
+	--text-xl: var(--books-text-xl);
+	--text-xl--line-height: var(--books-leading-xl);
+	--font-weight-normal: var(--books-weight-normal);
+	--font-weight-medium: var(--books-weight-medium);
+	--font-weight-semibold: var(--books-weight-semibold);
+	--font-weight-bold: var(--books-weight-bold);
+	--tracking-wide: var(--books-tracking-wide);
+	--leading-single: var(--books-leading-single);
+	--leading-tight: var(--books-leading-tight);
+	--leading-snug: var(--books-leading-snug);
 
+	--spacing: var(--books-space);
+	--radius-sm: var(--books-radius-sm);
+	--radius-md: var(--books-radius-md);
+	--radius-lg: var(--books-radius-lg);
+	--radius-xl: var(--books-radius-xl);
+	--radius-pill: var(--books-radius-full);
+
+	--shadow-lg: var(--books-shadow-lg);
+	--shadow-xl: var(--books-shadow-xl);
+	--shadow-sidebar: var(--books-shadow-sidebar);
+	--shadow-selection: var(--books-shadow-selection);
+	--shadow-active-cell: var(--books-shadow-active-cell);
+	--shadow-focused-cell: var(--books-shadow-focused-cell);
+
+	--container-document-list: 62rem;
 	--animate-fade-in: fade-in 120ms ease-out;
 	@keyframes fade-in {
 		from {
@@ -41,18 +76,18 @@
 	}
 	body {
 		@apply bg-background text-foreground font-sans antialiased;
-		font-size: 14px;
-		line-height: 1.45;
-		font-feature-settings: 'cv11', 'ss01';
+		font-size: var(--books-text-sm);
+		line-height: var(--books-leading-body);
+		font-feature-settings: var(--books-font-features);
 	}
 	*,
 	::before,
 	::after {
-		border-color: var(--color-border);
+		border-color: var(--books-color-border);
 	}
 	:focus-visible {
-		outline: 2px solid var(--color-ring);
-		outline-offset: 1px;
+		outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring);
+		outline-offset: var(--books-focus-offset);
 	}
 	button {
 		cursor: pointer;
@@ -60,16 +95,65 @@
 	button:disabled {
 		cursor: default;
 	}
+	.lucide {
+		stroke-width: var(--books-icon-stroke);
+	}
+}
+
+@utility border-thin {
+	border-style: var(--books-border-style);
+	border-width: var(--books-border-width);
+}
+@utility border-b-thin {
+	border-bottom-style: var(--books-border-style);
+	border-bottom-width: var(--books-border-width);
+}
+@utility border-l-thin {
+	border-left-style: var(--books-border-style);
+	border-left-width: var(--books-border-width);
+}
+@utility border-r-thin {
+	border-right-style: var(--books-border-style);
+	border-right-width: var(--books-border-width);
+}
+@utility border-t-thin {
+	border-top-style: var(--books-border-style);
+	border-top-width: var(--books-border-width);
+}
+@utility border-b-emphasis {
+	border-bottom-style: var(--books-border-style);
+	border-bottom-width: var(--books-border-width-emphasis);
+}
+@utility border-style-dashed {
+	border-style: var(--books-border-style-dashed);
+}
+@utility divide-y-thin {
+	& > :not(:last-child) {
+		border-bottom-style: var(--books-border-style);
+		border-bottom-width: var(--books-border-width);
+	}
+}
+@utility ring-focus {
+	box-shadow: 0 0 0 var(--books-focus-width) var(--books-color-ring);
+}
+@utility underline-offset-link {
+	text-underline-offset: var(--books-underline-offset-link);
+}
+@utility underline-offset-trigger {
+	text-underline-offset: var(--books-underline-offset-trigger);
+}
+@utility decoration-trigger {
+	text-decoration-thickness: var(--books-decoration-thickness-trigger);
 }
 
 @utility tabular {
-	font-variant-numeric: tabular-nums;
+	font-variant-numeric: var(--books-numerals-tabular);
 }
 
 /* A thin scrollbar that stays out of the way of the rows. */
 @utility scroll-thin {
 	scrollbar-width: thin;
-	scrollbar-color: #cfcfcc transparent;
+	scrollbar-color: var(--books-color-strong-border) var(--books-color-transparent);
 }
 
 /* A list row shows its wide columns only when the list has room for them. */
@@ -79,7 +163,7 @@
 .list-wide {
 	display: none;
 }
-@container (min-width: 62rem) {
+@container (min-width: --theme(--container-document-list)) {
 	.list-row {
 		grid-template-columns: var(--wide);
 	}

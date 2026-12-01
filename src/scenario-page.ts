@@ -278,45 +278,54 @@ export function renderScenarioMarkdown(model: PageModel) {
 // HTML
 
 const styles = `
-:root { color-scheme: light; font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: #0a0a0a; background: #fafafa; }
-* { box-sizing: border-box; }
-body { margin: 0; padding: 2rem 1.5rem 4rem; }
+body { margin: 0; padding: calc(var(--books-space) * 8) calc(var(--books-space) * 6) calc(var(--books-space) * 16); }
 main { max-width: 60rem; margin: 0 auto; }
-a { color: inherit; text-underline-offset: 2px; }
-a:focus-visible { outline: 2px solid #0a0a0a; outline-offset: 2px; }
-.mark { font-weight: 700; letter-spacing: .04em; font-size: 13px; margin: 0 0 1.5rem; }
-h1 { font-size: 22px; line-height: 1.3; margin: 0 0 .25rem; font-weight: 600; }
-h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #525252; margin: 2.5rem 0 .75rem; font-weight: 600; }
-h3 { font-size: 16px; line-height: 1.35; margin: 0; font-weight: 600; }
-h4 { font-size: 14px; margin: 1.5rem 0 .5rem; font-weight: 600; }
-p { margin: 0 0 .75rem; }
-.meta { color: #525252; margin: 0 0 1rem; }
-.summary { font-size: 16px; font-weight: 600; margin: 0 0 1rem; }
-.links { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin: 0 0 1rem; padding: 0; list-style: none; }
-.scenario { background: #fff; border: 1px solid #e5e5e5; border-radius: 8px; padding: 1.1rem 1.25rem; margin: 0 0 1rem; }
-.scenario header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin: 0 0 .75rem; }
-.badge { flex: none; font-size: 12px; font-weight: 600; border-radius: 999px; padding: .1rem .6rem; border: 1px solid; }
-.pass { color: #166534; border-color: #bbf7d0; background: #f0fdf4; }
-.fail { color: #b91c1c; border-color: #fecaca; background: #fef2f2; }
-dl { display: grid; grid-template-columns: 7rem 1fr; gap: .3rem 1rem; margin: 0 0 1rem; }
-dt { color: #525252; }
+a { color: inherit; text-underline-offset: var(--books-underline-offset-document); }
+a:focus-visible { outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring); outline-offset: var(--books-focus-offset-spacious); }
+.mark { font-weight: var(--books-weight-bold); letter-spacing: var(--books-tracking-brand); font-size: var(--books-text-detail); margin: 0 0 calc(var(--books-space) * 6); }
+h1 { font-size: var(--books-text-scenarios-title); line-height: var(--books-leading-document-title); margin: 0 0 var(--books-space); font-weight: var(--books-weight-semibold); }
+h2 { font-size: var(--books-text-detail); text-transform: uppercase; letter-spacing: var(--books-tracking-document-heading); color: var(--books-color-document-muted-foreground); margin: calc(var(--books-space) * 10) 0 calc(var(--books-space) * 3); font-weight: var(--books-weight-semibold); }
+h3 { font-size: var(--books-text-document-heading); line-height: var(--books-leading-document-heading); margin: 0; font-weight: var(--books-weight-semibold); }
+h4 { font-size: var(--books-text-document-base); margin: calc(var(--books-space) * 6) 0 calc(var(--books-space) * 2); font-weight: var(--books-weight-semibold); }
+p { margin: 0 0 calc(var(--books-space) * 3); }
+.meta { color: var(--books-color-document-muted-foreground); margin: 0 0 calc(var(--books-space) * 4); }
+.summary { font-size: var(--books-text-document-heading); font-weight: var(--books-weight-semibold); margin: 0 0 calc(var(--books-space) * 4); }
+.links { display: flex; flex-wrap: wrap; gap: var(--books-space) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); padding: var(--books-space-none); list-style: none; }
+.scenario { background: var(--books-color-card); border: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); border-radius: var(--books-radius-scenario); padding: calc(var(--books-space) * 4.4) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); }
+.scenario header { display: flex; align-items: baseline; justify-content: space-between; gap: calc(var(--books-space) * 4); margin: 0 0 calc(var(--books-space) * 3); }
+.scenario-actions { display: flex; flex: none; gap: calc(var(--books-space) * 2); align-items: center; }
+.scenario-empty-fallback { text-align: center; padding: calc(var(--books-space) * 12) calc(var(--books-space) * 4); color: var(--books-color-document-muted-foreground); }
+.scenario-empty-fallback p { margin: 0 0 var(--books-space); }
+.scenario-empty-fallback strong { color: var(--books-color-foreground); }
+[data-scenario-prompt]:empty { display: none; }
+[data-scenario-prompt] button { cursor: pointer; }
+[data-scenario-prompt] button:focus-visible { outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring); outline-offset: var(--books-focus-offset); }
+.books-empty-state-copy p { margin: 0; }
+[data-scenario-prompt] .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media screen { [data-scenario-prompt]:not(:empty) + .scenario-empty-fallback { display: none; } }
+.badge { flex: none; font-size: var(--books-text-compact); font-weight: var(--books-weight-semibold); border-radius: var(--books-radius-full); padding: calc(var(--books-space) * .4) calc(var(--books-space) * 2.4); border: var(--books-border-width) var(--books-border-style); }
+.pass { color: var(--books-color-success-foreground); border-color: var(--books-color-success-border); background: var(--books-color-success-background); }
+.fail { color: var(--books-color-error-foreground); border-color: var(--books-color-error-border); background: var(--books-color-error-background); }
+dl { display: grid; grid-template-columns: 7rem 1fr; gap: calc(var(--books-space) * 1.2) calc(var(--books-space) * 4); margin: 0 0 calc(var(--books-space) * 4); }
+dt { color: var(--books-color-document-muted-foreground); }
 dd { margin: 0; overflow-wrap: anywhere; }
 .scroll { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; margin: 0 0 .75rem; }
-th, td { text-align: left; vertical-align: top; padding: .4rem .75rem .4rem 0; border-top: 1px solid #e5e5e5; overflow-wrap: anywhere; }
-th { color: #525252; font-weight: 500; border-top: 0; white-space: nowrap; }
-td.result, th.result { white-space: nowrap; padding-right: 0; }
-td.fail, td.pass { background: none; font-weight: 600; }
-.number { font-variant-numeric: tabular-nums; }
-.note { color: #525252; font-size: 13px; }
-code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
-.bundled { border-top: 1px solid #e5e5e5; margin-top: 3rem; }
+table { width: 100%; border-collapse: collapse; font-size: var(--books-text-detail); margin: 0 0 calc(var(--books-space) * 3); }
+th, td { text-align: left; vertical-align: top; padding: calc(var(--books-space) * 1.6) calc(var(--books-space) * 3) calc(var(--books-space) * 1.6) var(--books-space-none); border-top: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); overflow-wrap: anywhere; }
+th { color: var(--books-color-document-muted-foreground); font-weight: var(--books-weight-medium); border-top: var(--books-border-none); white-space: nowrap; }
+td.result, th.result { white-space: nowrap; padding-right: var(--books-space-none); }
+td.fail, td.pass { background: var(--books-color-transparent); font-weight: var(--books-weight-semibold); }
+.number { font-variant-numeric: var(--books-numerals-tabular); }
+.note { color: var(--books-color-document-muted-foreground); font-size: var(--books-text-detail); }
+code { font: var(--books-text-compact) var(--books-font-mono); overflow-wrap: anywhere; }
+.bundled { border-top: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); margin-top: calc(var(--books-space) * 12); }
 @media print {
-	:root { background: #fff; font-size: 11px; }
-	body { padding: 0; }
+	:root { background: var(--books-color-card); font-size: var(--books-text-caption); }
+	body { padding: var(--books-space-none); }
 	main { max-width: none; }
-	.links { display: none; }
-	.scenario { border: 0; border-top: 1px solid #a3a3a3; border-radius: 0; padding: .75rem 0 0; break-inside: avoid; }
+	.links, [data-scenario-prompt], .agent-prompt-tooltip-positioner { display: none; }
+	.scenario-empty-fallback { padding: var(--books-space-none); text-align: left; }
+	.scenario { border: var(--books-border-none); border-top: var(--books-border-width) var(--books-border-style) var(--books-color-print-border); border-radius: var(--books-radius-none); padding: calc(var(--books-space) * 3) var(--books-space-none) var(--books-space-none); break-inside: avoid; }
 	h2 { break-after: avoid; }
 	tr, dl { break-inside: avoid; }
 	a { text-decoration: none; }
@@ -337,6 +346,12 @@ ${rows.map((row) => cells('td', row, (index) => index === resultColumn ? ` class
 
 const lines = (values: string[]) => values.map(escapeHtml).join('<br>')
 const entryLink = (entryId: string, text: string) => `<a href="${escapeHtml(entryHref(entryId))}">${escapeHtml(text)}</a>`
+const scenarioSubject = (scenario: ScenarioSection) => `${scenario.title} (${scenario.id}). Current result: ${result(scenario.passed)}.`
+
+function scenarioEmpty({ title, description, request, subject }: { title: string; description: string; request: string; subject?: string }) {
+	return `<div data-scenario-prompt="${escapeHtml(request)}" data-prompt-subject="${escapeHtml(subject ?? '')}" data-empty-title="${escapeHtml(title)}" data-empty-description="${escapeHtml(description)}"></div>
+<div class="scenario-empty-fallback"><p><strong>${escapeHtml(title)}</strong></p><p>${escapeHtml(description)}</p></div>`
+}
 
 function scenarioHtml(scenario: ScenarioSection, pageQuery: (changes: Record<string, string | null>) => string) {
 	const facts = [
@@ -359,7 +374,10 @@ function scenarioHtml(scenario: ScenarioSection, pageQuery: (changes: Record<str
 	return `<article class="scenario" id="${escapeHtml(scenario.id)}">
 <header>
 <h3><a href="${escapeHtml(pageQuery({ scenario: scenario.id }))}">${escapeHtml(scenario.title)}</a></h3>
+<div class="scenario-actions">
 <span class="badge ${scenario.passed ? 'pass' : 'fail'}">${result(scenario.passed)}</span>
+<span data-scenario-prompt="Review this accounting scenario in Build Plus Books. Explain the rule and summarize the latest check results, including what caused any failures." data-prompt-subject="${escapeHtml(scenarioSubject(scenario))}"></span>
+</div>
 </header>
 <dl>
 ${facts.map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`).join('\n')}
@@ -405,7 +423,7 @@ function bundledHtml(markdown: string) {
 	}).join('\n')
 }
 
-/** The page as HTML with no script. It prints as a document. */
+/** The page as a printable document, with interactive agent prompts on screen. */
 export function renderScenarioPage(model: PageModel) {
 	// A link to this page with other search parameters. Null leaves a parameter out.
 	const pageQuery = (changes: Record<string, string | null>, path = '/ledger/scenarios') => {
@@ -420,8 +438,16 @@ export function renderScenarioPage(model: PageModel) {
 		[pageQuery({}, '/ledger/scenarios.md'), 'Markdown file'],
 		[pageQuery({ bundled: model.bundled ? null : '1' }), model.bundled ? 'Hide the bundled scenarios' : 'Show the bundled scenarios'],
 	]
-	const empty = model.selected ? `The Books have no scenario ${model.selected}.`
-		: 'The Books have no custom scenario yet. The agent saves one with upsert_accounting_scenario when the owner confirms a treatment.'
+	const empty = model.selected ? {
+		title: 'Scenario not found',
+		description: `The Books have no scenario ${model.selected}.`,
+		request: 'Find the accounting scenario I’m looking for in Build Plus Books. List the closest matches and describe what each checks.',
+		subject: `Requested scenario ID ${model.selected}.`,
+	} : {
+		title: 'No custom scenarios yet',
+		description: 'Scenarios save accounting decisions and check them against the Books.',
+		request: 'Help me define my first accounting scenario in Build Plus Books. Ask which treatment I want to verify and propose a rule and checks for me to confirm before saving it.',
+	}
 	const history = model.history ? `
 <h2>Revisions</h2>
 ${htmlTable(['Revision', 'Saved', 'Saved by', 'Change'], model.history.revisions.map((revision) => [
@@ -433,10 +459,16 @@ ${model.history.runs.length ? htmlTable(['Run', 'Started by', 'Run by', 'Revisio
 		escapeHtml(minute(run.ranAt)), startNames[run.startedBy], escapeHtml(run.ranBy), String(run.revision),
 		run.passed ? 'Pass' : 'Fail',
 	]), 4) + '<p class="note">The latest 20 runs of a scenario tool, a close, or a statement import. This page records no run.</p>'
-		: '<p class="note">No run is recorded. This page records no run.</p>'}` : ''
+		: scenarioEmpty({
+			title: 'No recorded runs yet',
+			description: 'Recorded runs appear after an agent runs the scenario or a close or statement import checks it.',
+			request: 'Run this accounting scenario in Build Plus Books and explain what its checks found.',
+			subject: `Scenario ID ${model.selected}.`,
+		})}` : ''
 	return renderDocument({
 		title: `Scenarios · ${model.booksName}`,
 		styles,
+		module: '/ledger/assets/scenario-prompts.js',
 		body: `
 <main>
 <p class="mark">BUILD+BOOKS</p>
@@ -450,7 +482,7 @@ ${model.history.runs.length ? htmlTable(['Run', 'Started by', 'Run by', 'Revisio
 <ul class="links">
 ${links.map(([href, text]) => `<li><a href="${escapeHtml(href)}">${escapeHtml(text)}</a></li>`).join('\n')}
 </ul>
-${model.scenarioCount ? '' : `<p>${escapeHtml(empty)}</p>`}
+${model.scenarioCount ? '' : scenarioEmpty(empty)}
 ${model.groups.map(({ tag, scenarios }) => `<section>
 <h2>${escapeHtml(tag)}</h2>
 ${scenarios.map((scenario) => scenarioHtml(scenario, pageQuery)).join('\n')}
@@ -461,6 +493,7 @@ ${model.bundled ? `<section class="bundled">
 <p class="note">${inlineHtml(bundledNote)}</p>
 ${bundledHtml(bundledScenarios)}
 </section>` : ''}
+<div id="scenario-prompts"></div>
 </main>`,
 	})
 }
