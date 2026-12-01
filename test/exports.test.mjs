@@ -573,3 +573,76 @@ test('A ledger of 50,000 lines exports in one request', { timeout: 600_000 }, as
 	if (command) assert.equal(beanCheck(command, files.get('year-end-2026/journal.beancount')), '')
 	else assert.notEqual(process.env.REQUIRE_BEANCOUNT, '1', 'Install Beancount or uv to run the cross-check.')
 })
+
+test('contacts-paid.csv excludes non-cash assets and reversals and warns on non-calendar fiscal years', async (t) => {
+	const { url } = await startWorker(t)
+	const owner = await connect(t, url, agentToken)
+	await owner.call('configure_books', {
+		name: 'Fiscal Tax Books',
+		currency: 'USD',
+		currencyScale: 2,
+		timeZone: 'America/New_York',
+		fiscalYearStartMonth: 7,
+		receivableAccountId: 'ar',
+		payableAccountId: 'ap',
+		taxPayableAccountId: 'tax',
+		customerCreditAccountId: 'credits',
+		accounts: [
+			{ id: 'cash', name: 'Checking', classification: 'asset', normalBalance: 'debit', section: 'cash' },
+			{ id: 'ar', name: 'AR', classification: 'asset', normalBalance: 'debit', section: 'current' },
+			{ id: 'prepaid', name: 'Prepaid Insurance', classification: 'asset', normalBalance: 'debit', section: 'current' },
+			{ id: 'ap', name: 'AP', classification: 'liability', normalBalance: 'credit', section: 'current' },
+			{ id: 'tax', name: 'Tax Payable', classification: 'liability', normalBalance: 'credit', section: 'current' },
+			{ id: 'credits', name: 'Customer Credits', classification: 'liability', normalBalance: 'credit', section: 'current' },
+			{ id: 'rev', name: 'Revenue', classification: 'revenue', normalBalance: 'credit', section: 'operating' },
+			{ id: 'exp', name: 'Contractor Expense', classification: 'expense', normalBalance: 'debit', section: 'operating' },
+		],
+	})
+	const vendorPaid = await owner.call('save_contact', { name: 'Paid Contractor', tax: { registrationNumber: '11-1111111' } })
+	const vendorReversed = await owner.call('save_contact', { name: 'Reversed Vendor', tax: { registrationNumber: '22-2222222' } })
+	const vendorPrepaid = await owner.call('save_contact', { name: 'Prepaid Insurer', tax: { registrationNumber: '33-3333333' } })
+	const customerReversed = await owner.call('save_contact', { name: 'Reversed Customer' })
+
+	// Genuine contractor payment (1000.00) + genuine refund (100.00) -> included with paid_out=1000.00, money_back=100.00.
+	await owner.call('post_journal_entry', {
+		postingDate: '2025-08-01', idempotencyKey: 'vp-1', contactId: vendorPaid.id, memo: 'Pay contractor',
+		lines: [{ accountId: 'exp', amount: '100000' }, { accountId: 'cash', amount: '-100000' }],
+	})
+	await owner.call('post_journal_entry', {
+		postingDate: '2025-08-10', idempotencyKey: 'vp-refund', contactId: vendorPaid.id, memo: 'Refund',
+		lines: [{ accountId: 'cash', amount: '10000' }, { accountId: 'exp', amount: '-10000' }],
+	})
+	// Reversed vendor payment (800.00) -> excluded completely.
+	const revPay = await owner.call('post_journal_entry', {
+		postingDate: '2025-08-15', idempotencyKey: 'vr-1', contactId: vendorReversed.id, memo: 'Mistaken pay',
+		lines: [{ accountId: 'exp', amount: '80000' }, { accountId: 'cash', amount: '-80000' }],
+	})
+	await owner.call('reverse_journal_entry', { entryId: revPay.id, postingDate: '2025-08-16', idempotencyKey: 'vr-rev' })
+	// Non-cash prepaid amortization (700.00) -> excluded because prepaid is not section='cash'.
+	await owner.call('post_journal_entry', {
+		postingDate: '2025-09-01', idempotencyKey: 'pre-1', contactId: vendorPrepaid.id, memo: 'Amortize prepaid',
+		lines: [{ accountId: 'exp', amount: '70000' }, { accountId: 'prepaid', amount: '-70000' }],
+	})
+	// Reversed customer cash receipt (900.00) -> reversal credits cash but must NOT count as paid_out.
+	const custRec = await owner.call('post_journal_entry', {
+		postingDate: '2025-10-01', idempotencyKey: 'cr-1', contactId: customerReversed.id, memo: 'Cash sale',
+		lines: [{ accountId: 'cash', amount: '90000' }, { accountId: 'rev', amount: '-90000' }],
+	})
+	await owner.call('reverse_journal_entry', { entryId: custRec.id, postingDate: '2025-10-02', idempotencyKey: 'cr-rev' })
+
+	const pkg = await owner.call('export_year_end_package', { fiscalYear: 2026, threshold: '60000' })
+	assert.equal(pkg.manifest.contactsPaid.calendarYear, false)
+	assert.match(pkg.manifest.contactsPaid.warning, /IRC §6041/)
+	assert.equal(pkg.manifest.contactsPaid.contacts, 1)
+
+	const resp = await fetch(pkg.download.url, { headers: { Authorization: 'Bearer ' + agentToken } })
+	assert.equal(resp.status, 200)
+	const files = unzip(new Uint8Array(await resp.arrayBuffer()))
+	const paidRows = parseCsv(files.get('year-end-2026/contacts-paid.csv'))
+	assert.equal(paidRows.length, 1)
+	assert.equal(paidRows[0].name, 'Paid Contractor')
+	assert.equal(paidRows[0].paid_out, '1000.00')
+	assert.equal(paidRows[0].money_back, '100.00')
+	assert.equal(paidRows[0].net_paid, '900.00')
+	assert.match(files.get('year-end-2026/README.txt'), /1099 CALENDAR-YEAR WARNING/)
+})

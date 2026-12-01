@@ -568,15 +568,22 @@ type PaidRow = { contactId: string; outHigh: string; outLow: string; inHigh: str
 
 /**
  * Each Contact with payments of `threshold` or more in the dates, for 1099
- * review. A payment is a credit to an Asset account on an entry that names
- * the Contact, such as a Bill payment or an expense paid from the bank. The
- * lines that issue or approve an Invoice or a Bill, and those of its void,
- * keep the source of the document and are left out with the receivable
- * accounts, so an equipment Bill is no payment until it is paid. A card payment credits a Liability, so it
- * is left out, as card payments are reported on Form 1099-K. Money back from
- * the Contact shows apart and does not lower the amount paid.
+ * review. When the chart names cash accounts (`section = 'cash'`), a payment is
+ * a credit to one of those accounts on an entry that names the Contact; on an
+ * unsectioned chart it falls back to debit-normal Asset accounts excluding
+ * receivables. Reversals and entries reversed within the same range are left
+ * out so a reversed payment or a reversed customer receipt does not count as
+ * paid out. A card payment credits a Liability, so it is left out, as card
+ * payments are reported on Form 1099-K. Genuine money back from the Contact
+ * (such as a supplier refund) shows apart and does not lower the amount paid.
  */
-async function contactsPaid(db: D1Database, scope: { from: string; to: string; through: number; threshold: bigint }) {
+async function contactsPaid(
+	db: D1Database,
+	scope: { from: string; to: string; through: number; threshold: bigint; cashAccountsOnly: boolean },
+) {
+	const accountFilter = scope.cashAccountsOnly
+		? `AND account.section = 'cash'`
+		: `AND account.classification = 'asset' AND account.normal_balance = 'debit'`
 	const { results } = await db.prepare(`
 		SELECT entry.contact_id AS contactId,
 			CAST(SUM(CASE WHEN line.amount < 0 THEN -line.amount / 1000000 ELSE 0 END) AS TEXT) AS outHigh,
@@ -587,7 +594,14 @@ async function contactsPaid(db: D1Database, scope: { from: string; to: string; t
 		JOIN journal_lines AS line ON line.entry_id = entry.id
 		JOIN accounts AS account ON account.id = line.account_id
 		WHERE entry.posted = 1 AND entry.sequence <= ?1 AND entry.posting_date BETWEEN ?2 AND ?3
-			AND entry.contact_id IS NOT NULL AND account.classification = 'asset'
+			AND entry.contact_id IS NOT NULL
+			${accountFilter}
+			AND entry.reverses_entry_id IS NULL
+			AND NOT EXISTS (
+				SELECT 1 FROM journal_entries AS rev
+				WHERE rev.reverses_entry_id = entry.id
+					AND rev.posted = 1 AND rev.sequence <= ?1 AND rev.posting_date BETWEEN ?2 AND ?3
+			)
 			-- A write-off against the allowance debits an Asset account and moves no money.
 			AND (line.source_type IS NULL OR line.source_type NOT IN ('invoice', 'invoice_line', 'bill', 'bill_line', 'invoice_write_off'))
 			AND line.account_id NOT IN (
@@ -887,7 +901,8 @@ export async function yearEndPackage(
 	})
 	const count = await lineCount(db, from, to, through)
 	checkSize(count.lines, `Fiscal year ${input.fiscalYear}`)
-	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold) })
+	const cashAccountsOnly = reports.config.accounts.some(({ section }) => section === 'cash')
+	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold), cashAccountsOnly })
 	const seal = await latestSeal(db)
 	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, cashFlow, close } = reports
 	const today = dayIn(books.timeZone)
@@ -1032,11 +1047,19 @@ export async function yearEndPackage(
 		basis,
 		amounts: `CSV files use decimals with ${scale} places. This manifest and close-status.json use integer strings in minor units.`,
 		contactsPaid: {
+			from,
+			to,
+			calendarYear: books.fiscalYearStartMonth === 1,
+			...(books.fiscalYearStartMonth !== 1 ? {
+				warning: `This file covers fiscal year ${from} to ${to}. U.S. Form 1099 reporting under IRC §6041 is strictly calendar-year (January 1 to December 31); verify calendar-year totals before filing.`,
+			} : {}),
 			threshold: input.threshold,
 			contacts: paidResult.rows,
 			total: paidResult.total,
 			taxIds: paidResult.taxIds,
-			rule: 'Credits to Asset accounts on entries that name the Contact, at or above the threshold. Card payments, Invoice and Bill postings, and receivable accounts are left out.',
+			rule: cashAccountsOnly
+				? 'Credits to cash accounts (section = cash) on non-reversed entries that name the Contact, at or above the threshold. Reversals, card payments, Invoice and Bill postings, and non-cash assets are left out.'
+				: 'Credits to debit-normal Asset accounts on non-reversed entries that name the Contact, at or above the threshold. Reversals, card payments, Invoice and Bill postings, and receivable accounts are left out.',
 		},
 		totals: {
 			trialBalance: { debit: trial.totalDebit, credit: trial.totalCredit, retainedEarnings: sheet.retainedEarnings },
@@ -1085,7 +1108,7 @@ function readme(manifest: {
 	basis: Basis
 	books: { name: string; currency: string }; fiscalYear: { year: number; from: string; to: string; ended: boolean; closed: boolean; closedThrough: string | null }
 	generatedAt: string; generatedBy: { name: string; role: string }; throughEntryNumber: number
-	contactsPaid: { threshold: string; contacts: number; taxIds: string }; checks: Check[]
+	contactsPaid: { from: string; to: string; calendarYear: boolean; warning?: string; threshold: string; contacts: number; taxIds: string }; checks: Check[]
 	journalSeal: { sealedThrough: number; hash: string } | null
 }, files: { name: string; description: string }[], money: (amount: string) => string) {
 	const { books, fiscalYear } = manifest
@@ -1120,7 +1143,8 @@ function readme(manifest: {
 			: '- The package has no statement of cash flows: no account of the Books has the section cash.',
 		'- trial-balance.csv holds each Revenue and Expense account for the fiscal year only. The profit of earlier years is the retained_earnings row. general-ledger.csv keeps each account from the first entry.',
 		'- In the P&L, revenue shows credits as positive and expenses show debits as positive. In the Balance Sheet, assets show debits as positive and liabilities and equity show credits as positive.',
-		`- contacts-paid.csv lists ${manifest.contactsPaid.contacts} Contacts paid ${money(manifest.contactsPaid.threshold)} or more. A payment is a credit to an Asset account on an entry that names the Contact. Card payments are left out, as they are reported on Form 1099-K. Review each Contact before you file.`,
+		`- contacts-paid.csv lists ${manifest.contactsPaid.contacts} Contacts paid ${money(manifest.contactsPaid.threshold)} or more from ${manifest.contactsPaid.from} to ${manifest.contactsPaid.to}. Reversals and entries reversed in the period are excluded; card payments are left out as they are reported on Form 1099-K. Review each Contact before you file.`,
+		...(manifest.contactsPaid.warning ? [`- 1099 CALENDAR-YEAR WARNING: ${manifest.contactsPaid.warning}`] : []),
 		manifest.contactsPaid.taxIds === 'included'
 			? '- contacts-paid.csv holds full tax identification numbers. Keep this package as private as a tax return.'
 			: '- Tax identification numbers are left out. An owner or an accountant gets them in the package.',
