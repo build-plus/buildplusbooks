@@ -1,6 +1,6 @@
 {
   "name": "build-plus-books",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,7 @@
     "db:local": "wrangler d1 migrations apply DB --local",
     "typecheck": "tsc --noEmit && tsc --noEmit -p web",
     "test": "node --test --test-concurrency=1 test/ledger.test.mjs test/statement-file.test.mjs test/exports.test.mjs test/accounting-review.test.mjs test/documents.test.mjs",
-    "test:no-documents": "LEDGER_TEST_NO_DOCUMENTS=1 node --test --test-concurrency=1 test/ledger.test.mjs test/statement-file.test.mjs test/exports.test.mjs test/accounting-review.test.mjs",
+    "test:no-documents": "node --test --test-name-pattern='Books without a bucket' test/documents.test.mjs",
     "check:beancount": "REQUIRE_BEANCOUNT=1 node --test --test-concurrency=1 test/ledger.test.mjs test/exports.test.mjs",
     "check:slowbooks": "sh scripts/check-slowbooks.sh",
     "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",

@@ -1,5 +1,21 @@
 # Changes
 
+## 0.5.1
+
+### Changelog
+
+- **Reliability and database guards.** Added migration `0024_integrity_guards.sql` enforcing Invoice credit subtotal/tax caps (pinned to the original tax account credited at issue), dual-control owner requirements for period-close overrides, and dual-control segregation on bank reconciliations directly in SQLite triggers. Extended `close_period` atomic preconditions to draft documents, scenario rules, manual entry reviews, and `dual_control`; batched reconciliation statement CSV recording into the reconciliation write; and blocked pre-issued or concurrent uploads of purged document hashes without retaining R2 bytes.
+- **Idempotency verification.** Retried `record_invoice_payment`, `credit_invoice`, `write_off_invoice`, `apply_customer_credit`, and `record_bill_payment` calls now verify posting date, memo, accounts, amounts, and coding against the originally posted entry and return `409 Conflict` when payloads differ.
+- **U.S. GAAP and tax reporting.** `get_cash_flow` reclassifies asset disposal gains/losses and derecognized accumulated depreciation out of Operating into Investing or Financing activities (ASC 230-10-45-12, 45-28) while keeping standalone non-operating items such as interest income in Operating. `contacts-paid.csv` restricts 1099 totals to `section = "cash"` accounts (falling back to debit-normal Asset accounts on unsectioned charts), excludes reversals and entries reversed in the same range, and warns in `manifest.json` and `README.txt` for non-calendar fiscal years (IRC §6041). `get_receivables_aging` and `get_payables_aging` surface pre-issue and pre-bill payments in `prepayments` / `prepaymentsTotal` instead of distorting `unlinkedBalance`. `compareWith` columns on `get_profit_and_loss` and `get_balance_sheet` now include multi-step and classified subtotals.
+- **Access and invites.** Expired unopened invites remain visible in `list_access` (with `expired: true`) and can be renewed or have their role changed atomically in one D1 batch, guarded against concurrent accept/revoke races. Email delivery failures surface in `emailError` instead of being swallowed, concurrent email-only joins reject taken emails without creating orphan `people` rows, and **Settings** > **Access** requires explicit confirmation before applying a role change.
+- **Card CSV reconciliation.** `statementRowsBetween` slices large card CSVs by `mapping.postDate` when mapped, and superseded statement imports check `post_date` against the live replacement row.
+- **Performance and bundle size.** Reduced 5-row `import_bank_csv` posts (65–68 → 32 D1 statements; 28 without R2) and cash-basis `export_year_end_package` calls (51 → 31 D1 statements) to fit comfortably within Cloudflare Workers Free's 50-query limit. Bounded cash-basis document scans to `posting_date <= maxDate`, switched period-close R2 verification to targeted `HEAD` requests for typical periods, updated `npm run backup -- --documents` to read hashes from the exported SQLite snapshot with SHA-256 verification and 4-way concurrent downloads, and code-split the browser app in `web/` (largest chunk 258 kB, entry 33 kB, zero Vite chunk warnings).
+- **Error handling and CLI recovery.** `configure_books` now rejects `reconcileOpeningBalance` when `reconcileFrom` is unset, `export_csv` / `export_year_end_package` report `status: "purged"` instead of `building` for purged stored exports, `reconcile_account` deduplicates repeated warning codes (`code (N)`), and `import:bank`, `upload`, and `deploy:book` report committed state and safe recovery steps on partial failures.
+
+### Upgrade from 0.5.0
+
+Check out `v0.5.1`, run `npm ci`, and redeploy your existing Books with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migration `0024_integrity_guards.sql`, which adds triggers only and changes no existing rows.
+
 ## 0.5.0
 
 ### Changelog
