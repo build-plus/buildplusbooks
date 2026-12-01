@@ -87,3 +87,46 @@ test('A write-off takes the allowance for credit losses or an Expense account', 
 	const cash = await owner.call('get_profit_and_loss', { from: '2026-06-01', to: '2026-07-31', basis: 'cash' })
 	assert.deepEqual([cash.revenue, cash.expenses], ['0', '0'])
 })
+
+test('An Invoice Line credits a contract liability until the revenue is earned', async (t) => {
+	const { owner, key, post, contact, invoice } = await books(t)
+	const customer = await contact('Gale')
+	const draft = { contactId: customer, number: 'INV-10', issueDate: '2026-01-05' }
+	const lineOn = (revenueAccountId) => [{ description: 'Support for 12 months', revenueAccountId, unitPrice: '120000' }]
+	// A control account of the Books, an Asset account, and an Equity account are not line accounts.
+	for (const id of ['payables', 'sales-tax', 'customer-credits', 'cash', 'capital']) {
+		await owner.refused('save_invoice', { ...draft, lines: lineOn(id) }, /Revenue account, or a Liability account/)
+	}
+	// Billed in advance: the issue posts a receivable and a contract liability, and no revenue.
+	const issued = await invoice(customer, 'INV-10', '2026-01-05', [
+		{ description: 'Support for 12 months', revenueAccountId: 'deferred-revenue', unitPrice: '120000', taxAmount: '6000' },
+		{ description: 'Setup, done', revenueAccountId: 'sales', unitPrice: '30000' },
+	])
+	const entry = await owner.call('get_journal_entry', { entryId: issued.journalEntryId })
+	assert.deepEqual(entry.lines.map(({ accountId, amount }) => [accountId, amount]),
+		[['receivables', '156000'], ['deferred-revenue', '-120000'], ['sales', '-30000'], ['sales-tax', '-6000']])
+	const january = { from: '2026-01-01', to: '2026-01-31' }
+	assert.equal((await owner.call('get_profit_and_loss', january)).revenue, '30000')
+	// One month of the support is earned: a Journal Entry moves it from the liability to Revenue.
+	await post('2026-01-31', [line('deferred-revenue', '10000'), line('sales', '-10000')], { memo: 'Support earned in January', contactId: customer })
+	assert.equal((await owner.call('get_profit_and_loss', january)).revenue, '40000')
+	const sheet = await owner.call('get_balance_sheet', { asOf: '2026-01-31' })
+	assert.equal(sheet.accounts.find(({ accountId }) => accountId === 'deferred-revenue').amount, '110000')
+	assert.equal(sheet.liabilities, '116000')
+
+	// A credit of the part that is not earned yet lowers the liability, not Revenue.
+	await owner.refused('credit_invoice', { invoiceId: issued.id, postingDate: '2026-02-01', idempotencyKey: key(), amount: '1000', revenueAccountId: 'interest-income', reason: 'x' },
+		/account of an Invoice Line/)
+	const credit = await owner.call('credit_invoice', {
+		invoiceId: issued.id, postingDate: '2026-02-01', idempotencyKey: key(), amount: '20000', taxAmount: '1000',
+		revenueAccountId: 'deferred-revenue', reason: 'Two months cancelled',
+	})
+	assert.equal(credit.invoice.balanceDue, '135000')
+	assert.equal((await owner.call('get_profit_and_loss', { from: '2026-02-01', to: '2026-02-28' })).revenue, '0')
+
+	// On the cash basis the payment counts each line in its own account: the liability stays a liability.
+	await owner.call('record_invoice_payment', { invoiceId: issued.id, postingDate: '2026-02-10', idempotencyKey: key(), amount: '135000', accountId: 'cash' })
+	const cashSheet = await owner.call('get_balance_sheet', { asOf: '2026-02-28', basis: 'cash' })
+	assert.equal(cashSheet.assets, BigInt(cashSheet.liabilities) + BigInt(cashSheet.equity) + '')
+	assert.equal(cashSheet.accounts.find(({ accountId }) => accountId === 'receivables').amount, '0')
+})

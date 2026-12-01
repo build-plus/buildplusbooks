@@ -187,7 +187,7 @@ export async function creditInvoice(db: D1Database, input: z.infer<typeof credit
 		const revenueAccounts = [...new Set(invoice.lines.map((line) => line.revenueAccountId))]
 		const revenueAccountId = input.revenueAccountId ?? (revenueAccounts.length === 1 ? revenueAccounts[0] : undefined)
 		if (!revenueAccountId || !revenueAccounts.includes(revenueAccountId)) {
-			throw new LedgerError('Choose the Revenue account of an Invoice Line for the credit')
+			throw new LedgerError('Choose the account of an Invoice Line for the credit: its Revenue account, or its Liability account for revenue that is not earned yet')
 		}
 		// The credits of an Invoice together stay within its subtotal and its tax.
 		const books = await currentBooks(db)

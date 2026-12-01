@@ -99,7 +99,8 @@ export const saveInvoiceSchema = z
 					quantity: quantity.default('1'),
 					unitPrice: minorAmount,
 					taxAmount: minorAmount.default('0'),
-					revenueAccountId: accountId,
+					revenueAccountId: accountId
+						.describe('The account that the line credits: a Revenue account, or a Liability account such as deferred revenue when the work is not done at the issue.'),
 					coding: coding.optional(),
 				}),
 			)
@@ -493,6 +494,25 @@ export function extendAmount(unitPrice: string, units: string) {
 	return (exact + divisor / 2n) / divisor
 }
 
+const invoiceLineAccountError =
+	'Each Invoice Line needs a Revenue account, or a Liability account for revenue that is not earned yet, such as deferred revenue. The payable, tax payable, and customer credit accounts of the Books are not line accounts'
+
+/**
+ * The accounts that an Invoice Line can credit: a Revenue account, or a
+ * Liability account that holds a contract liability until the revenue is
+ * earned. The control accounts of the Books are out, since other tools keep
+ * their balances. See docs/decisions/contract-liabilities.md.
+ */
+function invoiceLineAccounts(
+	books: { payableAccountId: string | null; taxPayableAccountId: string | null; customerCreditAccountId: string | null },
+	accounts: { id: string; classification: string }[],
+) {
+	const control = new Set([books.payableAccountId, books.taxPayableAccountId, books.customerCreditAccountId])
+	return new Set(accounts
+		.filter(({ id, classification }) => classification === 'revenue' || (classification === 'liability' && !control.has(id)))
+		.map(({ id }) => id))
+}
+
 export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 	const invoiceId = input.id ?? crypto.randomUUID()
 	const { books, accounts } = await getBooksConfig(db)
@@ -508,11 +528,7 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 	// A save names the revision it read, so the change record compares with that revision.
 	if (previous && previous.revision !== input.revision) staleDocument()
 
-	const revenueAccounts = new Set(
-		accounts
-			.filter((account) => account.classification === 'revenue')
-			.map((account) => account.id),
-	)
+	const revenueAccounts = invoiceLineAccounts(books, accounts)
 	const lineIds = new Set<string>()
 	let total = 0n
 	const savedLines: DraftInvoice['lines'] = []
@@ -521,9 +537,7 @@ export async function saveInvoice(db: D1Database, input: SaveInvoiceInput) {
 		if (lineIds.has(lineId))
 			throw new LedgerError('An Invoice Line ID cannot appear twice')
 		lineIds.add(lineId)
-		if (!revenueAccounts.has(line.revenueAccountId)) {
-			throw new LedgerError('Each Invoice Line needs a Revenue account')
-		}
+		if (!revenueAccounts.has(line.revenueAccountId)) throw new LedgerError(invoiceLineAccountError)
 		const amount = extendAmount(line.unitPrice, line.quantity)
 		total += amount + BigInt(line.taxAmount)
 		savedLines.push({
@@ -838,17 +852,9 @@ export async function issueInvoice(
 			409,
 		)
 	}
-	if (
-		invoice.lines.some(
-			(line) =>
-				!accounts.some(
-					(account) =>
-						account.id === line.revenueAccountId &&
-						account.classification === 'revenue',
-				),
-		)
-	) {
-		throw new LedgerError('Each Invoice Line needs a Revenue account')
+	const lineAccounts = invoiceLineAccounts(books, accounts)
+	if (invoice.lines.some((line) => !lineAccounts.has(line.revenueAccountId))) {
+		throw new LedgerError(invoiceLineAccountError)
 	}
 
 	const receivableAccountId = books.receivableAccountId

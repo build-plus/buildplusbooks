@@ -284,6 +284,13 @@ the tax. `approve_bill` posts the cost of each line and the payable. An issued
 Invoice and an approved Bill are fixed. A Bill line has one amount with no
 separate tax.
 
+An Invoice Line names the account that it credits. A Revenue account takes
+the line as revenue on the issue date. A Liability account, such as Deferred
+Revenue, holds a line that the customer is billed for before the work is
+done. A Journal Entry then moves each part to Revenue as it is earned: a
+debit to the Liability account and a credit to the Revenue account. See the
+[contract liabilities decision](./decisions/contract-liabilities.md).
+
 The balance due of a document is the sum of the receivable or payable lines
 that name it as their source. The Worker stores no payment state. Each of
 these posts one Journal Entry.
@@ -293,7 +300,7 @@ these posts one Journal Entry.
 | Payment, in full or in part | `record_invoice_payment`, `record_bill_payment`, or a bank CSV row with `invoiceId` or `billId` | Asset account against the receivable or the payable |
 | Overpayment of an Invoice | The same tools | The part above the balance due goes to the customer credit account and names the Contact |
 | Use of a customer credit | `apply_customer_credit` | Customer credit account against the receivable |
-| Credit for a discount, a return, or a price correction | `credit_invoice` | Revenue and tax against the receivable |
+| Credit for a discount, a return, or a price correction | `credit_invoice` | The account of an Invoice Line (Revenue, or the Liability account of deferred revenue) and tax against the receivable |
 | Bad debt | `write_off_invoice` | The allowance for credit losses (`allowanceAccountId`) or an Expense account (`expenseAccountId`) against the receivable |
 | Cancel a document with no payments | `void_invoice`, `void_bill` | The reversal of the first entry |
 

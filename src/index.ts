@@ -467,7 +467,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_contact', 'Read a Contact with each change to it and who made the change. The tax ID stays masked.', getContactSchema, async (args) => ({
 		...await getContact(db, args.contactId), changes: await changesOf(db, 'contact', args.contactId),
 	}))
-	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings.', saveInvoiceSchema, (args) => saveInvoice(db, args))
+	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings. Each line credits its revenueAccountId at the issue: a Revenue account when the goods or the work are delivered by the issue date, or a Liability account such as deferred revenue when the customer is billed first. Recognize deferred revenue with a Journal Entry as the work is done: a debit to the Liability account and a credit to Revenue.', saveInvoiceSchema, (args) => saveInvoice(db, args))
 	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, each payment, credit, and write-off, and each change to it and who made the change.', getInvoiceSchema, async (args) => ({
 		...await getInvoice(db, args.invoiceId), changes: await changesOf(db, 'invoice', args.invoiceId),
 	}))
@@ -475,7 +475,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
 	tool('bookkeeper', 'void_invoice', 'Void an issued Invoice with no payments. Posts the reversal of its issue entry on postingDate and sets the status to void.', voidInvoiceSchema, (args) => voidInvoice(db, args))
 	tool('bookkeeper', 'record_invoice_payment', 'Record money received for an Invoice in an Asset account. A lower amount is a partial payment. The part above the balance due becomes a customer credit.', recordInvoicePaymentSchema, (args) => recordInvoicePayment(db, args))
-	tool('bookkeeper', 'credit_invoice', 'Credit part or all of the balance due of an Invoice against its Revenue and tax, with a reason.', creditInvoiceSchema, (args) => creditInvoice(db, args))
+	tool('bookkeeper', 'credit_invoice', 'Credit part or all of the balance due of an Invoice against the account of one of its lines (Revenue, or the Liability account of deferred revenue) and its tax, with a reason.', creditInvoiceSchema, (args) => creditInvoice(db, args))
 	tool('bookkeeper', 'apply_customer_credit', 'Use the credit of a customer from an overpayment to lower the balance due of an Invoice.', applyCustomerCreditSchema, (args) => applyCustomerCredit(db, args))
 	tool('accountant', 'write_off_invoice', 'Write off part or all of the balance due of an Invoice, with a reason. Give allowanceAccountId for the allowance method: the write-off lowers the allowance for credit losses, an Asset account with a credit balance, and posts no expense. Give expenseAccountId for the direct method: an Expense account, such as bad debt, takes the loss. Use the method of the Books: the allowance method for GAAP statements when credit losses are material.', writeOffInvoiceSchema, (args) => writeOffInvoice(db, args))
 	tool('bookkeeper', 'save_bill', 'Save a draft supplier Bill. Each line names an Expense or Asset account.', saveBillSchema, (args) => saveBill(db, args))
