@@ -62,7 +62,7 @@ export async function sign(database, url, path, parts, expires) {
 test('A post keeps the statement CSV once, and a signed URL downloads it', { timeout: 120_000 }, async (t) => {
 	const { url, storage, owner, grant, database } = await books(t)
 	const viewer = await grant('viewer')
-	assert.deepEqual((await owner.call('get_books_config')).documents, { stored: true, retentionYears: 7 })
+	assert.deepEqual((await owner.call('get_books_config')).documents, { stored: true, retentionYears: 7, maxUploadBytes: 25 * 1024 * 1024 })
 
 	// A preview stores nothing.
 	const preview = await owner.call('import_bank_csv', { mode: 'preview', csv: statement, accountId: 'cash', mapping })
@@ -226,4 +226,236 @@ test('A backup with --documents copies each stored file by its hash and skips th
 	const second = backup()
 	assert.equal(second.status, 0, second.stdout + second.stderr)
 	assert.match(second.stdout, /0 copied, 1 already there/)
+})
+
+// --- Uploads -------------------------------------------------------------------
+
+/** Bytes that start as a file of the type does, with `fill` after them so each test file has its own hash. */
+function fileOf(type, size, fill = 1) {
+	const heads = {
+		'image/jpeg': [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46],
+		'image/png': [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+		'application/pdf': [...Buffer.from('%PDF-1.7\n')],
+		'image/webp': [...Buffer.from('RIFF\0\0\0\0WEBPVP8 ')],
+		'image/heic': [0, 0, 0, 0x18, ...Buffer.from('ftypheic')],
+	}
+	const bytes = Buffer.alloc(size, fill)
+	Buffer.from(heads[type]).copy(bytes)
+	return bytes
+}
+
+const ask = (bytes, more = {}) => ({
+	kind: 'receipt', fileName: 'receipt.jpg', contentType: 'image/jpeg', size: bytes.length, sha256: sha256(bytes), ...more,
+})
+const put = (uploadUrl, bytes) => fetch(uploadUrl, { method: 'PUT', body: bytes })
+
+test('An upload goes through a signed URL that takes one file of one size, type, and hash', { timeout: 180_000 }, async (t) => {
+	const { url, storage, owner, grant, post, database } = await books(t)
+	const [viewer, bookkeeper, other, accountant] = [await grant('viewer'), await grant('bookkeeper'), await grant('bookkeeper'), await grant('accountant')]
+	const receipt = fileOf('image/jpeg', 4096)
+
+	// create_upload refuses a type outside the list, a type of another kind, and a size above 25 MB.
+	await viewer.refused('create_upload', ask(receipt), /needs the role bookkeeper/)
+	await bookkeeper.refused('create_upload', ask(receipt, { contentType: 'text/html' }), /A document of the kind receipt is .*not text\/html/)
+	await bookkeeper.refused('create_upload', ask(receipt, { contentType: 'application/zip' }), /not application\/zip/)
+	await bookkeeper.refused('create_upload', ask(receipt, { kind: 'statement_pdf' }), /statement_pdf is application\/pdf/)
+	await bookkeeper.refused('create_upload', ask(receipt, { kind: 'export', contentType: 'application/zip' }), /kind/)
+	await bookkeeper.refused('create_upload', ask(receipt, { size: 25 * 1024 * 1024 + 1 }), /at most 26214400 bytes/)
+	await bookkeeper.refused('create_upload', ask(receipt, { sha256: 'abc' }), /SHA-256/)
+	await bookkeeper.refused('create_upload', ask(receipt, { link: { type: 'journal_entry', id: 'none' } }), /no Journal Entry/)
+	assert.deepEqual((await bookkeeper.call('list_uploads')).uploads, [])
+
+	// The upload: ask, send, and the response is the document.
+	const asked = await bookkeeper.call('create_upload', ask(receipt))
+	assert.deepEqual([asked.stored, asked.method, asked.headers], [false, 'PUT', { 'Content-Type': 'image/jpeg', 'Content-Length': '4096' }])
+	assert.ok(Date.parse(asked.expiresAt) - Date.now() <= 15 * 60_000 && Date.parse(asked.expiresAt) > Date.now() + 14 * 60_000)
+	assert.equal((await bookkeeper.call('get_upload', { uploadId: asked.uploadId })).status, 'waiting')
+	// Another bookkeeper does not read it, and an accountant does.
+	await other.refused('get_upload', { uploadId: asked.uploadId }, /another grant/)
+	assert.equal((await accountant.call('get_upload', { uploadId: asked.uploadId })).requestedBy.id, bookkeeper.id)
+	assert.equal((await other.call('list_uploads')).uploads.length, 0)
+	assert.equal((await accountant.call('list_uploads')).uploads.length, 1)
+
+	// A changed signature, and the signature of one upload on another, are refused before a byte is read.
+	const second = await bookkeeper.call('create_upload', ask(fileOf('image/jpeg', 4096, 2)))
+	const changed = new URL(asked.uploadUrl)
+	changed.searchParams.set('signature', '0'.repeat(64))
+	assert.equal((await put(changed, receipt)).status, 403)
+	const swapped = new URL(asked.uploadUrl)
+	swapped.pathname = '/documents/uploads/' + second.uploadId
+	assert.equal((await put(swapped, fileOf('image/jpeg', 4096, 2))).status, 403)
+	assert.equal((await fetch(asked.uploadUrl)).status, 405)
+	assert.equal((await bookkeeper.call('get_upload', { uploadId: second.uploadId })).status, 'waiting')
+	// A URL past its expiry is refused.
+	const past = Math.floor(Date.now() / 1000) - 1
+	const expired = await put(await sign(database, url, '/documents/uploads/' + asked.uploadId,
+		['upload', asked.uploadId, receipt.length, sha256(receipt), 'image/jpeg'], past), receipt)
+	assert.equal(expired.status, 403)
+	assert.match((await expired.json()).error, /expired/)
+
+	const sent = await put(asked.uploadUrl, receipt)
+	assert.equal(sent.status, 201)
+	const { document } = await sent.json()
+	assert.deepEqual(
+		[document.sha256, document.size, document.kind, document.contentType, document.fileName, document.storedBy.id, document.links],
+		[sha256(receipt), 4096, 'receipt', 'image/jpeg', 'receipt.jpg', bookkeeper.id, []],
+	)
+	const done = await bookkeeper.call('get_upload', { uploadId: asked.uploadId })
+	assert.deepEqual([done.status, done.bytesReceived, done.documentId, done.failure], ['stored', 4096, document.id, null])
+	// The URL takes one upload.
+	const again = await put(asked.uploadUrl, receipt)
+	assert.equal(again.status, 409)
+	assert.match((await again.json()).error, /was used/)
+	// The file downloads as it was sent.
+	const read = await viewer.call('get_document', { documentId: document.id })
+	assert.ok(Buffer.from(await (await fetch(read.download.downloadUrl)).arrayBuffer()).equals(receipt))
+
+	// A hash that the Books hold gives the document and no URL, and adds the link.
+	const entry = await post('2026-03-05', [line('supplies', '4200'), line('cash', '-4200')], { memo: 'Paper' })
+	const held = await other.call('create_upload', ask(receipt, { fileName: 'copy.jpg', link: { type: 'journal_entry', id: entry.id } }))
+	assert.deepEqual([held.stored, held.uploadUrl, held.document.id, held.document.fileName], [true, undefined, document.id, 'receipt.jpg'])
+	assert.deepEqual(held.document.links.map(({ type, id, label, linkedBy }) => [type, id, label, linkedBy]),
+		[['journal_entry', entry.id, 'Entry ' + entry.sequence, 'Test bookkeeper']])
+
+	// Each failure stores no document and shows its reason in get_upload.
+	const failed = async (meta, body, status, reason) => {
+		const upload = await bookkeeper.call('create_upload', meta)
+		const response = await put(upload.uploadUrl, body)
+		assert.equal(response.status, status)
+		assert.match((await response.json()).error, reason)
+		const state = await bookkeeper.call('get_upload', { uploadId: upload.uploadId })
+		assert.deepEqual([state.status, state.documentId], ['failed', null])
+		assert.match(state.failure, reason)
+		// A failed URL takes no second upload.
+		assert.equal((await put(upload.uploadUrl, body)).status, 409)
+	}
+	const wrong = fileOf('image/jpeg', 5000, 3)
+	await failed(ask(wrong), fileOf('image/jpeg', 5000, 4), 400, /Wrong hash/)
+	await failed(ask(wrong), wrong.subarray(0, 4999), 400, /Wrong size/)
+	await failed(ask(wrong), Buffer.concat([wrong, Buffer.from([0])]), 400, /Wrong size/)
+	const pdf = fileOf('application/pdf', 5000, 5)
+	await failed(ask(pdf), pdf, 415, /Wrong type/)
+	const binary = fileOf('image/png', 5000, 0)
+	await failed(ask(binary, { kind: 'statement_csv', contentType: 'text/csv', fileName: 'statement.csv' }), binary, 415, /Wrong type/)
+	const { documents } = await owner.call('list_documents')
+	assert.deepEqual(documents.map(({ id }) => id), [document.id])
+	// Only the one stored file is in the bucket.
+	assert.equal((await bucketFiles(storage)).length, 1)
+
+	// Each type of the list is taken.
+	for (const [type, kind] of [['image/png', 'receipt'], ['image/webp', 'receipt'], ['image/heic', 'receipt'], ['application/pdf', 'statement_pdf'], ['application/pdf', 'source']]) {
+		const bytes = fileOf(type, 2000, kind.length)
+		const upload = await bookkeeper.call('create_upload', ask(bytes, { kind, contentType: type, fileName: 'file' }))
+		assert.equal((await put(upload.uploadUrl, bytes)).status, 201, type)
+	}
+	// An upload that got no byte in its time is expired at the next read.
+	await database((db) => db.prepare("UPDATE uploads SET expires_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(second.uploadId))
+	assert.equal((await bookkeeper.call('get_upload', { uploadId: second.uploadId })).status, 'expired')
+})
+
+test('A slow upload shows the bytes that have come, and a receipt waits until it is linked', { timeout: 180_000 }, async (t) => {
+	const { request } = await import('node:http')
+	const { owner, post, database } = await books(t)
+	const size = 10 * 1024 * 1024
+	const receipt = fileOf('image/jpeg', size, 7)
+	const asked = await owner.call('create_upload', ask(receipt, { fileName: 'dinner.jpg' }))
+	const response = new Promise((resolve, reject) => {
+		const upload = request(asked.uploadUrl, { method: 'PUT', headers: { 'Content-Type': 'image/jpeg', 'Content-Length': size } }, (incoming) => {
+			let body = ''
+			incoming.on('data', (chunk) => { body += chunk })
+			incoming.on('end', () => resolve({ status: incoming.statusCode, body: JSON.parse(body) }))
+		})
+		upload.on('error', reject)
+		// The first 6 MB, then a wait, then the rest.
+		upload.write(receipt.subarray(0, 6 * 1024 * 1024), async () => {
+			try {
+				let state
+				for (let attempt = 0; attempt < 100; attempt++) {
+					state = await owner.call('get_upload', { uploadId: asked.uploadId })
+					if (state.status === 'receiving' && state.bytesReceived > 0) break
+					await new Promise((wait) => setTimeout(wait, 100))
+				}
+				assert.equal(state.status, 'receiving')
+				assert.ok(state.bytesReceived >= 4 * 1024 * 1024 && state.bytesReceived <= 6 * 1024 * 1024, 'bytesReceived was ' + state.bytesReceived)
+				assert.equal(state.documentId, null)
+				upload.end(receipt.subarray(6 * 1024 * 1024))
+			} catch (error) {
+				upload.destroy()
+				reject(error)
+			}
+		})
+	})
+	const { status, body } = await response
+	assert.equal(status, 201)
+	const stored = await owner.call('get_upload', { uploadId: asked.uploadId })
+	assert.deepEqual([stored.status, stored.bytesReceived, stored.documentId], ['stored', size, body.document.id])
+
+	// The receipt has no link: it is in the inbox.
+	const inbox = async () => (await owner.call('list_documents', { unlinked: true })).documents.map(({ id }) => id)
+	assert.deepEqual(await inbox(), [body.document.id])
+	const entry = await post('2026-03-07', [line('supplies', '8800'), line('cash', '-8800')], { memo: 'Dinner with a client' })
+	await owner.refused('link_document', { documentId: body.document.id, link: { type: 'bill', id: 'none' } }, /no Bill/)
+	await owner.refused('link_document', { documentId: 'doc_none', link: { type: 'journal_entry', id: entry.id } }, /does not exist/)
+	const linked = await owner.call('link_document', { documentId: body.document.id, link: { type: 'journal_entry', id: entry.id } })
+	assert.deepEqual(linked.links.map(({ type, id }) => [type, id]), [['journal_entry', entry.id]])
+	// The same link again changes nothing.
+	assert.equal((await owner.call('link_document', { documentId: body.document.id, link: { type: 'journal_entry', id: entry.id } })).links.length, 1)
+	assert.deepEqual(await inbox(), [])
+	assert.deepEqual((await owner.call('list_documents', { unlinked: false })).documents.map(({ id }) => id), [body.document.id])
+	const read = await owner.call('get_journal_entry', { entryId: entry.id })
+	assert.deepEqual(read.documents.map(({ id, kind, fileName }) => [id, kind, fileName]), [[body.document.id, 'receipt', 'dinner.jpg']])
+	// A dropped connection may leave an upload in `receiving`. A read past its time marks it failed.
+	const dropped = await owner.call('create_upload', ask(fileOf('image/jpeg', 3000, 9)))
+	await database((db) => db.prepare(`
+		UPDATE uploads SET status = 'receiving', expires_at = '2026-01-01T00:00:00.000Z', updated_at = '2026-01-01T00:00:00.000Z' WHERE id = ?
+	`).run(dropped.uploadId))
+	const state = await owner.call('get_upload', { uploadId: dropped.uploadId })
+	assert.equal(state.status, 'failed')
+	assert.match(state.failure, /connection ended/)
+})
+
+test('The CLI uploads a file, and keeps a statement that went in parts as one whole file', { timeout: 180_000 }, async (t) => {
+	const { spawnSync } = await import('node:child_process')
+	const { writeFile } = await import('node:fs/promises')
+	const { join } = await import('node:path')
+	const { url, storage, owner, post } = await books(t)
+	const env = { ...process.env, LEDGER_URL: url, LEDGER_AGENT_TOKEN: agentToken }
+	const cli = (script, ...args) => {
+		const result = spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8' })
+		assert.equal(result.status, 0, result.stdout + result.stderr)
+		return JSON.parse(result.stdout)
+	}
+	const entry = await post('2026-03-05', [line('supplies', '4200'), line('cash', '-4200')], { memo: 'Paper' })
+	const receiptPath = join(storage, 'paper.pdf')
+	const receipt = fileOf('application/pdf', 3000, 6)
+	await writeFile(receiptPath, receipt)
+	const document = cli('scripts/upload-document.mjs', receiptPath, '--kind', 'receipt', '--link', 'journal_entry:' + entry.id)
+	assert.deepEqual([document.sha256, document.fileName, document.contentType, document.links.map(({ id }) => id)],
+		[sha256(receipt), 'paper.pdf', 'application/pdf', [entry.id]])
+	// The same file again is not sent again.
+	assert.equal(cli('scripts/upload-document.mjs', receiptPath, '--kind', 'receipt').id, document.id)
+
+	// A statement of 1,200 rows goes in two parts. The Worker keeps the part that posts, and the CLI keeps the whole file.
+	const rows = Array.from({ length: 1200 }, (_, index) =>
+		`2026-03-${String(index % 28 + 1).padStart(2, '0')},Card sale ${index + 1},${index + 1}.00`)
+	const whole = 'Date,Description,Amount\n' + rows.join('\n') + '\n'
+	const csvPath = join(storage, 'march.csv')
+	const optionsPath = join(storage, 'options.json')
+	await writeFile(csvPath, whole)
+	await writeFile(optionsPath, JSON.stringify({ accountId: 'cash', mapping, rows: [{ rowNumber: 2, offsetAccountId: 'sales' }, { rowNumber: 1201, offsetAccountId: 'sales' }] }))
+	const imported = cli('scripts/import-bank.mjs', csvPath, optionsPath)
+	assert.equal(imported.chunks.length, 2)
+	assert.deepEqual(imported.rows.map(({ status }) => status), ['posted', 'posted'])
+	assert.equal(imported.document.sha256, sha256(whole))
+	const stored = await owner.call('get_document', { documentId: imported.document.id })
+	assert.deepEqual([stored.kind, stored.fileName, stored.size], ['statement_csv', 'march.csv', Buffer.byteLength(whole)])
+	assert.deepEqual(stored.links.map(({ type, id }) => [type, id]), imported.chunks.map(({ fingerprint }) => ['statement_file', fingerprint]))
+	// Each part is a document of its own, and the fingerprint of a part finds both.
+	const ofPart = await owner.call('list_documents', { entityType: 'statement_file', entityId: imported.chunks[0].fingerprint })
+	assert.deepEqual(ofPart.documents.map(({ sha256: hash }) => hash).sort(), [imported.chunks[0].fingerprint, sha256(whole)].sort())
+	const row = await owner.call('get_journal_entry', { entryId: imported.rows[0].journalEntryId })
+	assert.equal(row.documents.length, 2)
+	// A statement row takes a link by its sourceKey.
+	const linked = await owner.call('link_document', { documentId: document.id, link: { type: 'statement_row', id: row.statementRows[0].sourceKey } })
+	assert.match(linked.links.at(-1).label, /^2026-03-01 Card sale 1$/)
 })

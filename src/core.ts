@@ -976,14 +976,14 @@ export async function getJournalEntry(db: D1Database, id: string) {
   const { results: statementRows } = await db.prepare(`
     SELECT row.bank_date AS bankDate, row.account_id AS accountId,
       account.name AS accountName, row.amount, row.description,
-      row.row_number AS rowNumber, row.file_fingerprint AS fileFingerprint,
+      row.row_number AS rowNumber, row.file_fingerprint AS fileFingerprint, row.source_key AS sourceKey,
       row.journal_line_id AS journalLineId, grant.name AS linkedBy
     FROM bank_import_rows AS row JOIN accounts AS account ON account.id = row.account_id
     JOIN access_grants AS grant ON grant.id = row.linked_by
     WHERE row.journal_entry_id = ? ORDER BY row.bank_date, row.source_key
   `).bind(id).all<{
     bankDate: string; accountId: string; accountName: string; amount: string; description: string;
-    rowNumber: number; fileFingerprint: string; journalLineId: string; linkedBy: string;
+    rowNumber: number; fileFingerprint: string; sourceKey: string; journalLineId: string; linkedBy: string;
   }>();
 
   const { results: codingChanges } = await db.prepare(`

@@ -119,6 +119,8 @@ export type EntryDetail = {
 		amount: string
 		rowNumber: number
 		fileFingerprint: string
+		/** The key of the row, which a document links to. */
+		sourceKey: string
 		journalLineId: string
 		linkedBy: string
 	}[]

@@ -5,6 +5,7 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -107,12 +108,24 @@ export async function databaseFile(storage) {
 	return join(directory, files[0])
 }
 
-/** The files of the local R2 bucket of the Worker: one for each object. */
+/**
+ * The keys of the objects in the local R2 bucket of the Worker. The local
+ * runtime keeps them in a SQLite file. A blob file is no object: a put that
+ * failed its checksum leaves one behind.
+ */
 export async function bucketFiles(storage) {
-	const root = join(storage, 'v3', 'r2')
-	if (!existsSync(root)) return []
-	const files = await readdir(root, { recursive: true, withFileTypes: true })
-	return files.filter((file) => file.isFile() && file.parentPath.endsWith('blobs')).map((file) => join(file.parentPath, file.name))
+	const directory = join(storage, 'v3', 'r2', 'miniflare-R2BucketObject')
+	if (!existsSync(directory)) return []
+	const keys = []
+	for (const name of (await readdir(directory)).filter((name) => name.endsWith('.sqlite') && name !== 'metadata.sqlite')) {
+		const db = new DatabaseSync(join(directory, name), { timeout: 5000 })
+		try {
+			keys.push(...db.prepare('SELECT key FROM _mf_objects ORDER BY key').all().map(({ key }) => key))
+		} finally {
+			db.close()
+		}
+	}
+	return keys
 }
 
 /** An MCP client with the token of one person or agent. `call` fails on a tool error. */

@@ -406,3 +406,52 @@ export async function serveDownload(request: Request, url: URL, db: D1Database, 
 	object.body.pipeTo(body.writable).catch(() => {})
 	return new Response(body.readable, { status, headers })
 }
+
+// --- Links -------------------------------------------------------------------------
+
+/** The records that a person or an agent links a document to. An export gets its link from the Worker. */
+export const recordLinkTypes = ['statement_file', 'statement_balance', 'statement_row', 'reconciliation', 'journal_entry', 'invoice', 'bill'] as const
+
+export const recordLinkSchema = z.strictObject({
+	type: z.enum(recordLinkTypes).describe('journal_entry, invoice, bill, reconciliation: the ID of the record. statement_balance: the id of a record_statement_balance result. statement_row: the sourceKey of a statement row, from statementRows of get_journal_entry. statement_file: the fingerprint of an imported statement file.'),
+	id: identifier,
+})
+
+const linkLookups: Record<Exclude<(typeof recordLinkTypes)[number], 'statement_file'>, [sql: string, name: string]> = {
+	journal_entry: ['SELECT id FROM journal_entries WHERE id = ?1 AND posted = 1', 'Journal Entry'],
+	invoice: ['SELECT id FROM invoices WHERE id = ?1', 'Invoice'],
+	bill: ['SELECT id FROM bills WHERE id = ?1', 'Bill'],
+	reconciliation: ['SELECT id FROM bank_reconciliations WHERE id = ?1', 'reconciliation'],
+	statement_balance: ["SELECT CAST(id AS TEXT) AS id FROM bank_statement_balances WHERE ?1 NOT GLOB '*[^0-9]*' AND id = CAST(?1 AS INTEGER)", 'statement balance'],
+	statement_row: ['SELECT source_key AS id FROM bank_import_rows WHERE source_key = ?1', 'statement row'],
+}
+
+/** The link to a record that exists, or an error. A statement file is known by its fingerprint, before or after its import. */
+export async function resolveLink(db: D1Database, link: z.infer<typeof recordLinkSchema>): Promise<LinkRef> {
+	if (link.type === 'statement_file') {
+		if (!/^[0-9a-f]{64}$/.test(link.id)) throw new LedgerError('The fingerprint of a statement file is 64 hex characters.')
+		return link
+	}
+	const [sql, name] = linkLookups[link.type]
+	const row = await db.prepare(sql).bind(link.id).first<{ id: string }>()
+	if (!row) throw new LedgerError(`The Books have no ${name} with the ID ${link.id}.`, 404)
+	return { type: link.type, id: row.id }
+}
+
+/** The statement that links a document to a record as the current actor. A link that exists stays. */
+export function linkStatement(db: D1Database, documentId: string, link: LinkRef) {
+	return db.prepare(`
+		INSERT INTO document_links (document_id, entity_type, entity_id, linked_at, linked_by)
+		VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+	`).bind(documentId, link.type, link.id, new Date().toISOString(), currentActor().id)
+}
+
+export const linkDocumentSchema = z.strictObject({ documentId: identifier, link: recordLinkSchema })
+
+/** Links a document to a record that it supports. A link is permanent, and a document can have many. */
+export async function linkDocument(db: D1Database, bucket: R2Bucket | undefined, input: z.infer<typeof linkDocumentSchema>) {
+	requireBucket(bucket)
+	const document = await readDocumentById(db, input.documentId)
+	await linkStatement(db, document.id, await resolveLink(db, input.link)).run()
+	return readDocumentById(db, document.id)
+}

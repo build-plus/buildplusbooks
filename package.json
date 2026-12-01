@@ -38,6 +38,7 @@
     "import:bank": "node scripts/import-bank.mjs",
     "reconcile": "node scripts/reconcile-bank.mjs",
     "backup": "node scripts/backup-book.mjs",
+    "upload": "node scripts/upload-document.mjs",
     "export": "node scripts/export-books.mjs",
     "docs:scenarios": "node --input-type=module -e \"process.env.UPDATE_SCENARIOS='1'; await import('./test/ledger.test.mjs')\""
   },

@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { MAX_POST_ROWS, splitStatementCsv, statementFingerprint } from './statement-file.mjs'
+import { uploadDocument } from './upload.mjs'
 
 async function run() {
 	const [csvPath, optionsPath] = process.argv.slice(2)
@@ -73,6 +75,20 @@ async function run() {
 			: options.reviewOnly ? rows.filter((row) => !['ready', 'already_posted'].includes(row.status)) : rows
 		const file = !split ? { fingerprint } : {
 			chunks: await Promise.all(parts.map(async ({ csv: text, firstRow, lastRow }) => ({ fingerprint: await statementFingerprint(text), firstRow, lastRow }))),
+		}
+		// The Books keep the text of each part that posts. A file that went in parts is also kept whole, as it
+		// came from the bank, with a link to the fingerprint of each part.
+		if (split && !isPreview && rows.some((row) => !['needs_review', 'already_posted'].includes(row.status))) {
+			try {
+				const document = await uploadDocument(client, {
+					bytes: Buffer.from(csv, 'utf8'), kind: 'statement_csv', fileName: basename(csvPath), contentType: 'text/csv',
+					links: file.chunks.map((chunk) => ({ type: 'statement_file', id: chunk.fingerprint })),
+				})
+				file.document = { id: document.id, sha256: document.sha256 }
+			} catch (error) {
+				// The rows are posted. Books with no bucket keep no file, and a file above 25 MB is not kept whole.
+				file.documentNotStored = error.message
+			}
 		}
 		process.stdout.write(JSON.stringify({
 			currency, ...file, counts, rows: visible, ...(scenarioRuns.size ? { scenarioRuns: [...scenarioRuns.values()] } : {}),

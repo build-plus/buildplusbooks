@@ -149,12 +149,15 @@ import {
 	entryRefs,
 	getDocument,
 	getDocumentSchema,
+	linkDocument,
+	linkDocumentSchema,
 	listDocuments,
 	listDocumentsSchema,
 	requireBucket,
 	retention,
 	serveDownload,
 } from './storage'
+import { createUpload, createUploadSchema, getUpload, getUploadSchema, listUploads, maxUploadBytes, receiveUpload } from './uploads'
 import { type ExportSink, StreamSink, ZipWriter } from './zip'
 import { RELEASES, VERSION } from './version'
 import { renderLogin } from './views'
@@ -456,7 +459,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		taxIds: await taxIdStatus(db, taxKeys),
 		// Whether this Worker has a bucket for documents, and how long a document stored today is kept.
 		documents: bucket
-			? { stored: true, retentionYears: (await retention(db)).years }
+			? { stored: true, retentionYears: (await retention(db)).years, maxUploadBytes }
 			: { stored: false },
 		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
@@ -474,7 +477,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('accountant', 'review_journal_entries', 'Record your review of posted Journal Entries: you checked the accounts, the amounts, the dates, and the support of each one. A review is permanent. The grant that posted an entry does not review it. With the dualControl setting of the Books, a close checks that each manual entry of the period has a review: get_close_status with periodEnd lists the entries that wait in the manual_entries_reviewed check.', reviewJournalEntriesSchema, (args) => reviewJournalEntries(db, args))
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
-	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it. reversedByEntryId names its reversal, and reclassedBy lists the entries with the source reclass that move its amounts to another account. documents lists the stored files that support the entry, its statement rows, and their statement files: read one with get_document.', getJournalEntrySchema, async (args) => ({
+	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it. reversedByEntryId names its reversal, and reclassedBy lists the entries with the source reclass that move its amounts to another account. Each statement row has its sourceKey. documents lists the stored files that support the entry, its statement rows, and their statement files: read one with get_document.', getJournalEntrySchema, async (args) => ({
 		...await getJournalEntry(db, args.entryId), documents: await documentsFor(db, await entryRefs(db, args.entryId)),
 	}))
 	tool('viewer', 'get_profit_and_loss', 'Read the P&L for an inclusive date range, on the accrual basis (the default) or with basis cash. The plain report and each period of compareWith also give the steps from the section of each account: operatingRevenue, costOfSales, grossProfit, operatingExpenses, operatingIncome, otherIncome, otherExpenses. Pass the reportBasis of get_books_config unless the user asks for the other basis. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. With groupBy dimension or compareWith, each account lists its column amounts in amounts, in the order of columns. With groupBy contact, each row in contacts lists the accounts of that Contact. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines. A cash-basis report has no ledgerFilter.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
@@ -586,6 +589,10 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		return listDocuments(db, args)
 	})
 	tool('viewer', 'get_document', 'Read one document with its links and a signed downloadUrl. The URL downloads the file with no token for 5 minutes, and each call gives a new one: fetch it with curl or the command in the result. Do not write a download URL into a note, a memo, or a record. A purged document has its record and its hash, and no URL.', getDocumentSchema, (args) => getDocument(db, bucket, url.origin, args.documentId))
+	tool('bookkeeper', 'create_upload', 'Ask to upload a file that the Books keep: a receipt (a photo or a PDF), the PDF of a statement, a whole statement CSV, or a source file such as the Bill of a supplier. Give the kind, the file name, the content type, the size in bytes, and the SHA-256 of the file, and optionally the record it supports in link. The result has uploadUrl: send the bytes there with PUT, for example with the curl command in the result. The file does not pass through a tool call. The URL takes that one file once in the next 15 minutes, with no token, and its response is the document. When the Books already hold a file with the hash, the result is that document and no URL. A file is at most 25 MB. Do not write an upload URL into a note or a record.', createUploadSchema, (args) => createUpload(db, bucket, url.origin, args))
+	tool('bookkeeper', 'get_upload', 'Read how far an upload has come: waiting (no byte has come), receiving with bytesReceived, stored with documentId, failed with the reason in failure (wrong hash, wrong type, wrong size, or the connection ended), or expired. After failed or expired, ask for a new URL with create_upload. You read the uploads of your own grant, and an accountant reads each one.', getUploadSchema, (args) => getUpload(db, bucket, args.uploadId))
+	tool('bookkeeper', 'list_uploads', 'List the uploads of the last day with their status, latest first: those of your own grant, or each one for an accountant.', none, () => listUploads(db, bucket, hasRole(actor, 'accountant')))
+	tool('bookkeeper', 'link_document', 'Link a stored document to a record that it supports: a Journal Entry, an Invoice, a Bill, a statement row, a statement balance, a reconciliation, or the fingerprint of a statement file. A document can support many records, and a link is permanent. Use it to match a receipt from list_documents with unlinked true to its entry or to the statement row of its card charge.', linkDocumentSchema, (args) => linkDocument(db, bucket, args))
 	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
 	tool('owner', 'grant_access', 'Grant a role to a person or an agent. The result shows the token of the grant once.', grantAccessSchema, (args) => grantAccess(db, args))
 	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records.', revokeAccessSchema, (args) => revokeAccess(db, args))
@@ -730,6 +737,11 @@ async function serveDocuments(request: Request, url: URL, env: Env) {
 	if (download) {
 		if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)
 		return serveDownload(request, url, env.DB, env.DOCUMENTS, download[1]!)
+	}
+	const upload = url.pathname.match(/^\/documents\/uploads\/(upl_[0-9a-f]+)$/)
+	if (upload) {
+		if (request.method !== 'PUT') return jsonError('Send the file with PUT.', 405, { Allow: 'PUT' })
+		return receiveUpload(request, url, env.DB, env.DOCUMENTS, upload[1]!)
 	}
 	return jsonError('Not found.', 404)
 }
