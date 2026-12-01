@@ -29,7 +29,8 @@ import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv
  *
  * The first reconciliation of an account starts from the opening balance of
  * its statement: lines before that date with no statement row are part of the
- * opening. With no opening balance it starts from the first entry.
+ * opening. With no opening balance it starts from the reconcileFrom day and
+ * opening balance of the account, and with neither from the first entry.
  *
  * A completed reconciliation is permanent. See
  * migrations/0003_bank_reconciliation.sql and migrations/0004_statement_row_order.sql.
@@ -134,14 +135,17 @@ export const staleThrough = (alias: string, day: string) => `(
  * after the reconciliation. So a statement from January 15 to February 14
  * covers the January close, and a statement that starts in June does not
  * cover March. A first reconciliation with no opening balance starts at the
- * first entry.
+ * first entry. A period that ends before the reconcileFrom day of an account
+ * needs no reconciliation of it.
  */
 export const unreconciledAccounts = (day: string) => `
 	SELECT json_group_array(json_object('accountId', account.id, 'balance', CAST((
 		SELECT COALESCE(SUM(line.amount), 0) FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
 		WHERE entry.posted = 1 AND line.account_id = account.id AND entry.posting_date <= ${day}
 	) AS TEXT)))
-	FROM (SELECT id FROM accounts WHERE reconcile = 1 ORDER BY id) AS account
+	FROM (
+		SELECT id FROM accounts WHERE reconcile = 1 AND (reconcile_from IS NULL OR reconcile_from <= ${day}) ORDER BY id
+	) AS account
 	WHERE NOT EXISTS (
 		SELECT 1 FROM bank_reconciliations AS done
 		WHERE done.account_id = account.id AND done.reopened_at IS NULL AND done.through_date >= ${day}
@@ -159,7 +163,14 @@ const versionSql = `
 		|| '/' || (SELECT COUNT(*) || ':' || COUNT(reopened_at) FROM bank_reconciliations) AS version
 `
 
-type Account = { id: string; name: string; classification: string; reconcile: number }
+type Account = {
+	id: string
+	name: string
+	classification: string
+	reconcile: number
+	reconcileFrom: string | null
+	reconcileOpeningBalance: string | null
+}
 
 type StatementRow = {
 	id: number
@@ -250,7 +261,11 @@ function addDays(day: string, days: number) {
 const dayGap = (left: string, right: string) => Math.abs(Date.parse(left) - Date.parse(right)) / 86_400_000
 
 async function readAccount(db: D1Database, accountId: string) {
-	const account = await db.prepare('SELECT id, name, classification, reconcile FROM accounts WHERE id = ?')
+	const account = await db.prepare(`
+		SELECT id, name, classification, reconcile, reconcile_from AS reconcileFrom,
+			CAST(reconcile_opening_balance AS TEXT) AS reconcileOpeningBalance
+		FROM accounts WHERE id = ?
+	`)
 		.bind(accountId).first<Account>()
 	if (!account) throw new LedgerError('The Ledger Account does not exist.', 404)
 	if (!['asset', 'liability'].includes(account.classification)) {
@@ -514,14 +529,23 @@ async function reviewOnce(
 		previous = null
 	}
 
-	let start: { from: 'previous_reconciliation' | 'statement_opening' | 'none'; periodStart: string | null; openingBalance: string | null }
+	let start: {
+		from: 'previous_reconciliation' | 'statement_opening' | 'account_start' | 'none'
+		periodStart: string | null
+		openingBalance: string | null
+	}
 	if (previous) start = { from: 'previous_reconciliation', periodStart: addDays(previous.through, 1), openingBalance: previous.statementBalance }
 	else if (statement?.periodStart) start = { from: 'statement_opening', periodStart: statement.periodStart, openingBalance: statement.openingBalance }
-	else start = { from: 'none', periodStart: null, openingBalance: null }
-	if (options.outstandingAtStart && start.from !== 'statement_opening') {
+	else if (account.reconcileFrom) {
+		start = { from: 'account_start', periodStart: account.reconcileFrom, openingBalance: account.reconcileOpeningBalance ?? '0' }
+	} else start = { from: 'none', periodStart: null, openingBalance: null }
+	if (start.from !== 'previous_reconciliation' && account.reconcileFrom && through < account.reconcileFrom) {
+		throw new LedgerError(`${account.name} is reconciled from ${account.reconcileFrom}. Reconcile it through that day or a later one.`)
+	}
+	if (options.outstandingAtStart && start.from !== 'statement_opening' && start.from !== 'account_start') {
 		throw new LedgerError(start.from === 'previous_reconciliation'
 			? `${account.name} is reconciled through ${previous?.through}, and its outstanding lines carry over. outstandingAtStart is for the first reconciliation of an account.`
-			: 'outstandingAtStart needs a statement with its periodStart and openingBalance.')
+			: 'outstandingAtStart needs a statement with its periodStart and openingBalance, or a reconcileFrom day on the account.')
 	}
 
 	// ?1 account, ?2 through, ?3 start, ?4 the last day of the previous reconciliation, ?5 its last entry number,
@@ -787,7 +811,7 @@ async function reviewOnce(
 			message: preview
 				? `After the rows of the statement file that are not imported, ${show(missing)} of the statement is unexplained. Rows that add to ${show(-missing)} are imported twice, or the file does not cover the whole statement from ${start.periodStart ?? 'the first entry'} through ${through}.`
 				: start.from === 'none'
-				? `The imported statement rows through ${through} add to ${show(totals.rowsInPeriod)}, and the statement balance is ${show(statementBalance ?? 0n)}. Rows that add to ${show(missing)} are missing from the import. If the import starts after the account opened, record the statement with its periodStart and openingBalance.`
+				? `The imported statement rows through ${through} add to ${show(totals.rowsInPeriod)}, and the statement balance is ${show(statementBalance ?? 0n)}. Rows that add to ${show(missing)} are missing from the import. If the import starts after the account opened, record the statement with its periodStart and openingBalance, or set reconcileFrom and reconcileOpeningBalance on the account.`
 				: `The statement moves by ${show((statementBalance ?? 0n) - BigInt(start.openingBalance ?? '0'))} from ${start.periodStart} through ${through}, and the statement rows explain all but ${show(missing)}. Statement rows that add to ${show(missing)} are missing from the import, or rows that add to ${show(-missing)} are imported twice. Preview the statement file with import_bank_csv: a row that is not already_posted is not imported.`,
 			amount: missing.toString(),
 		})
@@ -919,7 +943,10 @@ async function reviewOnce(
 	}
 
 	return {
-		account: { id: account.id, name: account.name, classification: account.classification, reconcile: Boolean(account.reconcile) },
+		account: {
+			id: account.id, name: account.name, classification: account.classification, reconcile: Boolean(account.reconcile),
+			...account.reconcileFrom && { reconcileFrom: account.reconcileFrom, reconcileOpeningBalance: account.reconcileOpeningBalance },
+		},
 		through,
 		status: exceptions.length ? 'not_reconciled' as const : 'reconciled' as const,
 		statementBalance: statementBalance?.toString() ?? null,
@@ -1013,16 +1040,18 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 			) SELECT ?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), CAST(?6 AS INTEGER), ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
 			WHERE (
 				SELECT id FROM bank_reconciliations WHERE account_id = ?2 AND reopened_at IS NULL ORDER BY through_date DESC LIMIT 1
-			) IS ?17
+			) IS ?17 AND EXISTS (
+				SELECT 1 FROM accounts WHERE id = ?2 AND reconcile_from IS ?18 AND reconcile_opening_balance IS CAST(?19 AS INTEGER)
+			)
 		`).bind(
 			id, input.accountId, input.through, statement.id, statement.closingBalance, report.ledgerBalance,
 			journal.lineCount, journal.rowCount, journal.lastSequence, journal.lastRowId, journal.lastDuplicateId,
 			JSON.stringify(report.outstandingJournalLines.map(({ journalLineId }) => journalLineId)),
 			JSON.stringify({ ...result, status: 'reconciled' }), input.note ?? null, new Date().toISOString(), currentActor().id,
-			journal.latestId,
+			journal.latestId, report.account.reconcileFrom ?? null, report.account.reconcileOpeningBalance ?? null,
 		).run()
 		if (!inserted.meta.changes) {
-			throw new LedgerError('A reconciliation of this account was reopened or completed during this one. Run it again.', 409)
+			throw new LedgerError('A reconciliation of this account was reopened or completed, or its reconcileFrom changed, during this one. Run it again.', 409)
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
@@ -1089,7 +1118,8 @@ export async function listReconciliations(db: D1Database, input: z.infer<typeof 
 	const accountId = input.accountId ?? null
 	const [accounts, reconciliations, statements] = await db.batch([
 		db.prepare(`
-			SELECT account.id AS accountId, account.name, account.reconcile, latest.through_date AS reconciledThrough,
+			SELECT account.id AS accountId, account.name, account.reconcile, account.reconcile_from AS reconcileFrom,
+				latest.through_date AS reconciledThrough,
 				CASE WHEN latest.id IS NULL THEN 0 ELSE ${staleThrough('latest', 'latest.through_date')} END AS stale
 			FROM accounts AS account
 			LEFT JOIN bank_reconciliations AS latest ON latest.id = (
@@ -1106,10 +1136,12 @@ export async function listReconciliations(db: D1Database, input: z.infer<typeof 
 			WHERE ?1 IS NULL OR balance.account_id = ?1 ORDER BY balance.id DESC LIMIT 100
 		`).bind(accountId),
 	])
-	type AccountRow = { accountId: string; name: string; reconcile: number; reconciledThrough: string | null; stale: number }
+	type AccountRow = {
+		accountId: string; name: string; reconcile: number; reconcileFrom: string | null; reconciledThrough: string | null; stale: number
+	}
 	return {
-		accounts: (accounts.results as AccountRow[]).map(({ reconcile, stale, ...account }) => ({
-			...account, reconcile: Boolean(reconcile), stale: Boolean(stale),
+		accounts: (accounts.results as AccountRow[]).map(({ reconcile, reconcileFrom, stale, ...account }) => ({
+			...account, reconcile: Boolean(reconcile), ...reconcileFrom && { reconcileFrom }, stale: Boolean(stale),
 		})),
 		reconciliations: (reconciliations.results as ReconciliationRow[]).map(readReconciliation).map(({ result, ...record }) => record),
 		statementBalances: (statements.results as StatementRow[]).map(readStatement),

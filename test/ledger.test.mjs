@@ -1652,8 +1652,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.equal((await bankCheck()).passed, true)
 		// A fee dated May 20 that posts after the May reconciliation changes May, not April.
 		await book('2026-05-20', 'Card terminal fee', [line('operating', '-1500'), line('supplies', '1500', coding)])
-		const bankCheckAt = async (periodEnd) => (await call('get_close_status', { periodEnd })).review.checks
-			.find(({ check: name }) => name === 'bank_accounts_reconciled').passed
+		const bankCheckAt = async (periodEnd, field = 'passed') => (await call('get_close_status', { periodEnd })).review.checks
+			.find(({ check: name }) => name === 'bank_accounts_reconciled')[field]
 		assert.deepEqual([await bankCheckAt('2026-04-30'), await bankCheckAt('2026-05-31')], [true, false])
 		assert.equal((await call('get_close_status', { periodEnd: '2026-04-30' })).review.unreconciledAccounts, undefined)
 		// No reconciliation starts early enough to cover February.
@@ -1738,6 +1738,31 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		await refused('configure_books', { accounts: [account('payroll', 'Payroll Account', 'asset', 'debit'), account('payroll', 'Payroll', 'asset', 'debit')] },
 			/List payroll once in accounts/)
 
+		// A card that opens on July 1 is reconciled from that day. A close of June needs no reconciliation of it,
+		// and its first reconciliation starts from the day and its opening balance, 0 unless the owner gives one.
+		const card = { ...account('company-card', 'Company Card', 'liability', 'credit'), reconcile: true, reconcileFrom: '2026-07-01' }
+		await call('configure_books', { accounts: [card] })
+		assert.deepEqual((await call('get_books_config')).accounts.find(({ id }) => id === 'company-card'),
+			{ ...card, description: null, reconcileOpeningBalance: '0' })
+		const unreconciledAt = async (periodEnd) => (await bankCheckAt(periodEnd, 'accountIds')).includes('company-card')
+		assert.deepEqual([await unreconciledAt('2026-06-30'), await unreconciledAt('2026-07-31')], [false, true])
+		const charge = await clerk.call('import_bank_csv', {
+			accountId: 'company-card', mapping: savingsMapping, csv: 'Date,Details,Amount\n2026-07-10,Paper supplies,-25.00', mode: 'post',
+			rows: [{ rowNumber: 2, offsetAccountId: 'supplies', coding }],
+		})
+		assert.equal(charge.rows[0].status, 'posted')
+		await clerk.call('record_statement_balance', { accountId: 'company-card', statementDate: '2026-07-31', closingBalance: '-2500' })
+		await clerk.refused('reconcile_account', { accountId: 'company-card', through: '2026-06-30' }, /Company Card is reconciled from 2026-07-01/)
+		const cardRun = await run('Company card through July 31, from the day it opens', { accountId: 'company-card', through: '2026-07-31' })
+		assert.deepEqual([cardRun.status, cardRun.difference, cardRun.start],
+			['reconciled', '0', { from: 'account_start', periodStart: '2026-07-01', openingBalance: '0' }])
+		await reconcile(clerk, { accountId: 'company-card', through: '2026-07-31', complete: true })
+		assert.equal(await unreconciledAt('2026-07-31'), false)
+		// The completed reconciliation keeps its start, so the start stays until the reconciliation is reopened.
+		await call('configure_books', { accounts: [card] })
+		await refused('configure_books', { accounts: [{ ...card, reconcileFrom: '2026-06-01' }] }, /Reopen it before you change them/)
+		await refused('configure_books', { accounts: [{ ...card, reconcileOpeningBalance: '-100' }] }, /Reopen it before you change them/)
+
 		reconciliation.statementRows = [
 			['2026-04-01', 'Owner deposit', '100000', 'Posted against Contributed Capital'],
 			['2026-04-06', 'Office supplies', '-4500', 'Posted, then entered again by hand'],
@@ -1761,6 +1786,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 				['Delete a reconciliation', 'DELETE FROM bank_reconciliations', /reconciliation_fixed/],
 				['Change a recorded statement balance', 'UPDATE bank_statement_balances SET closing_balance = 129000', /bank_statement_balance_fixed/],
 				['Delete the statement balances', 'DELETE FROM bank_statement_balances', /bank_statement_balance_fixed/],
+				['Move the reconcile start of an account that a reconciliation starts from', "UPDATE accounts SET reconcile_from = '2026-06-01' WHERE id = 'company-card'", /account_reconcile_start_used/],
 				['Reopen the reconciliation with no reason', "UPDATE bank_reconciliations SET reopened_at = '2026-05-01T00:00:00.000Z', reopened_by = 'root', reopen_reason = '' WHERE reopened_at IS NULL", /reconciliation_fixed/],
 			]
 			for (const [action, sql, expected] of attempts) {
@@ -1782,7 +1808,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
 		assert.equal(journal.nextCursor, null)
-		assert.equal(journal.entries.length, 59)
+		assert.equal(journal.entries.length, 60)
 		const entries = await Promise.all(journal.entries.map(({ id }) => call('get_journal_entry', { entryId: id })))
 		// Each balance comes from the reports of the Worker, with debits positive.
 		const cutoffs = ['2025-12-31', '2026-01-31', '2026-02-06', '2026-02-28', '2026-03-31']

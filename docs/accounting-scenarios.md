@@ -535,6 +535,7 @@ Each reconciliation below reads the Journal at a later step. The difference is t
 | Savings through June 30, with the statement file | 2026-06-30 | 504.00 | 504.00 | 0.00 | 0.00 | 0.00 | 2.00 | -2.00 | not reconciled | statement rows not imported, statement rows missing | None |
 | Payroll through June 30, with a check of May that has not cleared | 2026-06-30 | 900.00 | 1000.00 | 100.00 | 0.00 | 0.00 | No file | 0.00 | not reconciled | opening difference | None |
 | Payroll through June 30, with the check outstanding at the start | 2026-06-30 | 900.00 | 1000.00 | 100.00 | 100.00 | 0.00 | No file | 0.00 | reconciled | None | None |
+| Company card through July 31, from the day it opens | 2026-07-31 | -25.00 | -25.00 | 0.00 | 0.00 | 0.00 | No file | 0.00 | reconciled | None | None |
 
 The first reconciliation shows each mistake. The skipped fee is 5.00 of statement movement with no imported row. With the statement file, the reconciliation names it: row 5, the monthly fee of April 30, is not imported. The payment entered twice is an outstanding line with the amount of an imported line within seven days. The wrong match is a statement row matched to a line four days away while an outstanding line of the same amount is one day away. Through April 14, with the daily balance from online banking, the same wrong match is a statement row whose line is dated after the date. To move the match, the agent would reverse the deposit of April 18, import the row again and match it to the deposit of April 13, and post the deposit of April 18 again. Both deposits are 200.00, so the agent accepts the warning with a note.
 
@@ -607,6 +608,7 @@ The database keeps each statement balance and each reconciliation without the Wo
 | Delete a reconciliation | `DELETE FROM bank_reconciliations` | reconciliation_fixed |
 | Change a recorded statement balance | `UPDATE bank_statement_balances SET closing_balance = 129000` | bank_statement_balance_fixed |
 | Delete the statement balances | `DELETE FROM bank_statement_balances` | bank_statement_balance_fixed |
+| Move the reconcile start of an account that a reconciliation starts from | `UPDATE accounts SET reconcile_from = '2026-06-01' WHERE id = 'company-card'` | account_reconcile_start_used |
 | Reopen the reconciliation with no reason | `UPDATE bank_reconciliations SET reopened_at = '2026-05-01T00:00:00.000Z', reopened_by = 'root', reopen_reason = '' WHERE reopened_at IS NULL` | reconciliation_fixed |
 
 ## Back up the database

@@ -58,6 +58,16 @@ const accountSchema = z.object({
   description: z.string().max(2000).nullish(),
   /** Reconcile this Asset or Liability account with bank statements before each close. Left out, it keeps its value. */
   reconcile: z.boolean().optional(),
+  /**
+   * The day the reconciliation of the account starts. A close of a period that ends before it needs no
+   * reconciliation of the account. Left out, it keeps its value. null removes it.
+   */
+  reconcileFrom: z.iso.date().nullable().optional(),
+  /** The bank balance at the start of reconcileFrom in minor units, debit positive. It defaults to 0. Left out, it keeps its value. */
+  reconcileOpeningBalance: z.string().regex(/^(0|-?[1-9][0-9]{0,15})$/, "Enter the balance in minor units as an integer string.")
+    .refine((value) => BigInt(value) >= -9_000_000_000_000_000n && BigInt(value) <= 9_000_000_000_000_000n,
+      "The balance is outside the supported range.")
+    .optional(),
 });
 
 const dimensionSchema = z.object({
@@ -225,11 +235,13 @@ export async function getClosedThrough(db: D1Database) {
 const configJson = `
   SELECT json_object(
     'books', json((${booksJson})),
-    'accounts', json((SELECT json_group_array(json_object(
+    'accounts', json((SELECT json_group_array(json_patch(json_object(
       'id', id, 'name', name, 'normalBalance', normal_balance,
       'classification', classification, 'description', description,
       'reconcile', json(CASE WHEN reconcile = 1 THEN 'true' ELSE 'false' END)
-    )) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
+    ), CASE WHEN reconcile_from IS NULL THEN '{}' ELSE json_object(
+      'reconcileFrom', reconcile_from, 'reconcileOpeningBalance', CAST(reconcile_opening_balance AS TEXT)
+    ) END)) FROM (SELECT * FROM accounts ORDER BY name COLLATE NOCASE, id))),
     'dimensions', json((SELECT json_group_array(json_object(
       'id', dimension.id, 'name', dimension.name, 'values', json(
         (SELECT json_group_array(value) FROM (
@@ -271,6 +283,8 @@ const knownDatabaseErrors = [
   ["UNIQUE constraint failed: journal_entries.reverses_entry_id", "This Journal Entry already has a reversal.", 409],
   ["account_reconcile_class", "Only an Asset or Liability account can be reconciled with bank statements.", 400],
   ["reconcile_account_class", "Reconcile an Asset or Liability account, such as a bank or card account.", 400],
+  ["account_reconcile_start_used", "A reconciliation starts from the reconcileFrom and reconcileOpeningBalance of this account. Reopen it before you change them.", 409],
+  ["account_reconcile_start_invalid", "Give reconcileFrom with reconcileOpeningBalance.", 400],
   ["reconciliation_actor_invalid", "Your access cannot record a statement balance or complete a reconciliation.", 403],
   ["books_account_class", "Use an Asset account for receivables and Liability accounts for tax payable, payables, and customer credits.", 400],
   ["journal_actor_invalid", "Your access cannot post to the Journal.", 403],
@@ -328,17 +342,28 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
 
   if (config.accounts?.length) {
     statements.push(db.prepare(`
-      INSERT INTO accounts (id, name, normal_balance, classification, description, reconcile)
-      SELECT json_extract(value, '$.id'), json_extract(value, '$.name'),
-        json_extract(value, '$.normalBalance'), json_extract(value, '$.classification'),
-        json_extract(value, '$.description'),
-        -- An account that leaves out reconcile keeps its value.
-        COALESCE(json_extract(value, '$.reconcile'),
-          (SELECT reconcile FROM accounts WHERE id = json_extract(value, '$.id')), 0)
-      FROM json_each(?) WHERE 1
+      INSERT INTO accounts (
+        id, name, normal_balance, classification, description, reconcile, reconcile_from, reconcile_opening_balance
+      )
+      SELECT id, name, normal_balance, classification, description, reconcile, start,
+        -- A start has an opening balance: the one given, else the one it had, else 0.
+        CASE WHEN start IS NOT NULL THEN COALESCE(opening, current_opening, 0) END
+      FROM (
+        SELECT json_extract(value, '$.id') AS id, json_extract(value, '$.name') AS name,
+          json_extract(value, '$.normalBalance') AS normal_balance, json_extract(value, '$.classification') AS classification,
+          json_extract(value, '$.description') AS description,
+          -- An account that leaves out reconcile, reconcileFrom, or reconcileOpeningBalance keeps its value.
+          COALESCE(json_extract(value, '$.reconcile'), current.reconcile, 0) AS reconcile,
+          CASE WHEN json_type(value, '$.reconcileFrom') IS NULL THEN current.reconcile_from
+            ELSE json_extract(value, '$.reconcileFrom') END AS start,
+          CAST(json_extract(value, '$.reconcileOpeningBalance') AS INTEGER) AS opening,
+          current.reconcile_opening_balance AS current_opening
+        FROM json_each(?) LEFT JOIN accounts AS current ON current.id = json_extract(value, '$.id')
+      ) WHERE 1
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, normal_balance = excluded.normal_balance,
         classification = excluded.classification, description = excluded.description,
-        reconcile = excluded.reconcile
+        reconcile = excluded.reconcile, reconcile_from = excluded.reconcile_from,
+        reconcile_opening_balance = excluded.reconcile_opening_balance
     `).bind(JSON.stringify(config.accounts)));
   }
 
@@ -425,10 +450,14 @@ function configChange(current: BooksConfig, books: Books, config: BooksInput) {
 
   const accounts = new Map(current.accounts.map((account) => [account.id, account]));
   for (const account of config.accounts ?? []) {
+    const { reconcileFrom: from, reconcileOpeningBalance: opening, ...fields } = account;
+    const previous = accounts.get(account.id);
+    const reconcileFrom = from !== undefined ? from : previous?.reconcileFrom ?? null;
     accounts.set(account.id, {
-      ...account,
+      ...fields,
       description: account.description ?? null,
-      reconcile: account.reconcile ?? accounts.get(account.id)?.reconcile ?? false,
+      reconcile: account.reconcile ?? previous?.reconcile ?? false,
+      ...reconcileFrom && { reconcileFrom, reconcileOpeningBalance: opening ?? previous?.reconcileOpeningBalance ?? "0" },
     });
   }
   const chart = diffByKey(current.accounts, [...accounts.values()], (account) => account.id);

@@ -22,7 +22,8 @@ or year. Before a close, the Worker checks that the Journal balances, that no
 draft Invoice or Bill has a date in the period, and that the lines of a
 receivable or payable account with no Invoice or Bill as their source net to
 zero. It also checks that each account marked to reconcile has a
-reconciliation on or after the period end that is not stale. A failed check
+reconciliation on or after the period end that is not stale, unless the
+reconciliation of the account starts after the period end. A failed check
 stops the close unless the request accepts it. The close record keeps the
 result of each check, the Balance Sheet totals at the period end, and the
 profit of the period.

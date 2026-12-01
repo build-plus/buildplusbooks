@@ -57,9 +57,16 @@ The account class stays fixed after its first posting. The currency and its
 scale stay fixed after the first posting.
 
 Each account in `accounts` is added or replaced as a whole, and other accounts
-stay. The one exception is `reconcile`: an account that leaves it out keeps
-its value. Set `"reconcile": true` on a bank or card account to require a
-current reconciliation of it before each close. See
+stay. The exceptions are `reconcile`, `reconcileFrom`, and
+`reconcileOpeningBalance`: an account that leaves one out keeps its value. Set
+`"reconcile": true` on a bank or card account to require a current
+reconciliation of it before each close. Set `reconcileFrom` to the day the
+reconciliation of the account starts, such as the day the account opens, and
+`reconcileOpeningBalance` to the bank balance at the start of that day in minor
+units. The balance defaults to 0. A close of a period that ends before
+`reconcileFrom` needs no reconciliation of the account. `null` removes the
+day. Neither changes while a reconciliation that starts from them is active:
+reopen it first. See
 [Reconcile a bank account](#reconcile-a-bank-account). No tool deletes an account. `dimensions` adds dimensions and coding
 values and removes none. `requiredCoding` replaces the full list of rules.
 `business` replaces the business details as a whole.
@@ -446,7 +453,9 @@ row dated before the start, is in `changesBeforeStart` and nets to zero once
 the Journal has the reversal of the old entry and the new entry. A line dated
 before the start that posted after it is outstanding, with the warning
 `posted_after_reconciliation`. The first reconciliation starts from the
-opening balance of the statement. Lines before that date with no statement
+opening balance of the statement. With none, it starts from `reconcileFrom`
+and `reconcileOpeningBalance` of the account, and `start.from` is
+`account_start`. Lines before that date with no statement
 row are part of the opening, except a line whose statement row is dated
 after the reconciliation date. A line that waited for the bank at the start,
 such as a check that clears later, waits instead when you name its entry in
@@ -490,8 +499,8 @@ A period closes after it ends in the time zone of the Books, and each close
 ends after the close before it. The Worker checks that the Journal balances, that no draft Invoice
 or Bill has a date in the period, and that the lines of a receivable or
 payable account with no Invoice or Bill as their source net to zero. It
-also checks that each account with `reconcile` has a reconciliation that
-covers the period end: it starts on or before the day after it, ends on or
+also checks that each account with `reconcile` and no `reconcileFrom` after
+the period end has a reconciliation that covers the period end: it starts on or before the day after it, ends on or
 after it, and nothing dated through the period end changed after it
 (`bank_accounts_reconciled`). `get_close_status({periodEnd})` runs the checks and writes nothing. A
 failed check stops the close unless the request sets `acceptFailedChecks`.

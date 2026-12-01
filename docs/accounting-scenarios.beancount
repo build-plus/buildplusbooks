@@ -14,6 +14,7 @@ option "operating_currency" "USD"
 2025-12-31 open Expenses:Office-Expense USD
 2025-12-31 open Income:Service-Revenue USD
 2025-12-31 open Liabilities:Bills-Payable USD
+2025-12-31 open Liabilities:Company-Card USD
 2025-12-31 open Liabilities:Credit-Card USD
 2025-12-31 open Liabilities:Customer-Credits USD
 2025-12-31 open Liabilities:HELOC USD
@@ -356,9 +357,17 @@ option "operating_currency" "USD"
   Expenses:Office-Expense               -2.00 USD
     project: "Office"
 
+2026-07-10 * "Paper supplies"
+  source: "bank_csv"
+  Liabilities:Company-Card             -25.00 USD
+    project: "Office"
+  Expenses:Office-Expense               25.00 USD
+    project: "Office"
+
 ;; Balances that the Worker reports at the end of 2025-12-31.
 2026-01-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
 2026-01-01 balance Assets:Checking                      120.00 ~ 0 USD
+2026-01-01 balance Liabilities:Company-Card               0.00 ~ 0 USD
 2026-01-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
 2026-01-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
 2026-01-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
@@ -377,6 +386,7 @@ option "operating_currency" "USD"
 ;; Balances that the Worker reports at the end of 2026-01-31.
 2026-02-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
 2026-02-01 balance Assets:Checking                      243.00 ~ 0 USD
+2026-02-01 balance Liabilities:Company-Card               0.00 ~ 0 USD
 2026-02-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
 2026-02-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
 2026-02-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
@@ -395,6 +405,7 @@ option "operating_currency" "USD"
 ;; Balances that the Worker reports at the end of 2026-02-06.
 2026-02-07 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
 2026-02-07 balance Assets:Checking                      236.00 ~ 0 USD
+2026-02-07 balance Liabilities:Company-Card               0.00 ~ 0 USD
 2026-02-07 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
 2026-02-07 balance Liabilities:Credit-Card                0.00 ~ 0 USD
 2026-02-07 balance Assets:Customer-Balances               0.00 ~ 0 USD
@@ -413,6 +424,7 @@ option "operating_currency" "USD"
 ;; Balances that the Worker reports at the end of 2026-02-28.
 2026-03-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
 2026-03-01 balance Assets:Checking                      651.00 ~ 0 USD
+2026-03-01 balance Liabilities:Company-Card               0.00 ~ 0 USD
 2026-03-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
 2026-03-01 balance Liabilities:Credit-Card                0.00 ~ 0 USD
 2026-03-01 balance Assets:Customer-Balances               0.00 ~ 0 USD
@@ -431,6 +443,7 @@ option "operating_currency" "USD"
 ;; Balances that the Worker reports at the end of 2026-03-31.
 2026-04-01 balance Liabilities:Bills-Payable              0.00 ~ 0 USD
 2026-04-01 balance Assets:Checking                      368.00 ~ 0 USD
+2026-04-01 balance Liabilities:Company-Card               0.00 ~ 0 USD
 2026-04-01 balance Equity:Contributed-Capital          -100.00 ~ 0 USD
 2026-04-01 balance Liabilities:Credit-Card              500.00 ~ 0 USD
 2026-04-01 balance Assets:Customer-Balances               1.40 ~ 0 USD

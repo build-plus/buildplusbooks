@@ -38,7 +38,8 @@ reconciliation knows each line and row that came after. A bank correction or
 a row imported again after it, for a row dated before the start, nets to zero
 once the Journal has the reversal of the old entry and the new entry. A line
 dated before the start that posted after it is outstanding, with a warning.
-The first reconciliation starts from the opening balance of the statement.
+The first reconciliation starts from the opening balance of the statement,
+or with none from the start day and opening balance of the account.
 Lines before its start with no statement row are part of the opening, except
 a line whose statement row is dated after the reconciliation date, and the
 lines of the entries that the caller names as outstanding at the start. The
@@ -63,7 +64,13 @@ close. A reconciliation in a closed period reopens after the period reopens.
 
 An account is marked to reconcile with `reconcile` in the chart of accounts.
 Only an Asset or Liability account can have it. A save of the chart that leaves
-it out keeps its value, so a rename does not turn off the close check. The
+it out keeps its value, so a rename does not turn off the close check. An
+account can also have a start day, `reconcileFrom`, and the bank balance at the
+start of that day, `reconcileOpeningBalance`, which defaults to 0. A close of a
+period that ends before the start day needs no reconciliation of the account,
+so an account that opens in March does not block the close of January. The
+start of an active reconciliation that uses it stays fixed until that
+reconciliation reopens. The
 close check `bank_accounts_reconciled` fails for each marked account with no
 reconciliation that covers the period end: one that starts on or before the
 day after it, ends on or after it, and that nothing dated through the period
