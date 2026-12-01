@@ -1046,3 +1046,54 @@ test('statementRowsBetween slices large card CSVs by postDate when mapped', () =
 	assert.match(feb.csv, /Cross-period dinner/)
 	assert.doesNotMatch(feb.csv, /Next-period hotel/)
 })
+
+test('compareWith P&L and Balance Sheet columns include multi-step and classified subtotals', async (t) => {
+	const { owner, post } = await books(t)
+	await owner.call('configure_books', {
+		accounts: [
+			account('cash', 'Checking', 'asset', 'debit', { section: 'cash' }),
+			account('equipment', 'Equipment', 'asset', 'debit', { section: 'noncurrent' }),
+			account('loan', 'Bank Loan', 'liability', 'credit', { section: 'noncurrent' }),
+			account('sales', 'Sales', 'revenue', 'credit', { section: 'operating' }),
+			account('materials', 'Materials', 'expense', 'debit', { section: 'cost_of_sales' }),
+			account('rent', 'Rent', 'expense', 'debit', { section: 'operating' }),
+			account('interest-income', 'Interest Income', 'revenue', 'credit', { section: 'other' }),
+			account('interest', 'Interest Expense', 'expense', 'debit', { section: 'other' }),
+		],
+	})
+	await post('2026-01-10', [line('cash', '100000'), line('sales', '-100000')])
+	await post('2026-01-12', [line('materials', '40000'), line('cash', '-40000')])
+	await post('2026-01-15', [line('rent', '20000'), line('cash', '-20000')])
+	await post('2026-01-20', [line('equipment', '30000'), line('loan', '-30000')])
+	await post('2026-02-10', [line('cash', '150000'), line('sales', '-150000')])
+	await post('2026-02-12', [line('materials', '50000'), line('cash', '-50000')])
+	await post('2026-02-15', [line('cash', '2000'), line('interest-income', '-2000')])
+	await post('2026-02-18', [line('interest', '1000'), line('cash', '-1000')])
+
+	const pnl = await owner.call('get_profit_and_loss', {
+		from: '2026-02-01', to: '2026-02-28',
+		compareWith: [{ from: '2026-01-01', to: '2026-01-31' }],
+		difference: true,
+	})
+	assert.equal(pnl.columns[0].grossProfit, '100000')
+	assert.equal(pnl.columns[0].operatingIncome, '100000')
+	assert.equal(pnl.columns[0].otherIncome, '2000')
+	assert.equal(pnl.columns[0].otherExpenses, '1000')
+	assert.equal(pnl.columns[1].grossProfit, '60000')
+	assert.equal(pnl.columns[1].operatingIncome, '40000')
+	assert.equal(pnl.columns[2].grossProfit, '40000')
+	assert.equal(pnl.columns[2].operatingIncome, '60000')
+
+	const bs = await owner.call('get_balance_sheet', {
+		asOf: '2026-02-28',
+		compareWith: ['2026-01-31'],
+		difference: true,
+	})
+	assert.equal(bs.columns[0].cash, '141000')
+	assert.equal(bs.columns[0].currentAssets, '141000')
+	assert.equal(bs.columns[0].noncurrentAssets, '30000')
+	assert.equal(bs.columns[0].noncurrentLiabilities, '30000')
+	assert.equal(bs.columns[1].cash, '40000')
+	assert.equal(bs.columns[2].cash, '101000')
+	assert.equal(bs.columns[2].currentAssets, '101000')
+})

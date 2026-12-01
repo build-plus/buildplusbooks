@@ -161,9 +161,14 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 		const periods = [{ from, to }, ...compareWith]
 		const reports = await plainProfits(db, periods, scope, basis)
 		const [base] = reports
+		const profitTotals = [
+			'revenue', 'expenses', 'netProfit',
+			'operatingRevenue', 'costOfSales', 'grossProfit', 'operatingExpenses', 'operatingIncome', 'otherIncome', 'otherExpenses',
+		] as const
+		const pick = (report: typeof base) => Object.fromEntries(profitTotals.map((key) => [key, report[key]])) as Record<typeof profitTotals[number], string>
 		const columns: Record<string, unknown>[] = reports.map((report) => ({
 			kind: 'period', label: `${report.from} to ${report.to}`, from: report.from, to: report.to,
-			revenue: report.revenue, expenses: report.expenses, netProfit: report.netProfit,
+			...pick(report),
 			...ledgerFilter({ from: report.from, to: report.to, ...filters }),
 		}))
 		const differences = difference ? reports.slice(1) : []
@@ -171,7 +176,7 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 			columns.push({
 				kind: 'difference', label: `${base.from} to ${base.to} minus ${report.from} to ${report.to}`,
 				from: base.from, to: base.to, comparedFrom: report.from, comparedTo: report.to,
-				...minus(base, report, ['revenue', 'expenses', 'netProfit'] as const),
+				...minus(pick(base), pick(report), profitTotals),
 			})
 		}
 		return {
@@ -220,7 +225,11 @@ function withAmounts<Account extends { accountId: string; amount: string }>(
 	}))
 }
 
-const sheetTotals = ['assets', 'liabilities', 'postedEquity', 'retainedEarnings', 'currentYearEarnings', 'earnings', 'equity'] as const
+const sheetTotals = [
+	'cash', 'currentAssets', 'noncurrentAssets', 'assets',
+	'currentLiabilities', 'noncurrentLiabilities', 'liabilities',
+	'postedEquity', 'retainedEarnings', 'currentYearEarnings', 'earnings', 'equity',
+] as const
 
 export async function getBalanceSheetReport(db: D1Database, input: z.infer<typeof balanceSheetReportSchema>) {
 	const { asOf, compareWith, difference } = input
