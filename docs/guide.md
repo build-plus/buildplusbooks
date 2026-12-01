@@ -1032,15 +1032,25 @@ change an expectation, and change it only with the approval of the owner.
 
 ### The scenarios page
 
-`<worker-url>/ledger/scenarios` shows each custom scenario to a person who is
-signed in to the browser Ledger: its rule, rationale, confirmation, revision,
-and the result of each check against the Journal at the time of the request.
-The scenarios are in sections by their first tag. A failed statement rule
-lists its rows, and a Journal Entry check links to the entry. The page has no
-script and writes nothing, and a read records no run. Print it for a PDF, or
-attach the Markdown file at `/ledger/scenarios.md`, which has the same
-results and the time of the run. `?scenario=<id>` shows one scenario with its
-revisions and its latest 20 recorded runs. `?bundled=1` adds the
+**Scenarios** in the sidebar of the browser Ledger (`<worker-url>/ledger/scenarios`)
+lists each custom scenario with its first tag, its number of checks, and the
+result of its latest recorded run: a run of a scenario tool, a close, a
+statement import, or a check on this page. Opening the list runs no check. A scenario whose current
+revision no recorded run has checked shows **Not checked**.
+
+Choose a scenario to see its rule, rationale, confirmation, and revision at the
+right, with each check, its expected value, and the actual value of that run.
+A failed statement rule lists its rows, and a Journal Entry check links to the
+entry. Below are its revisions and its latest 20 recorded runs.
+
+**Check now** checks the open scenario against the Journal, and **Check all**
+checks each one. Each check is a recorded run of your grant, started by the
+Scenarios page, so **Last checked** and the result stay after a reload.
+
+**Markdown** downloads `/ledger/scenarios.md`, which checks each scenario at
+the time of the request and has the time of the check. Attach it to an email,
+or print it for a PDF. `?scenario=<id>` keeps one scenario with its revisions
+and its recorded runs, and `?bundled=1` adds the
 [bundled scenarios](./accounting-scenarios.md), which prove the Ledger code
 and not your Books.
 

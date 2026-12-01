@@ -7,11 +7,14 @@
 - A person whose invite has an email address can join with a code to that address and no passkey, when the Books send email. A change of access still needs a passkey.
 - **Settings** > **Access** changes the role of a person in one step and makes a new link for an invite that no one opened. Tool: `change_role`.
 - **Settings** > **Email** chooses how the Books send email: Cloudflare (the default), Resend with an API key, or off, with a test message. `npm run deploy:book -- ... --email` adds the `EMAIL` binding.
+- **Scenarios** is a page of the app: a table of the custom scenarios with the result of the latest recorded run of each, and the rule, checks, revisions, and runs of one at the right. Opening it runs no check: **Check now** and **Check all** check against the Journal when asked, and each check is a recorded run of the grant of the person, so the result stays after a reload. The Markdown file at `/ledger/scenarios.md` stays, and the old address `/ledger/scenarios?scenario=<id>` opens the scenario.
+- The sidebar lists Documents, Exports, Scenarios, and Settings apart from the records. Settings, Documents, and Exports show one part at a time in tabs, and each tab has an address, such as `/ledger/settings/access`.
+- A long page, such as Settings, no longer scrolls the window past the sidebar.
 - The **Deploy to Cloudflare** button is retired. Deploy from a clone with `npm run deploy:book`. `package.json` no longer lists `cloudflare.bindings`.
 
 ### Upgrade from 0.4.0
 
-Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migration `0018_mail_settings.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
+Run `npm ci` and redeploy with `npm run deploy:book -- --book <slug> --account <id> --secrets-file <path>`. The deploy applies migrations `0018_mail_settings.sql` and `0023_browser_scenario_runs.sql`. A deployment that sends email through `LEDGER_MAIL_FROM` and `RESEND_API_KEY` keeps working until an owner saves a setting in **Settings** > **Email**.
 
 ## 0.4.0
 
