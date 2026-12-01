@@ -285,6 +285,24 @@ async function scenarioRulebook(t) {
 		// A reversal of the reclass takes the row back to Office Supplies, and a new reclass moves it again.
 		const undone = await agent.call('reverse_journal_entry', { entryId: moved.id, postingDate: '2026-01-31', idempotencyKey: 'undo-reclass' })
 		assert.deepEqual((await viewer.call('run_accounting_scenario', { id })).results.map(({ passed }) => passed), [false, false, true])
+		// One corrective entry can name the imported entry on its lines only. The rule counts those lines and no other line of it.
+		const onLines = await agent.call('post_journal_entry', {
+			postingDate: '2026-01-31', idempotencyKey: 'reclass-january-transfer-on-lines', memo: 'Move the transfer of January 20 and a software cost',
+			lines: [
+				{ ...line('guaranteed-payments', '100000'), source: { type: 'reclass', id: wrongEntryId } },
+				{ ...line('supplies', '-100000'), source: { type: 'reclass', id: wrongEntryId } },
+				line('software', '700'), line('supplies', '-700'),
+			],
+		})
+		assert.equal(onLines.source, null)
+		assert.deepEqual((await viewer.call('run_accounting_scenario', { id })).results.map(({ passed }) => passed), [true, true, true])
+		// The first entry lists each corrective entry, with or without a reversal.
+		assert.deepEqual((await viewer.call('get_journal_entry', { entryId: wrongEntryId })).reclassedBy.map((entry) => entry.id), [moved.id, onLines.id])
+		// Its reversal takes the row back again.
+		await agent.call('reverse_journal_entry', { entryId: onLines.id, postingDate: '2026-01-31', idempotencyKey: 'undo-reclass-on-lines' })
+		const back = await viewer.call('run_accounting_scenario', { id })
+		assert.deepEqual(back.results.map(({ passed }) => passed), [false, false, true])
+		assert.deepEqual(back.results[0].actual.violatingRows[0].counterparts, [{ accountId: 'supplies', amount: '100000' }])
 		await agent.call('post_journal_entry', reclass({ idempotencyKey: 'reclass-january-transfer-again' }))
 		assert.deepEqual((await viewer.call('run_accounting_scenario', { id })).results.map(({ passed }) => passed), [true, true, true])
 		void undone
@@ -373,7 +391,7 @@ async function scenarioRulebook(t) {
 			[['january-software', 1, true, []], [id, 3, true, []]])
 		assert.deepEqual(await database((db) => db.prepare(`
 			SELECT started_by AS startedBy, COUNT(*) AS runs FROM accounting_scenario_runs GROUP BY started_by ORDER BY started_by
-		`).all().map((row) => ({ ...row }))), [{ startedBy: 'close', runs: 4 }, { startedBy: 'import', runs: 1 }, { startedBy: 'mcp', runs: 10 }])
+		`).all().map((row) => ({ ...row }))), [{ startedBy: 'close', runs: 4 }, { startedBy: 'import', runs: 1 }, { startedBy: 'mcp', runs: 12 }])
 		// The change log names what each save changed.
 		const changes = (await viewer.call('list_changes', { entityType: 'accounting_scenario', entityId: id })).changes
 		assert.deepEqual(changes.map(({ action, before }) => [action, before && Object.keys(before).sort()]),

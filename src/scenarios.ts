@@ -236,9 +236,11 @@ export function ruleCovers({ match }: StatementRule, row: { bankDate: string; de
  * a duplicate, and a row whose entry is reversed are out. The other side of a
  * row is each other line of its entry, plus the lines of each entry that
  * names that entry with the source `reclass`, and of the reversal of such an
- * entry. A line that another statement row of the account links is the
- * statement side of that row, so it is no part of the other side. Each
- * account with a net amount must be in the allowed list.
+ * entry. An entry that names it only on lines adds those lines and no other,
+ * so one corrective entry can move the amounts of more than one row. A line
+ * that another statement row of the account links is the statement side of
+ * that row, so it is no part of the other side. Each account with a net
+ * amount must be in the allowed list.
  */
 async function readStatementRule(db: D1Database, check: StatementRule) {
 	const row = await db.prepare(`
@@ -252,13 +254,22 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
 					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)
 		),
-		chain(row_id, entry_id) AS (
-			SELECT id, journal_entry_id FROM matched
+		-- named is null for an entry whose each line counts, and the corrected entry for one that names it only on lines.
+		chain(row_id, entry_id, named) AS (
+			SELECT id, journal_entry_id, NULL FROM matched
 			UNION
-			SELECT chain.row_id, reclass.id FROM chain JOIN journal_entries AS reclass
+			SELECT chain.row_id, reclass.id, NULL FROM chain JOIN journal_entries AS reclass
 				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
+					AND reclass.reverses_entry_id IS NULL
 			UNION
-			SELECT chain.row_id, reversal.id FROM chain JOIN journal_entries AS reversal
+			-- A reversal copies the sources of its lines, so only the reversal branch below reaches it.
+			SELECT chain.row_id, reclass.id, chain.entry_id FROM chain JOIN journal_lines AS named
+				ON named.source_type = 'reclass' AND named.source_id = chain.entry_id
+			JOIN journal_entries AS reclass ON reclass.id = named.entry_id AND reclass.posted = 1
+				AND reclass.reverses_entry_id IS NULL
+				AND NOT (reclass.source_type IS 'reclass' AND reclass.source_id IS chain.entry_id)
+			UNION
+			SELECT chain.row_id, reversal.id, chain.named FROM chain JOIN journal_entries AS reversal
 				ON reversal.reverses_entry_id = chain.entry_id AND reversal.posted = 1
 		),
 		net AS (
@@ -266,6 +277,7 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 			FROM chain JOIN matched ON matched.id = chain.row_id
 			JOIN journal_lines AS line ON line.entry_id = chain.entry_id
 			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = ?1)
+				AND (chain.named IS NULL OR (line.source_type = 'reclass' AND line.source_id = chain.named))
 			GROUP BY chain.row_id, line.account_id HAVING SUM(line.amount) != 0
 		),
 		broken AS (SELECT DISTINCT row_id FROM net WHERE account_id NOT IN (SELECT value FROM json_each(?5)))

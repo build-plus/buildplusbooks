@@ -952,7 +952,10 @@ export async function getJournalEntry(db: D1Database, id: string) {
         FROM journal_entry_reviews AS review WHERE review.entry_id = entry.id) AS review,
       (SELECT json_group_array(json_object('id', id, 'sequence', sequence, 'postingDate', posting_date)) FROM (
         SELECT reclass.id, reclass.sequence, reclass.posting_date FROM journal_entries AS reclass
-        WHERE reclass.source_type = 'reclass' AND reclass.source_id = entry.id AND reclass.posted = 1
+        WHERE reclass.posted = 1 AND reclass.reverses_entry_id IS NULL AND reclass.id IN (
+          SELECT id FROM journal_entries WHERE source_type = 'reclass' AND source_id = entry.id
+          UNION SELECT entry_id FROM journal_lines WHERE source_type = 'reclass' AND source_id = entry.id
+        )
         ORDER BY reclass.sequence
       )) AS reclassedBy
     FROM journal_entries AS entry WHERE entry.id = ? AND entry.posted = 1
@@ -997,7 +1000,7 @@ export async function getJournalEntry(db: D1Database, id: string) {
 
   return {
     ...header,
-    // The corrective entries with the source reclass that name this entry.
+    // The corrective entries that name this entry with the source reclass, on the entry or on a line.
     reclassedBy: JSON.parse(reclassedBy) as { id: string; sequence: number; postingDate: string }[],
     statementRows,
     codingChanges,
