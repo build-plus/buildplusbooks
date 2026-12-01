@@ -10,10 +10,11 @@ import {
 	codingInstant,
 	dimensionId,
 	getBalanceSheet,
+	getBalanceSheets,
 	LedgerError,
 	type LineScope,
 	profitAndLossSchema,
-	reportTotals,
+	rangeTotals,
 } from './core'
 import type { Basis } from './cash'
 
@@ -47,7 +48,6 @@ export const balanceSheetReportSchema = balanceSheetSchema.extend({
 })
 
 type ProfitInput = z.infer<typeof profitAndLossReportSchema>
-type Totals = Awaited<ReturnType<typeof reportTotals>>
 type Sums = Awaited<ReturnType<typeof accountSums>>['accounts']
 
 const profitOf = (revenue: bigint, expense: bigint) => ({
@@ -56,10 +56,13 @@ const profitOf = (revenue: bigint, expense: bigint) => ({
 	netProfit: (-revenue - expense).toString(),
 })
 
-/** The plain P&L of a range and scope, in the form of get_profit_and_loss. */
-async function plainProfit(db: D1Database, from: string, to: string, scope: LineScope, basis: Basis) {
-	const { currency, accounts, totals }: Totals = await reportTotals(db, from, to, true, scope, basis)
-	return { currency, basis, from, to, accounts, ...profitOf(totals.revenue, totals.expense) }
+/** The plain P&L of each period in one scope, in the form of get_profit_and_loss. One batch reads every period. */
+async function plainProfits(db: D1Database, periods: { from: string; to: string }[], scope: LineScope, basis: Basis) {
+	const reports = await rangeTotals(db, periods.map(({ from, to }) => ({ from, to, profitOnly: true })), scope, basis)
+	return reports.map(({ currency, accounts, totals }, index) => {
+		const { from, to } = periods[index]
+		return { currency, basis, from, to, accounts, ...profitOf(totals.revenue, totals.expense) }
+	})
 }
 
 /** An amount in the sign of the normal balance of its account. */
@@ -154,7 +157,7 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 
 	if (compareWith) {
 		const periods = [{ from, to }, ...compareWith]
-		const reports = await Promise.all(periods.map((period) => plainProfit(db, period.from, period.to, scope, basis)))
+		const reports = await plainProfits(db, periods, scope, basis)
 		const [base] = reports
 		const columns: Record<string, unknown>[] = reports.map((report) => ({
 			kind: 'period', label: `${report.from} to ${report.to}`, from: report.from, to: report.to,
@@ -176,7 +179,8 @@ export async function getProfitAndLossReport(db: D1Database, input: ProfitInput)
 		}
 	}
 
-	return { ...await plainProfit(db, from, to, scope, basis), ...filters }
+	const [report] = await plainProfits(db, [{ from, to }], scope, basis)
+	return { ...report, ...filters }
 }
 
 /** The totals of every group: the plain P&L of the same lines. */
@@ -221,7 +225,7 @@ export async function getBalanceSheetReport(db: D1Database, input: z.infer<typeo
 	const basis = input.basis ?? 'accrual'
 	if (difference && !compareWith) throw new LedgerError('difference needs compareWith.')
 	if (!compareWith) return getBalanceSheet(db, { asOf, basis })
-	const sheets = await Promise.all([asOf, ...compareWith].map((date) => getBalanceSheet(db, { asOf: date, basis })))
+	const sheets = await getBalanceSheets(db, [asOf, ...compareWith], basis)
 	const [base] = sheets
 	const pick = (sheet: typeof base) => Object.fromEntries(sheetTotals.map((key) => [key, sheet[key]])) as Record<typeof sheetTotals[number], string>
 	const columns: Record<string, unknown>[] = sheets.map((sheet) => ({

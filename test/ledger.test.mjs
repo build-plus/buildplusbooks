@@ -30,13 +30,14 @@ function unusedPort() {
 	})
 }
 
-async function startWorker(t, { withTaxKey = true } = {}) {
+/** Starts the Worker on a new local database. `script` runs another entry, such as test/count-queries.ts. */
+async function startWorker(t, { withTaxKey = true, script } = {}) {
 	const storage = await mkdtemp(join(tmpdir(), 'build-plus-ledger-test-'))
 	const port = await unusedPort()
 	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage], { env: localEnv, encoding: 'utf8' })
 	assert.equal(migration.status, 0, migration.stdout + migration.stderr)
 	const process = spawn(wrangler, [
-		'dev', '--ip', '127.0.0.1', '--port', String(port),
+		'dev', ...(script ? [script] : []), '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
@@ -2325,16 +2326,29 @@ test('Reports break the P&L down by coding, Contact, and period, and each view t
 })
 
 test('Cash-basis reports follow the payments of each Invoice and Bill, and tie to the accrual reports', { timeout: 180_000 }, async (t) => {
-	const { url } = await startWorker(t)
+	// This Worker counts the D1 statements of each request.
+	const { url } = await startWorker(t, { script: 'test/count-queries.ts' })
+	let statements = null
 	const mcp = new Client({ name: 'ledger-d1-test', version: '0.1.0' })
 	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
 		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+		fetch: async (input, init) => {
+			const response = await fetch(input, init)
+			statements = response.headers.get('x-d1-statements')
+			return response
+		},
 	}))
 	t.after(() => mcp.close())
 	async function call(name, args = {}) {
 		const result = await mcp.callTool({ name, arguments: args })
 		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
 		return result.structuredContent.result
+	}
+	/** One tool call, with the number of D1 statements that it ran. Run it alone, not with other calls. */
+	async function counted(name, args) {
+		const result = await call(name, args)
+		assert.notEqual(statements, null)
+		return { result, statements: Number(statements) }
 	}
 	await call('configure_books', {
 		name: 'Cash Basis Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
@@ -2599,6 +2613,39 @@ test('Cash-basis reports follow the payments of each Invoice and Bill, and tie t
 		{ 'sales-tax': '500' },
 		{ 'sales-tax': '500' },
 	])
+
+	// A Balance Sheet of 12 dates, or a P&L of 12 periods, runs as many D1 statements as the report of one date or one period.
+	// The D1 Free plan allows 50 queries in each request. Each column is the report of its date or period.
+	const dates = [...cutoffs, '2026-12-31']
+	const periods = [...months, { from: '2026-11-01', to: '2026-12-31' }, year]
+	const sheetTotals = ['assets', 'liabilities', 'postedEquity', 'retainedEarnings', 'currentYearEarnings', 'earnings', 'equity']
+	const counts = {}
+	for (const basis of ['accrual', 'cash']) {
+		const one = await counted('get_balance_sheet', { asOf: dates[0], basis })
+		const all = await counted('get_balance_sheet', { asOf: dates[0], compareWith: dates.slice(1), difference: true, basis })
+		const singles = await Promise.all(dates.map((asOf) => call('get_balance_sheet', { asOf, basis })))
+		assert.deepEqual({ ...all.result, columns: undefined, accounts: undefined }, { ...one.result, columns: undefined, accounts: undefined })
+		for (const [index, single] of singles.entries()) {
+			const column = all.result.columns[index]
+			assert.deepEqual([column.asOf, column.fiscalYearStart, ...sheetTotals.map((key) => column[key])],
+				[single.asOf, single.fiscalYearStart, ...sheetTotals.map((key) => single[key])], basis + ' ' + single.asOf)
+			assert.deepEqual(all.result.accounts.map(({ accountId, amounts }) => [accountId, amounts[index]]),
+				single.accounts.map(({ accountId, amount }) => [accountId, amount]), basis + ' ' + single.asOf)
+		}
+		const onePeriod = await counted('get_profit_and_loss', { ...periods[0], basis })
+		const allPeriods = await counted('get_profit_and_loss', { ...periods[0], compareWith: periods.slice(1), difference: true, basis })
+		const plainPeriods = await Promise.all(periods.map((period) => call('get_profit_and_loss', { ...period, basis })))
+		for (const [index, plain] of plainPeriods.entries()) {
+			const column = allPeriods.result.columns[index]
+			assert.deepEqual([column.from, column.to, column.revenue, column.expenses, column.netProfit],
+				[plain.from, plain.to, plain.revenue, plain.expenses, plain.netProfit], basis + ' ' + plain.from)
+			assert.deepEqual(allPeriods.result.accounts.map(({ accountId, amounts }) => [accountId, amounts[index]]),
+				plain.accounts.map(({ accountId, amount }) => [accountId, amount]), basis + ' ' + plain.from)
+		}
+		counts[basis] = { sheet: [one.statements, all.statements], profit: [onePeriod.statements, allPeriods.statements] }
+	}
+	// The Balance Sheet reads the Books once, then sums every date in one batch. The cash basis adds the read of the document lines.
+	assert.deepEqual(counts, { accrual: { sheet: [3, 3], profit: [2, 2] }, cash: { sheet: [4, 4], profit: [3, 3] } })
 
 	// The Books keep the basis the owner files taxes on, as context. A report without basis stays accrual.
 	assert.equal((await call('get_books_config')).books.reportBasis, null)
