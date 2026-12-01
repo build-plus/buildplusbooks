@@ -8,14 +8,15 @@ import { periodRange } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { secondaryButton } from '../ui/parts'
 
-type Report = { id: string; label: string; dates: 'range' | 'asOf' }
+type Report = { id: string; label: string; dates: 'range' | 'asOf'; basis?: true }
+type Basis = 'accrual' | 'cash'
 
 const REPORTS: Report[] = [
 	{ id: 'journal', label: 'Journal: one row for each line', dates: 'range' },
 	{ id: 'general-ledger', label: 'General ledger', dates: 'range' },
 	{ id: 'trial-balance', label: 'Trial balance', dates: 'asOf' },
-	{ id: 'profit-and-loss', label: 'Profit and loss', dates: 'range' },
-	{ id: 'balance-sheet', label: 'Balance Sheet', dates: 'asOf' },
+	{ id: 'profit-and-loss', label: 'Profit and loss', dates: 'range', basis: true },
+	{ id: 'balance-sheet', label: 'Balance Sheet', dates: 'asOf', basis: true },
 	{ id: 'receivables-aging', label: 'Receivables aging', dates: 'asOf' },
 	{ id: 'payables-aging', label: 'Payables aging', dates: 'asOf' },
 ]
@@ -45,7 +46,9 @@ function minorUnits(value: string, scale: number) {
  */
 export function ExportsPage() {
 	const books = useBooks()
-	const { fiscalYearStartMonth: startMonth, currency, currencyScale } = books.books
+	const { fiscalYearStartMonth: startMonth, currency, currencyScale, reportBasis } = books.books
+	// The basis the owner files taxes on, until the reader chooses another.
+	const [basis, setBasis] = useState<Basis>(reportBasis ?? 'accrual')
 	const currentYear = Number(periodRange('year', books.today, startMonth).to!.slice(0, 4))
 	const years = Array.from({ length: 6 }, (_, index) => currentYear - index)
 	// The last fiscal year that has ended.
@@ -61,7 +64,10 @@ export function ExportsPage() {
 	const [from, setFrom] = useState(yearRange.from!)
 	const [to, setTo] = useState(books.today)
 	const [asOf, setAsOf] = useState(books.today)
-	const csvParams: Record<string, string> = report.dates === 'range' ? { from, to } : { asOf }
+	const csvParams: Record<string, string> = {
+		...(report.dates === 'range' ? { from, to } : { asOf }),
+		...(report.basis && basis === 'cash' ? { basis } : {}),
+	}
 	const csvValid = report.dates === 'range' ? Boolean(from && to && from <= to) : Boolean(asOf)
 
 	const download = useMutation({
@@ -76,6 +82,16 @@ export function ExportsPage() {
 			<span className="text-muted-foreground">Saved {download.data}.</span>
 		) : null
 
+	const basisSelect = (
+		<label className={label}>
+			Basis
+			<select className={input} value={basis} onChange={(event) => setBasis(event.target.value as Basis)}>
+				<option value="accrual">Accrual</option>
+				<option value="cash">Cash</option>
+			</select>
+		</label>
+	)
+
 	return (
 		<Layout title="Exports">
 			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
@@ -86,13 +102,14 @@ export function ExportsPage() {
 						</h2>
 						<p className="text-muted-foreground mt-1 text-[13px]">
 							One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
-							above an amount for 1099 review, the close status, and the Journal in Beancount. Its manifest lists each file and the checks it ran against the reports.
+							above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
+							manifest lists each file and the checks it ran against the reports.
 						</p>
 						<form
 							className="mt-4 flex flex-wrap items-end gap-3"
 							onSubmit={(event) => {
 								event.preventDefault()
-								if (thresholdMinor) download.mutate({ kind: 'year-end', path: 'year-end', params: { fiscalYear: String(year), threshold: thresholdMinor } })
+								if (thresholdMinor) download.mutate({ kind: 'year-end', path: 'year-end', params: { fiscalYear: String(year), threshold: thresholdMinor, basis } })
 							}}
 						>
 							<label className={label}>
@@ -108,6 +125,7 @@ export function ExportsPage() {
 									})}
 								</select>
 							</label>
+							{basisSelect}
 							<label className={label}>
 								List Contacts paid at least ({currency})
 								<input
@@ -167,6 +185,7 @@ export function ExportsPage() {
 									))}
 								</select>
 							</label>
+							{report.basis && basisSelect}
 							{report.dates === 'range' ? (
 								<>
 									<label className={label}>

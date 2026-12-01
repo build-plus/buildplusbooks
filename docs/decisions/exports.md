@@ -46,6 +46,18 @@ balances, its lines of the year add up to the P&L, and each entry balances. The
 Beancount Journal ends with the trial balance and the P&L as balance
 assertions, so `bean-check` recomputes them on its own.
 
+## The basis of the owner
+
+The P&L and the Balance Sheet export on either basis, as their tools do. The
+Journal, the general ledger, and the trial balance are accrual, because the
+Journal is accrual. A year-end package on the cash basis adds the cash-basis
+P&L and Balance Sheet and keeps the accrual files, so the general ledger and
+the Beancount Journal still tie to reports in the package, and the preparer
+sees both bases. A package without a basis follows the `reportBasis` of the
+Books. Extra files cannot change an amount, so the package can follow the
+setting, while a report without a basis stays accrual.
+[Cash-basis reports](./cash-basis-reports.md)
+
 ## Tax identification numbers
 
 The list of Contacts paid at or above a threshold is for 1099 review, which

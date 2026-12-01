@@ -79,6 +79,7 @@ export async function readConfig(db: D1Database, actor: Actor | null): Promise<B
 			taxPayableAccountId: books.taxPayableAccountId,
 			customerCreditAccountId: books.customerCreditAccountId,
 			postedCoding: books.postedCoding,
+			reportBasis: books.reportBasis ?? null,
 		},
 		today: dayIn(books?.timeZone ?? 'UTC'),
 		closedThrough: config.closedThrough,

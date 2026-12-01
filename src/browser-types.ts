@@ -19,6 +19,8 @@ export type BrowserConfig = {
 		customerCreditAccountId: string | null
 		/** When the coding of a posted entry can change: never, after the closed-through date, or in any period. */
 		postedCoding: 'fixed' | 'open_periods' | 'any_period'
+		/** The basis the owner files taxes on, or null when unknown. Reports use accrual unless the reader chooses cash. */
+		reportBasis: 'accrual' | 'cash' | null
 	} | null
 	/** The current day of the Books in their time zone: YYYY-MM-DD. */
 	today: string

@@ -365,11 +365,51 @@ test('Each export matches the live reports, and the year-end package follows the
 		// The tool gives the same manifest without the download.
 		const { manifest: counted, download } = await accountant.call('export_year_end_package', { fiscalYear: 2026, threshold: '60000' })
 		assert.deepEqual({ ...counted, generatedAt: null }, { ...manifest, generatedAt: null })
-		assert.equal(download.url, url + '/exports/year-end?fiscalYear=2026&threshold=60000')
+		assert.equal(download.url, url + '/exports/year-end?fiscalYear=2026&threshold=60000&basis=accrual')
+		assert.equal(manifest.basis, 'accrual')
 		assert.match(file('README.txt'), /The year has not ended/)
 		const close = JSON.parse(file('close-status.json'))
 		assert.equal(close.yearClosed, false)
 		assert.ok(close.review.checks.some(({ check }) => check === 'journal_balances'))
+	})
+
+	await t.test('The P&L and the Balance Sheet export on the cash basis, and the package adds them', async () => {
+		const cashProfit = await viewer.call('get_profit_and_loss', { from: '2026-01-01', to: yearEnd, basis: 'cash' })
+		const cashSheet = await viewer.call('get_balance_sheet', { asOf: yearEnd, basis: 'cash' })
+		// The Invoice is in part paid, so the cash basis differs from the accrual basis.
+		assert.notEqual(cashProfit.netProfit, live.profit.netProfit)
+		const profit = await csv({ report: 'profit-and-loss', from: '2026-01-01', to: yearEnd, basis: 'cash' })
+		checkProfitAndLoss(profit.rows, cashProfit)
+		assert.deepEqual([profit.result.fileName, profit.result.summary.basis], ['cash-basis-profit-and-loss-2026-01-01-to-2026-12-31.csv', 'cash'])
+		checkBalanceSheet((await csv({ report: 'balance-sheet', asOf: yearEnd, basis: 'cash' })).rows, cashSheet)
+		await viewer.refused('export_csv', { report: 'journal', from: '2026-01-01', to: yearEnd, basis: 'cash' }, /journal export has no basis/)
+
+		// On the cash basis the package adds the cash-basis P&L and Balance Sheet. Its other files stay accrual, so they tie to the Journal.
+		const response = await fetch(url + '/exports/year-end?fiscalYear=2026&threshold=60000&basis=cash', {
+			headers: { Authorization: 'Bearer ' + viewer.token },
+		})
+		assert.equal(response.status, 200, await response.clone().text())
+		const files = unzip(new Uint8Array(await response.arrayBuffer()))
+		const file = (name) => files.get('year-end-2026/' + name)
+		assert.deepEqual([...files.keys()].slice(0, 5).map((name) => name.slice('year-end-2026/'.length)), [
+			'trial-balance.csv', 'profit-and-loss.csv', 'balance-sheet.csv', 'cash-basis-profit-and-loss.csv', 'cash-basis-balance-sheet.csv',
+		])
+		checkProfitAndLoss(parseCsv(file('profit-and-loss.csv')), live.profit)
+		checkProfitAndLoss(parseCsv(file('cash-basis-profit-and-loss.csv')), cashProfit)
+		checkBalanceSheet(parseCsv(file('cash-basis-balance-sheet.csv')), cashSheet)
+		const manifest = JSON.parse(file('manifest.json'))
+		assert.equal(manifest.basis, 'cash')
+		assert.deepEqual(manifest.checks.filter(({ passed }) => !passed), [])
+		assert.ok(['cash_basis_balance_sheet_balances', 'cash_basis_profit_and_loss_matches_balance_sheet']
+			.every((name) => manifest.checks.some(({ check }) => check === name)))
+		assert.equal(manifest.totals.cashBasis.profitAndLoss.netProfit, cashProfit.netProfit)
+		assert.match(file('README.txt'), /The owner files on the cash basis/)
+
+		// Left out, the basis of the package is the reportBasis of the Books, and its download keeps that basis.
+		await owner.call('configure_books', { reportBasis: 'cash' })
+		const { manifest: counted, download } = await viewer.call('export_year_end_package', { fiscalYear: 2026, threshold: '60000' })
+		assert.deepEqual([counted.basis, new URL(download.url).searchParams.get('basis')], ['cash', 'cash'])
+		await owner.call('configure_books', { reportBasis: null })
 	})
 
 	await t.test('Contacts paid at or above the threshold show their tax IDs only to an owner or an accountant', async () => {

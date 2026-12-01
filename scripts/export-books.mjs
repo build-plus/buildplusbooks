@@ -9,11 +9,12 @@ import { pipeline } from 'node:stream/promises'
 //
 //   npm run export -- csv journal --from 2026-01-01 --to 2026-12-31
 //   npm run export -- csv trial-balance --as-of 2026-12-31
-//   npm run export -- year-end --fiscal-year 2026 --threshold 200000
+//   npm run export -- csv profit-and-loss --from 2026-01-01 --to 2026-12-31 --basis cash
+//   npm run export -- year-end --fiscal-year 2026 --threshold 200000 --basis cash
 //
 // Add --out <file> to choose the file. The default is exports/<name>.
 
-const usage = 'Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run export -- csv <report> [--from D --to D | --as-of D] or npm run export -- year-end --fiscal-year YYYY --threshold <minor units>.'
+const usage = 'Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run export -- csv <report> [--from D --to D | --as-of D] [--basis cash] or npm run export -- year-end --fiscal-year YYYY --threshold <minor units> [--basis cash].'
 
 function options(args) {
 	const values = {}
@@ -46,7 +47,7 @@ async function run() {
 	const query = new URLSearchParams()
 	for (const [flag, value] of Object.entries(flags)) {
 		const name = { 'as-of': 'asOf', 'fiscal-year': 'fiscalYear' }[flag] ?? flag
-		if (!['from', 'to', 'asOf', 'fiscalYear', 'threshold'].includes(name)) throw new Error('Unknown option --' + flag + '. ' + usage)
+		if (!['from', 'to', 'asOf', 'fiscalYear', 'threshold', 'basis'].includes(name)) throw new Error('Unknown option --' + flag + '. ' + usage)
 		query.set(name, value)
 	}
 	const url = new URL('/exports/' + (kind === 'csv' ? 'csv/' + encodeURIComponent(report ?? '') : 'year-end'), process.env.LEDGER_URL)

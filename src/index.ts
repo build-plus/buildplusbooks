@@ -435,9 +435,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_account_ledger', 'Read the lines of one Ledger Account in Journal order with the balance after each line. Optional coding, codingAsOf, and contactId filters select the lines of one P&L column or row.', accountLedgerSchema, (args) => getAccountLedger(db, args))
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
-	tool('viewer', 'export_csv', 'Export a CSV file of the Journal (one row per line with entry number, dates, memo, contact, account, debit, credit, coding, and posted by), the general ledger, the trial balance, the P&L, the Balance Sheet, or an aging report. Amounts match the reports of the same dates. The result has the row count, the totals, the CSV text when it is at most 100,000 characters, and the download URL for the file. Download larger files with the repository CLI: npm run export.', exportCsvSchema, async (args) => {
+	tool('viewer', 'export_csv', 'Export a CSV file of the Journal (one row per line with entry number, dates, memo, contact, account, debit, credit, coding, and posted by), the general ledger, the trial balance, the P&L, the Balance Sheet, or an aging report. Amounts match the reports of the same dates and basis. The result has the row count, the totals, the CSV text when it is at most 100,000 characters, and the download URL for the file. Download larger files with the repository CLI: npm run export.', exportCsvSchema, async (args) => {
 		const result = await exportCsvText(db, args, 100_000)
-		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf })
+		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf, basis: args.basis })
 			.filter((entry): entry is [string, string] => entry[1] !== undefined))
 		return {
 			...result,
@@ -448,15 +448,16 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 			},
 		}
 	})
-	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end.', yearEndPackageSchema, async (args) => {
+	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. On the cash basis it also holds the cash-basis P&L and Balance Sheet. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end.', yearEndPackageSchema, async (args) => {
 		const manifest = await countYearEndPackage(db, args, { actor, taxKeys })
-		const query = new URLSearchParams({ fiscalYear: String(args.fiscalYear), threshold: args.threshold })
+		// The download names the basis of the manifest, so a change of reportBasis between the two does not change the package.
+		const query = new URLSearchParams({ fiscalYear: String(args.fiscalYear), threshold: args.threshold, basis: manifest.basis })
 		return {
 			manifest,
 			download: {
 				url: url.origin + '/exports/year-end?' + query,
 				headers: { Authorization: 'Bearer <your token>' },
-				command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold}`,
+				command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold} --basis ${manifest.basis}`,
 				note: 'The download reads the Books again. Its manifest.json is the record of the package.',
 			},
 		}

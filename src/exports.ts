@@ -3,7 +3,9 @@ import { type Actor, hasRole } from './actor'
 import { type BeancountAccount, BeancountWriter, decimal } from './beancount'
 import { getPayablesAging } from './bills'
 import { getCloseStatus } from './close'
+import type { Basis } from './cash'
 import {
+	basisSchema,
 	type Books,
 	checkDateRange,
 	currentBooks,
@@ -38,6 +40,8 @@ export const exportCsvSchema = z.strictObject({
 	from: date.optional(),
 	to: date.optional(),
 	asOf: date.optional(),
+	basis: basisSchema.optional()
+		.describe('accrual (the default) or cash, for profit-and-loss and balance-sheet. The Journal, the general ledger, and the trial balance are accrual. Pass the reportBasis of the Books.'),
 })
 
 const threshold = z.string().regex(/^(0|[1-9]\d{0,15})$/, 'Use a non-negative integer amount in minor units.')
@@ -46,6 +50,8 @@ export const yearEndPackageSchema = z.strictObject({
 		.describe('The calendar year in which the fiscal year ends. With a fiscal year that starts in July, 2026 is 2025-07-01 to 2026-06-30.'),
 	threshold: threshold
 		.describe('List each Contact paid this amount or more in the fiscal year, in minor units, for 1099 review. Example: "200000" for 2,000.00.'),
+	basis: basisSchema.optional()
+		.describe('With cash, the package also holds the P&L and the Balance Sheet on the cash basis. Its other files stay accrual, so they tie to the Journal. Left out, the package follows the reportBasis of the Books.'),
 })
 /** The year-end package from the search parameters of a download. */
 export const yearEndQuerySchema = yearEndPackageSchema.extend({ fiscalYear: z.coerce.number().int().min(1900).max(9998) })
@@ -676,14 +682,21 @@ function need<Value>(value: Value | undefined, message: string): Value {
 /** The file name of a CSV export, such as `trial-balance-2026-12-31.csv`. */
 export function csvFileName(input: z.infer<typeof exportCsvSchema>, asOf?: string) {
 	const dates = input.from && input.to ? `${input.from}-to-${input.to}` : input.asOf ?? asOf ?? ''
-	return `${input.report}${dates ? '-' + dates : ''}.csv`
+	return `${input.basis === 'cash' ? 'cash-basis-' : ''}${input.report}${dates ? '-' + dates : ''}.csv`
 }
+
+/** The reports with a cash basis. The Journal, the general ledger, and the trial balance are accrual, and aging has no basis. */
+const basisReports: CsvReport[] = ['profit-and-loss', 'balance-sheet']
 
 /** Writes one CSV export to the sink. The caller finishes the sink. */
 export async function exportCsv(db: D1Database, input: z.infer<typeof exportCsvSchema>, sink: ExportSink): Promise<CsvResult> {
 	const books = await requireBooks(db)
 	const scale = books.currencyScale
 	const { report } = input
+	const basis: Basis = input.basis ?? 'accrual'
+	if (input.basis && !basisReports.includes(report)) {
+		throw new LedgerError(`basis applies to profit-and-loss and balance-sheet. The ${report} export has no basis.`)
+	}
 	const range = () => {
 		const from = need(input.from, `The ${report} export needs from and to.`)
 		const to = need(input.to, `The ${report} export needs from and to.`)
@@ -727,12 +740,12 @@ export async function exportCsv(db: D1Database, input: z.infer<typeof exportCsvS
 		summary = { asOf: trial.asOf, totalDebit: trial.totalDebit, totalCredit: trial.totalCredit }
 		write = (file) => writeTrialBalance(file, trial, scale)
 	} else if (report === 'profit-and-loss') {
-		const profit = await getProfitAndLoss(db, range())
-		summary = { from: profit.from, to: profit.to, revenue: profit.revenue, expenses: profit.expenses, netProfit: profit.netProfit }
+		const profit = await getProfitAndLoss(db, { ...range(), basis })
+		summary = { basis, from: profit.from, to: profit.to, revenue: profit.revenue, expenses: profit.expenses, netProfit: profit.netProfit }
 		write = (file) => writeProfitAndLoss(file, profit, scale)
 	} else if (report === 'balance-sheet') {
-		const sheet = await getBalanceSheet(db, { asOf: asOf() })
-		summary = { asOf: sheet.asOf, assets: sheet.assets, liabilities: sheet.liabilities, equity: sheet.equity }
+		const sheet = await getBalanceSheet(db, { asOf: asOf(), basis })
+		summary = { basis, asOf: sheet.asOf, assets: sheet.assets, liabilities: sheet.liabilities, equity: sheet.equity }
 		write = (file) => writeBalanceSheet(file, sheet, scale)
 	} else {
 		const aging = report === 'receivables-aging'
@@ -781,8 +794,10 @@ export async function yearEndPackage(
 	const scale = books.currencyScale
 	const { money } = amounts(scale)
 	const generatedAt = new Date().toISOString()
+	// The basis the owner files on. The cash basis adds its P&L and Balance Sheet, and the other files stay accrual.
+	const basis: Basis = input.basis ?? books.reportBasis ?? 'accrual'
 	const { through, value: reports } = await stable(db, async () => {
-		const [config, trial, opening, profit, sheet, receivables, payables] = await Promise.all([
+		const [config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet] = await Promise.all([
 			getBooksConfig(db),
 			getTrialBalance(db, { asOf: to }),
 			getTrialBalance(db, { asOf: dayBefore(from) }),
@@ -790,17 +805,19 @@ export async function yearEndPackage(
 			getBalanceSheet(db, { asOf: to }),
 			getReceivablesAging(db, { asOf: to }),
 			getPayablesAging(db, { asOf: to }),
+			basis === 'cash' ? getProfitAndLoss(db, { from, to, basis }) : null,
+			basis === 'cash' ? getBalanceSheet(db, { asOf: to, basis }) : null,
 		])
 		const closedThrough = config.closedThrough
 		const close = closedThrough && closedThrough >= to
 			? await getCloseStatus(db, {})
 			: await getCloseStatus(db, { periodEnd: to })
-		return { config, trial, opening, profit, sheet, receivables, payables, close }
+		return { config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close }
 	})
 	const count = await lineCount(db, from, to, through)
 	checkSize(count.lines, `Fiscal year ${input.fiscalYear}`)
 	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold) })
-	const { config, trial, opening, profit, sheet, receivables, payables, close } = reports
+	const { config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close } = reports
 	const today = dayIn(books.timeZone)
 	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
 	const folder = `year-end-${input.fiscalYear}/`
@@ -817,6 +834,11 @@ export async function yearEndPackage(
 	await add('trial-balance.csv', `Trial balance at the end of ${to}.`, (file) => writeTrialBalance(file, trial, scale))
 	await add('profit-and-loss.csv', `Profit and loss from ${from} to ${to}.`, (file) => writeProfitAndLoss(file, profit, scale))
 	await add('balance-sheet.csv', `Balance Sheet at the end of ${to}.`, (file) => writeBalanceSheet(file, sheet, scale))
+	if (cashProfit && cashSheet) {
+		await add('cash-basis-profit-and-loss.csv', `Profit and loss from ${from} to ${to} on the cash basis: Invoice revenue and Bill costs count when paid.`,
+			(file) => writeProfitAndLoss(file, cashProfit, scale))
+		await add('cash-basis-balance-sheet.csv', `Balance Sheet at the end of ${to} on the cash basis.`, (file) => writeBalanceSheet(file, cashSheet, scale))
+	}
 	let ledger!: GeneralLedgerResult
 	await add('general-ledger.csv', `Each account: its balance before ${from}, each line of the year with the balance after it, and its balance at ${to}. Balances are debit positive.`, async (file) => {
 		ledger = await writeGeneralLedger(db, file, { from, to, through, scale, accounts: trial.accounts })
@@ -861,6 +883,23 @@ export async function yearEndPackage(
 			detail: `Assets ${sheet.assets}, liabilities ${sheet.liabilities}, equity ${sheet.equity}.`,
 		},
 		{
+			check: 'profit_and_loss_matches_balance_sheet',
+			passed: profit.netProfit === sheet.currentYearEarnings,
+			detail: `Net profit ${profit.netProfit}, current year earnings ${sheet.currentYearEarnings}.`,
+		},
+		...cashProfit && cashSheet ? [
+			{
+				check: 'cash_basis_balance_sheet_balances',
+				passed: BigInt(cashSheet.assets) === BigInt(cashSheet.liabilities) + BigInt(cashSheet.equity),
+				detail: `Assets ${cashSheet.assets}, liabilities ${cashSheet.liabilities}, equity ${cashSheet.equity}.`,
+			},
+			{
+				check: 'cash_basis_profit_and_loss_matches_balance_sheet',
+				passed: cashProfit.netProfit === cashSheet.currentYearEarnings,
+				detail: `Net profit ${cashProfit.netProfit}, current year earnings ${cashSheet.currentYearEarnings}.`,
+			},
+		] : [],
+		{
 			check: 'general_ledger_opens_at_trial_balance',
 			passed: !openingDiffers.length,
 			detail: openingDiffers.length ? 'Accounts that differ: ' + openingDiffers.join(', ') : `Each opening balance equals the trial balance at the end of ${dayBefore(from)}.`,
@@ -894,7 +933,7 @@ export async function yearEndPackage(
 		generatedAt,
 		generatedBy: { name: context.actor.name, role: context.actor.role },
 		throughEntryNumber: through,
-		basis: 'accrual',
+		basis,
 		amounts: `CSV files use decimals with ${scale} places. This manifest and close-status.json use integer strings in minor units.`,
 		contactsPaid: {
 			threshold: input.threshold,
@@ -914,6 +953,15 @@ export async function yearEndPackage(
 			payablesAging: { total: payables.totals.total, unlinkedBalance: payables.unlinkedBalance },
 			generalLedger: { lines: ledger.lines, debit: ledger.debit, credit: ledger.credit },
 			journal: { entries: beancount.entries, lines: count.lines },
+			...cashProfit && cashSheet && {
+				cashBasis: {
+					profitAndLoss: { revenue: cashProfit.revenue, expenses: cashProfit.expenses, netProfit: cashProfit.netProfit },
+					balanceSheet: {
+						assets: cashSheet.assets, liabilities: cashSheet.liabilities, equity: cashSheet.equity,
+						retainedEarnings: cashSheet.retainedEarnings, currentYearEarnings: cashSheet.currentYearEarnings,
+					},
+				},
+			},
 		},
 		checks,
 		files: [] as typeof files,
@@ -932,6 +980,7 @@ export async function yearEndPackage(
 }
 
 function readme(manifest: {
+	basis: Basis
 	books: { name: string; currency: string }; fiscalYear: { year: number; from: string; to: string; ended: boolean; closed: boolean; closedThrough: string | null }
 	generatedAt: string; generatedBy: { name: string; role: string }; throughEntryNumber: number
 	contactsPaid: { threshold: string; contacts: number; taxIds: string }; checks: Check[]
@@ -945,7 +994,10 @@ function readme(manifest: {
 	const failed = manifest.checks.filter(({ passed }) => !passed)
 	return [
 		`Year-end package of ${books.name}`,
-		`Fiscal year ${fiscalYear.year}: ${fiscalYear.from} to ${fiscalYear.to}. Accrual basis. Amounts in ${books.currency}.`,
+		`Fiscal year ${fiscalYear.year}: ${fiscalYear.from} to ${fiscalYear.to}. Amounts in ${books.currency}.`,
+		manifest.basis === 'cash'
+			? 'The owner files on the cash basis. cash-basis-profit-and-loss.csv and cash-basis-balance-sheet.csv are the cash basis: Invoice revenue and Bill costs count when paid. The other files are accrual, so they tie to the Journal.'
+			: 'Accrual basis.',
 		`Written ${manifest.generatedAt} for ${manifest.generatedBy.name} (${manifest.generatedBy.role}), through Journal Entry ${manifest.throughEntryNumber}.`,
 		'',
 		status,

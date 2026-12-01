@@ -541,8 +541,11 @@ posts no closing entry. See the [period close decision](./decisions/period-close
 Owners and accountants take the Books away as CSV files and, at the year end,
 as one zip for the tax preparer. A viewer or a higher role exports, the same
 as for the reports. Each report file writes the result of its report tool, so
-its amounts are the amounts of the live report of the same dates. Exports use
-the accrual basis.
+its amounts are the amounts of the live report of the same dates and basis.
+The P&L and the Balance Sheet take `basis` (`accrual` by default, or `cash`),
+and a cash-basis file name starts with `cash-basis-`. The Journal, the general
+ledger, and the trial balance are accrual, and the aging reports have no
+basis.
 
 ### CSV files
 
@@ -571,7 +574,8 @@ July, `2026` is 2025-07-01 to 2026-06-30. The zip holds one folder,
 
 | File | Holds |
 | --- | --- |
-| `trial-balance.csv`, `profit-and-loss.csv`, `balance-sheet.csv` | The reports of the year and at its last day |
+| `trial-balance.csv`, `profit-and-loss.csv`, `balance-sheet.csv` | The reports of the year and at its last day, on the accrual basis |
+| `cash-basis-profit-and-loss.csv`, `cash-basis-balance-sheet.csv` | On the cash basis only: the P&L and the Balance Sheet on the cash basis |
 | `general-ledger.csv` | Each account through the year, as in the CSV export |
 | `receivables-aging.csv`, `payables-aging.csv` | The open documents at the last day |
 | `contacts-paid.csv` | Each Contact paid `threshold` or more in the year, for 1099 review |
@@ -579,6 +583,12 @@ July, `2026` is 2025-07-01 to 2026-06-30. The zip holds one folder,
 | `journal.beancount` | Each entry of the year in Beancount, after an opening entry with each balance before the year, and the trial balance and P&L as balance assertions |
 | `README.txt` | What each file holds, whether the year is closed, and the result of the checks |
 | `manifest.json` | Each file with its rows and bytes, the totals, and the checks |
+
+`basis` is the basis the owner files on. Left out, it is the `reportBasis`
+of the Books, and accrual when that is unknown. On the cash basis the package
+adds the two cash-basis files. Its other files stay accrual, so they tie to
+the Journal. The download address from the tool names the basis of its
+manifest.
 
 `threshold` is in minor units: `"200000"` lists Contacts paid 2,000.00 or
 more. A payment is a credit to an Asset account on an entry that names the
@@ -597,8 +607,10 @@ file has no tax ID column, not even the last four characters. Keep a package
 with tax IDs as private as a tax return.
 
 The package checks its own files: the trial balance and the Balance Sheet
-balance, the general ledger opens and closes at the trial balances, its lines
-of the year add up to the P&L, and each entry balances. `manifest.json` lists
+balance, the net profit of the P&L is the current year earnings of the Balance
+Sheet, the general ledger opens and closes at the trial balances, its lines of
+the year add up to the P&L, and each entry balances. On the cash basis it
+checks the cash-basis Balance Sheet and P&L the same way. `manifest.json` lists
 each check and its result. The tool returns the same manifest without the
 download. Close the year before you send the package. A package of a year
 that is not closed says so in its README, because entries of the year can
