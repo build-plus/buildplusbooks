@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash, createHmac } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -1362,6 +1363,94 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			assert.equal((await fetch(url + '/ledger/api/entries', { method, headers: { Cookie: cookie } })).status, 405)
 		}
 		assert.equal((await fetch(url + '/mcp', { method: 'POST', headers: { Cookie: cookie } })).status, 401)
+	})
+
+	await t.test('A browser session ends at sign-out, and sign-in stops after repeated failures', async () => {
+		const signIn = (token, ip, origin = url) => fetch(url + '/ledger/login', {
+			redirect: 'manual', method: 'POST', body: new URLSearchParams({ token }),
+			headers: { Origin: origin, ...(ip ? { 'CF-Connecting-IP': ip } : {}) },
+		})
+		const opens = async (cookie) => (await fetch(url + '/ledger/api/config', { headers: { Cookie: cookie } })).status === 200
+		const login = await signIn(viewToken)
+		assert.equal(login.status, 303)
+		// The cookie holds a random token. Lax keeps the session on a link from another site into the Ledger.
+		const setCookie = login.headers.get('set-cookie')
+		assert.match(setCookie, /^ledger_view=[a-f0-9]{64}; Path=\/ledger; HttpOnly; SameSite=Lax; Max-Age=43200$/)
+		const cookie = setCookie.split(';')[0]
+		const sessionTokens = [cookie.split('=')[1]]
+		assert.equal(await opens(cookie), true)
+		// A page of another site cannot sign out.
+		const foreign = await fetch(url + '/ledger/logout', { redirect: 'manual', method: 'POST', headers: { Cookie: cookie, Origin: 'https://example.com' } })
+		assert.equal(foreign.status, 403)
+		assert.equal(await opens(cookie), true)
+		// Sign-out ends the session in the database. A copy of the cookie no longer opens the Ledger.
+		const logout = await fetch(url + '/ledger/logout', { redirect: 'manual', method: 'POST', headers: { Cookie: cookie, Origin: url } })
+		assert.equal(logout.status, 303)
+		assert.match(logout.headers.get('set-cookie'), /^ledger_view=; .*Max-Age=0/)
+		assert.equal((await fetch(url + '/ledger/api/config', { headers: { Cookie: cookie } })).status, 401)
+		assert.match(await (await fetch(url + '/ledger', { headers: { Cookie: cookie } })).text(), /Enter the view token/)
+		// A signed cookie of the earlier stateless sessions opens nothing.
+		const stateless = 'ledger_view=view-token.' + (Math.floor(Date.now() / 1000) + 3600) + '.' + 'a'.repeat(64)
+		assert.equal(await opens(stateless), false)
+		// A session of a grant ends when the grant is revoked.
+		const grant = await call('grant_access', { name: 'Browser session viewer', kind: 'person', role: 'viewer' })
+		const grantCookie = (await signIn(grant.token)).headers.get('set-cookie').split(';')[0]
+		sessionTokens.push(grantCookie.split('=')[1])
+		assert.equal(await opens(grantCookie), true)
+		await call('revoke_access', { grantId: grant.grant.id, reason: 'The browser session test ended' })
+		assert.equal(await opens(grantCookie), false)
+
+		const database = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+		t.after(() => database.close())
+		const hash = (value) => createHash('sha256').update(value).digest('hex')
+		const mac = (secret, token) => createHmac('sha256', secret).update('session:' + token).digest('hex')
+		assert.ok(database.prepare('SELECT ended_at FROM browser_sessions WHERE token_hash = ?').get(hash(sessionTokens[0])).ended_at)
+		assert.throws(() => database.prepare('UPDATE browser_sessions SET ended_at = NULL WHERE token_hash = ?').run(hash(sessionTokens[0])), /browser_session_fixed/)
+		// A session of the view token ends when the view token or the owner token changes.
+		const insert = database.prepare(`
+			INSERT INTO browser_sessions (token_hash, grant_id, secret_mac, created_at, expires_at) VALUES (?, NULL, ?, ?, ?)
+		`)
+		const now = new Date()
+		const later = new Date(now.getTime() + 3600_000).toISOString()
+		for (const [token, secret, expected] of [
+			['1'.repeat(64), agentToken + '\n' + viewToken, true],
+			['2'.repeat(64), agentToken + '\n' + 'an-earlier-view-token', false],
+			['3'.repeat(64), 'an-earlier-owner-token\n' + viewToken, false],
+		]) {
+			insert.run(hash(token), mac(secret, token), now.toISOString(), later)
+			assert.equal(await opens('ledger_view=' + token), expected, secret)
+		}
+
+		// Ten failures from one client in 15 minutes stop its sign-in, even with a correct token.
+		const ip = '203.0.113.7'
+		for (let attempt = 1; attempt <= 10; attempt++) {
+			assert.equal((await signIn('wrong-token-' + attempt, ip)).status, 401, 'attempt ' + attempt)
+		}
+		const limited = await signIn('wrong-token-11', ip)
+		assert.equal(limited.status, 429)
+		const retryAfter = Number(limited.headers.get('retry-after'))
+		assert.ok(retryAfter > 0 && retryAfter <= 900, String(retryAfter))
+		assert.match(await limited.text(), /Too many sign-ins failed\. Try again in 1[45] minutes\./)
+		assert.equal((await signIn(viewToken, ip)).status, 429)
+		// A page of another site still cannot sign in, and another client still can.
+		assert.equal((await signIn(viewToken, ip, 'https://example.com')).status, 403)
+		const other = await signIn(viewToken, '198.51.100.4')
+		assert.equal(other.status, 303)
+		sessionTokens.push(other.headers.get('set-cookie').split(';')[0].split('=')[1])
+		// Once the failures leave the window, the client can sign in again.
+		database.prepare("UPDATE browser_login_failures SET failed_at = '2000-01-01T00:00:00.000Z'").run()
+		assert.equal((await signIn(viewToken, ip)).status, 303)
+		assert.equal(database.prepare('SELECT COUNT(*) AS count FROM browser_login_failures').get().count, 0)
+
+		// The tables hold hashes only: no session token, no token of access, and no IP address.
+		const sessions = database.prepare('SELECT * FROM browser_sessions').all()
+		const failures = database.prepare('SELECT * FROM browser_login_failures').all()
+		assert.ok(sessions.length >= sessionTokens.length)
+		const stored = JSON.stringify([sessions, failures])
+		for (const secret of [...sessionTokens, viewToken, agentToken, grant.token, ip, '198.51.100.4', '127.0.0.1']) {
+			assert.equal(stored.includes(secret), false, secret)
+		}
+		for (const token of sessionTokens) assert.ok(sessions.some(({ token_hash }) => token_hash === hash(token)))
 	})
 
 	let ledgerFile
