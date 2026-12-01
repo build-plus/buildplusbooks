@@ -144,6 +144,17 @@ import {
 	yearEndPackageSchema,
 	yearEndQuerySchema,
 } from './exports'
+import {
+	documentsFor,
+	entryRefs,
+	getDocument,
+	getDocumentSchema,
+	listDocuments,
+	listDocumentsSchema,
+	requireBucket,
+	retention,
+	serveDownload,
+} from './storage'
 import { type ExportSink, StreamSink, ZipWriter } from './zip'
 import { RELEASES, VERSION } from './version'
 import { renderLogin } from './views'
@@ -164,6 +175,8 @@ interface Env {
 	DB: D1Database
 	/** The built browser app: its page and its scripts and styles under /ledger/assets. */
 	ASSETS?: Fetcher
+	/** The R2 bucket of the documents. Without it, the Books store no file and the rest works. */
+	DOCUMENTS?: R2Bucket
 	LEDGER_AGENT_TOKEN?: string
 	LEDGER_VIEW_TOKEN?: string
 	LEDGER_TAX_KEY?: string
@@ -432,14 +445,19 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		})
 	}
 	const db = env.DB
+	const bucket = env.DOCUMENTS
 	const taxKeys = { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN }
 	const none = z.object({})
 	tool('viewer', 'get_my_access', 'Read the name and role of your access.', none, async () => currentActor())
 	const booksConfigSchema = z.object({ view: z.enum(['summary', 'full']).default('full') })
-	tool('viewer', 'get_books_config', 'Read the Books settings, closed-through date, tax key status, and deployment version. Use view summary at startup. The default full view also includes the chart of accounts and coding dimensions.', booksConfigSchema, async ({ view }) => ({
+	tool('viewer', 'get_books_config', 'Read the Books settings, closed-through date, tax key status, whether the Books store documents, and deployment version. Use view summary at startup. The default full view also includes the chart of accounts and coding dimensions.', booksConfigSchema, async ({ view }) => ({
 		...(view === 'summary' ? await getBooksSummary(db) : await getBooksConfig(db)),
 		// How the tax registration numbers are encrypted, with a warning while they depend on the owner token.
 		taxIds: await taxIdStatus(db, taxKeys),
+		// Whether this Worker has a bucket for documents, and how long a document stored today is kept.
+		documents: bucket
+			? { stored: true, retentionYears: (await retention(db)).years }
+			: { stored: false },
 		// The Worker does not call out. The agent compares the version with the tag_name of the latest release.
 		deployment: { version: VERSION, latestRelease: RELEASES.latest, releases: RELEASES.page },
 	}))
@@ -456,7 +474,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('accountant', 'review_journal_entries', 'Record your review of posted Journal Entries: you checked the accounts, the amounts, the dates, and the support of each one. A review is permanent. The grant that posted an entry does not review it. With the dualControl setting of the Books, a close checks that each manual entry of the period has a review: get_close_status with periodEnd lists the entries that wait in the manual_entries_reviewed check.', reviewJournalEntriesSchema, (args) => reviewJournalEntries(db, args))
 	tool('bookkeeper', 'recode_journal_entry', 'Change the coding of lines of a posted Journal Entry. For each line, give a value to set a dimension and null to remove it. Required coding stays. The reversal or the original of the entry takes the same change unless includeReversal is false, and the line of its Invoice or Bill follows. The postedCoding setting of the Books allows the change in the open period (the default), in any period, or never. The entry records each change and who made it.', recodeJournalEntrySchema, (args) => recodeJournalEntry(db, args))
 	tool('viewer', 'list_journal_entries', 'List posted entries by date and optional Ledger Account. Use the returned cursor for the next page.', listJournalEntriesSchema, (args) => listJournalEntries(db, args))
-	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it. reversedByEntryId names its reversal, and reclassedBy lists the entries with the source reclass that move its amounts to another account.', getJournalEntrySchema, (args) => getJournalEntry(db, args.entryId))
+	tool('viewer', 'get_journal_entry', 'Read a posted Journal Entry with its lines, source references, coding changes, and the person or agent that posted it. reversedByEntryId names its reversal, and reclassedBy lists the entries with the source reclass that move its amounts to another account. documents lists the stored files that support the entry, its statement rows, and their statement files: read one with get_document.', getJournalEntrySchema, async (args) => ({
+		...await getJournalEntry(db, args.entryId), documents: await documentsFor(db, await entryRefs(db, args.entryId)),
+	}))
 	tool('viewer', 'get_profit_and_loss', 'Read the P&L for an inclusive date range, on the accrual basis (the default) or with basis cash. The plain report and each period of compareWith also give the steps from the section of each account: operatingRevenue, costOfSales, grossProfit, operatingExpenses, operatingIncome, otherIncome, otherExpenses. Pass the reportBasis of get_books_config unless the user asks for the other basis. Optional: groupBy dimension for a column per coding value, groupBy contact for a row per customer or supplier, compareWith for a column per period, coding to filter lines, codingAsOf for earlier coding. With groupBy dimension or compareWith, each account lists its column amounts in amounts, in the order of columns. With groupBy contact, each row in contacts lists the accounts of that Contact. The plain totals stay at the top and equal the sum of the columns or rows. Pass accountId and the ledgerFilter of a column or row to get_account_ledger to list its lines. A cash-basis report has no ledgerFilter.', profitAndLossReportSchema, (args) => getProfitAndLossReport(db, args))
 	tool('viewer', 'get_balance_sheet', 'Read the Balance Sheet through the given date, on the accrual basis (the default) or with basis cash. Pass the reportBasis of get_books_config unless the user asks for the other basis. On the cash basis, Invoices, Bills, and customer credits leave no receivable, payable, or customer credit balance, and the tax and asset lines of a document count as it is paid. Equity shows retained earnings and the earnings of the fiscal year. The section of each account gives cash, currentAssets, noncurrentAssets, currentLiabilities, and noncurrentLiabilities. Optional: compareWith for a column per earlier or later date, and difference.', balanceSheetReportSchema, (args) => getBalanceSheetReport(db, args))
 	tool('viewer', 'get_cash_flow', 'Read the statement of cash flows of an inclusive date range by the indirect method, on the accrual basis: the net profit, the change of each account that is not cash in its activity (operating, investing, or financing), the net change in cash, and the cash at the start and the end. A positive amount provides cash. It needs at least one account with the section cash. Each account shows its net change, so read get_account_ledger for the gross amounts of an investing or financing account.', cashFlowSchema, (args) => getCashFlow(db, args))
@@ -499,8 +519,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		...await getContact(db, args.contactId), changes: await changesOf(db, 'contact', args.contactId),
 	}))
 	tool('bookkeeper', 'save_invoice', 'Save a draft customer Invoice. Unit prices and tax amounts use minor-unit strings. Each line credits its revenueAccountId at the issue: a Revenue account when the goods or the work are delivered by the issue date, or a Liability account such as deferred revenue when the customer is billed first. Recognize deferred revenue with a Journal Entry as the work is done: a debit to the Liability account and a credit to Revenue.', saveInvoiceSchema, (args) => saveInvoice(db, args))
-	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, each payment, credit, and write-off, and each change to it and who made the change.', getInvoiceSchema, async (args) => ({
+	tool('viewer', 'get_invoice', 'Read a customer Invoice, its posting links, its balance due, each payment, credit, and write-off, each change to it and who made the change, and the documents stored for it.', getInvoiceSchema, async (args) => ({
 		...await getInvoice(db, args.invoiceId), changes: await changesOf(db, 'invoice', args.invoiceId),
+		documents: await documentsFor(db, [{ type: 'invoice', id: args.invoiceId }]),
 	}))
 	tool('viewer', 'list_invoices', 'Find Invoices by status, Contact, or part of the number. Each row shows the total and the balance due.', listInvoicesSchema, (args) => listInvoices(db, args))
 	tool('bookkeeper', 'issue_invoice', 'Finalize a draft Invoice and post its accrual in one operation.', issueInvoiceSchema, (args) => issueInvoice(db, args))
@@ -510,8 +531,9 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'apply_customer_credit', 'Use the credit of a customer from an overpayment to lower the balance due of an Invoice.', applyCustomerCreditSchema, (args) => applyCustomerCredit(db, args))
 	tool('accountant', 'write_off_invoice', 'Write off part or all of the balance due of an Invoice, with a reason. Give allowanceAccountId for the allowance method: the write-off lowers the allowance for credit losses, an Asset account with a credit balance, and posts no expense. Give expenseAccountId for the direct method: an Expense account, such as bad debt, takes the loss. Use the method of the Books: the allowance method for GAAP statements when credit losses are material.', writeOffInvoiceSchema, (args) => writeOffInvoice(db, args))
 	tool('bookkeeper', 'save_bill', 'Save a draft supplier Bill. Each line names an Expense or Asset account.', saveBillSchema, (args) => saveBill(db, args))
-	tool('viewer', 'get_bill', 'Read a supplier Bill, its posting links, its balance due, each payment, and each change to it and who made the change.', getBillSchema, async (args) => ({
+	tool('viewer', 'get_bill', 'Read a supplier Bill, its posting links, its balance due, each payment, each change to it and who made the change, and the documents stored for it, such as the Bill of the supplier.', getBillSchema, async (args) => ({
 		...await getBill(db, args.billId), changes: await changesOf(db, 'bill', args.billId),
+		documents: await documentsFor(db, [{ type: 'bill', id: args.billId }]),
 	}))
 	tool('viewer', 'list_bills', 'Find Bills by status, Contact, or part of the number. Each row shows the total and the balance due.', listBillsSchema, (args) => listBills(db, args))
 	tool('bookkeeper', 'approve_bill', 'Approve a draft Bill and post its cost and payable on the Bill date in one operation.', approveBillSchema, (args) => approveBill(db, args))
@@ -522,11 +544,11 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'run_accounting_scenario', 'Use run_accounting_scenarios with an id for the same detailed check. This name supports earlier clients and records the run with your grant.', runAccountingScenarioSchema, (args) => runAccountingScenario(db, args), false)
 	tool('viewer', 'run_accounting_scenarios', 'Run saved custom scenarios and record each run with your grant. Give an id for one scenario and all its checks, including up to 50 rows that fail a statement rule. Without an id, get a summary of all scenarios with details for failed checks.', runAccountingScenariosSchema, ({ id }) =>
 		id === undefined ? runAccountingScenarios(db) : runAccountingScenario(db, { id }), false)
-	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. A preview row that a statement rule of a custom scenario covers lists it in scenarioRules with its allowedAccountIds. A selected row that posts to another account is refused with the scenario ID, unless the owner approves and the row sets acceptScenarioMismatch to that ID. After a post, scenarioRuns gives the result of each scenario with a rule for a posted row. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
+	tool('viewer', 'import_bank_csv', 'Preview a statement CSV or apply reviewed rows. Prefer the repository CLI for files. The result includes duplicate, correction and match candidates. A row whose entry was reversed shows as reversed_transaction; post or match it again with repostReversed. A preview row that a statement rule of a custom scenario covers lists it in scenarioRules with its allowedAccountIds. A selected row that posts to another account is refused with the scenario ID, unless the owner approves and the row sets acceptScenarioMismatch to that ID. After a post, scenarioRuns gives the result of each scenario with a rule for a posted row. With document storage, a post keeps the CSV as a document linked to the fingerprint of the file, and document gives its ID. Posting, matching and correcting need Bookkeeper access.', importBankCsvSchema, (args) => {
 		if (args.mode === 'post' && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Applying statement rows needs the role bookkeeper or a higher role.', 403)
 		}
-		return importBankCsv(db, args)
+		return importBankCsv(db, args, bucket)
 	}, false)
 	tool('viewer', 'list_changes', 'List the change records of Contacts, Invoices, Bills, the Books settings and chart, and accounting scenarios, latest first. Each record names the grant, the time, the action, and the old and new values of the fields that changed. Filter by entityType, entityId, grantId, and an inclusive UTC date range. Use the returned cursor for the next page. Postings are in the Journal.', listChangesSchema, (args) => listChanges(db, args))
 	tool('viewer', 'get_close_status', 'Read the closed-through date and the close records. With periodEnd, also run the checks of that close and write nothing. The scenarios_pass check runs each custom scenario and lists the ones that fail in scenarioIds.', closeStatusSchema, (args) => getCloseStatus(db, args))
@@ -535,15 +557,35 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('bookkeeper', 'seal_journal', 'Seal the entries posted after the latest seal: store a SHA-256 hash of them, chained to the seal before. A later change to a sealed entry that went around the Worker shows in verify_journal. Seal after each period close and before a year-end package. One call seals at most 20,000 entries: call again while unsealedEntries is above zero. Give the owner the hash of the seal to keep outside the Books.', sealJournalSchema, (args) => sealJournal(db, args))
 	tool('viewer', 'verify_journal', 'Compute each seal of the Journal again from the posted entries and compare it with the stored hash. verified is true when each sealed entry is as it was sealed. failures lists each seal that differs. Entries after the latest seal are not covered: unsealedEntries counts them. Compare latestSeal.hash with the copy that the owner keeps.', verifyJournalSchema, () => verifyJournal(db))
 	tool('bookkeeper', 'record_statement_balance', 'Record the closing balance of a bank or card statement on its statement date, and optionally its opening balance at the start of periodStart. Balances are integer strings in minor units with the sign of the Ledger: debit positive, so a card balance owed is negative. A record is permanent. To correct a value, record it again: the latest record of a date counts, and the reconciliation warns of the change.', recordStatementBalanceSchema, (args) => recordStatementBalance(db, args))
-	tool('viewer', 'reconcile_account', 'Reconcile a bank or card account through a statement date. Returns the ledger balance, the statement balance, the difference and each part of it: outstanding journal lines with no statement row, statement rows with no journal line, statement rows missing from the import, and an opening difference. Exceptions stop the reconciliation. Warnings show a possible duplicate, a possible wrong match, or a changed statement balance. Give statementFile (the statement CSV and the mapping of the import) to list each row of the period that is not imported by name; prefer the repository CLI for files. In the first reconciliation of an account, name the entries before the statement start that the bank had not shown by then in outstandingAtStart. Writes nothing unless complete is true, which stores the reconciliation and needs the role bookkeeper. A warning needs acceptWarnings.', reconcileAccountSchema, (args) => {
+	tool('viewer', 'reconcile_account', 'Reconcile a bank or card account through a statement date. Returns the ledger balance, the statement balance, the difference and each part of it: outstanding journal lines with no statement row, statement rows with no journal line, statement rows missing from the import, and an opening difference. Exceptions stop the reconciliation. Warnings show a possible duplicate, a possible wrong match, or a changed statement balance. Give statementFile (the statement CSV and the mapping of the import) to list each row of the period that is not imported by name; prefer the repository CLI for files. In the first reconciliation of an account, name the entries before the statement start that the bank had not shown by then in outstandingAtStart. Writes nothing unless complete is true, which stores the reconciliation and needs the role bookkeeper. With document storage, a reconciliation that completes keeps its statementFile as a document, and reconciliation.documents lists it. A warning needs acceptWarnings.', reconcileAccountSchema, async (args) => {
 		if (args.complete && !hasRole(actor, 'bookkeeper')) {
 			throw new LedgerError('Completing a reconciliation needs the role bookkeeper or a higher role.', 403)
 		}
-		return reconcileAccount(db, args)
+		const result = await reconcileAccount(db, args, bucket)
+		if (!result.reconciliation) return result
+		const documents = await documentsFor(db, [{ type: 'reconciliation', id: result.reconciliation.id }])
+		return { ...result, reconciliation: { ...result.reconciliation, documents } }
 	}, false)
 	tool('bookkeeper', 'mark_duplicate_statement_row', 'Record that a statement row repeats another row of the same account, such as one transaction in two overlapping exports. Reverse the entry of the repeated row first. The record is permanent: the row leaves the statement and the reconciliation, and the importer shows it as posted with the other row.', markDuplicateStatementRowSchema, (args) => markDuplicateStatementRow(db, args))
 	tool('accountant', 'reopen_reconciliation', 'Reopen the latest completed reconciliation of an account with a reason. The record stays for review. A reconciliation in a closed period reopens after the period reopens.', reopenReconciliationSchema, (args) => reopenReconciliation(db, args))
-	tool('viewer', 'list_reconciliations', 'Read the accounts marked to reconcile with the date each is reconciled through and whether that reconciliation is stale, and the reconciliations and statement balances, latest first.', listReconciliationsSchema, (args) => listReconciliations(db, args))
+	tool('viewer', 'list_reconciliations', 'Read the accounts marked to reconcile with the date each is reconciled through and whether that reconciliation is stale, and the reconciliations and statement balances, latest first, each with the documents stored for it.', listReconciliationsSchema, async (args) => {
+		const result = await listReconciliations(db, args)
+		const documents = await documentsFor(db, [
+			...result.reconciliations.map(({ id }) => ({ type: 'reconciliation' as const, id })),
+			...result.statementBalances.map(({ id }) => ({ type: 'statement_balance' as const, id: String(id) })),
+		])
+		const of = (type: string, id: string) => documents.filter(({ link }) => link.type === type && link.id === id)
+		return {
+			...result,
+			reconciliations: result.reconciliations.map((record) => ({ ...record, documents: of('reconciliation', record.id) })),
+			statementBalances: result.statementBalances.map((balance) => ({ ...balance, documents: of('statement_balance', String(balance.id)) })),
+		}
+	})
+	tool('viewer', 'list_documents', 'List the documents that the Books store, latest first: the statement CSV of each import, statement PDFs, receipts, source files such as the Bill of a supplier, and exports of closed periods. Each row has the SHA-256 hash and the size of the file, who stored it, the date it is kept until, and each record it is linked to. Filter by kind, by one record (entityType and entityId), by the UTC dates it was stored between, or with unlinked true for the documents that wait for a link, such as receipts to match. Use nextCursor as cursor for the next page.', listDocumentsSchema, async (args) => {
+		requireBucket(bucket)
+		return listDocuments(db, args)
+	})
+	tool('viewer', 'get_document', 'Read one document with its links and a signed downloadUrl. The URL downloads the file with no token for 5 minutes, and each call gives a new one: fetch it with curl or the command in the result. Do not write a download URL into a note, a memo, or a record. A purged document has its record and its hash, and no URL.', getDocumentSchema, (args) => getDocument(db, bucket, url.origin, args.documentId))
 	tool('owner', 'list_access', 'Read each grant and revoke of access to the Books.', none, () => listAccess(db))
 	tool('owner', 'grant_access', 'Grant a role to a person or an agent. The result shows the token of the grant once.', grantAccessSchema, (args) => grantAccess(db, args))
 	tool('owner', 'revoke_access', 'End the access of a grant with a reason. The grant stays in the access records.', revokeAccessSchema, (args) => revokeAccess(db, args))
@@ -679,6 +721,19 @@ async function serveBearerExport(request: Request, url: URL, env: Env) {
 	return serveExport(env, url, actor, '/exports/')
 }
 
+/**
+ * The signed paths of the documents. Each takes no token and no session: the
+ * signature in the URL is the permission, and it lasts minutes.
+ */
+async function serveDocuments(request: Request, url: URL, env: Env) {
+	const download = url.pathname.match(/^\/documents\/(doc_[0-9a-f]+)\/download$/)
+	if (download) {
+		if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)
+		return serveDownload(request, url, env.DB, env.DOCUMENTS, download[1]!)
+	}
+	return jsonError('Not found.', 404)
+}
+
 /** The scenarios page and its Markdown file. The Worker renders them with no script. */
 const scenarioPaths = /^\/ledger\/scenarios(?:\.md)?$/
 
@@ -803,6 +858,7 @@ export default {
 		try {
 			if (url.pathname === '/mcp') return await serveMcp(request, url, env)
 			if (url.pathname.startsWith('/exports/')) return await serveBearerExport(request, url, env)
+			if (url.pathname.startsWith('/documents/')) return await serveDocuments(request, url, env)
 			// The scripts and styles of the browser app hold no data of the Books, so they need no session.
 			if (url.pathname.startsWith('/ledger/assets/') && env.ASSETS) {
 				if (request.method !== 'GET' && request.method !== 'HEAD') return jsonError('Method not allowed.', 405)

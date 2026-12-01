@@ -1,0 +1,408 @@
+import { z } from 'zod'
+import { currentActor } from './actor'
+import { dayIn, fiscalYearStart, LedgerError } from './core'
+
+/**
+ * Document storage. A document is a file that the Books keep: a statement
+ * CSV that an import read, the PDF of a statement, a receipt, a source file
+ * such as a Bill from a supplier, or an export of a closed period. The bytes
+ * are in the R2 bucket of the `DOCUMENTS` binding at the key `sha256/<hash>`,
+ * and D1 holds the record of each file. The bucket has no public address:
+ * each upload and download is a path on the Worker with a signature that
+ * lasts minutes. See migrations/0016_document_storage.sql.
+ */
+
+export const documentKinds = ['statement_csv', 'statement_pdf', 'receipt', 'source', 'export'] as const
+export type DocumentKind = (typeof documentKinds)[number]
+
+export const linkTypes = [
+	'statement_file', 'statement_balance', 'statement_row', 'reconciliation', 'journal_entry', 'invoice', 'bill', 'export',
+] as const
+export type LinkType = (typeof linkTypes)[number]
+export type LinkRef = { type: LinkType; id: string }
+
+/** The seconds that a download URL lasts. */
+export const downloadSeconds = 5 * 60
+
+const encoder = new TextEncoder()
+
+export function hex(bytes: ArrayBuffer | Uint8Array) {
+	return Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function unhex(value: string) {
+	const bytes = new Uint8Array(value.length / 2)
+	for (let index = 0; index < bytes.length; index++) bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
+	return bytes
+}
+
+function equal(left: string, right: string) {
+	if (left.length !== right.length) return false
+	let difference = 0
+	for (let index = 0; index < left.length; index++) difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
+	return difference === 0
+}
+
+export async function sha256Hex(bytes: Uint8Array) {
+	return hex(await crypto.subtle.digest('SHA-256', bytes))
+}
+
+const randomHex = (length: number) => hex(crypto.getRandomValues(new Uint8Array(length)))
+
+/** A new ID with a prefix, such as `doc_…`. */
+export const newId = (prefix: string) => prefix + '_' + randomHex(12)
+
+/** The R2 key of a document: its hash. */
+export const objectKey = (sha256: string) => 'sha256/' + sha256
+
+export const storageOff =
+	'Document storage is off: this Worker has no DOCUMENTS bucket. Add an R2 bucket with the binding DOCUMENTS to the Worker and deploy again.'
+
+/** The bucket, or an error that says that storage is off. */
+export function requireBucket(bucket: R2Bucket | undefined) {
+	if (!bucket) throw new LedgerError(storageOff, 503)
+	return bucket
+}
+
+/** A file name for the record and the download: no path, no control character, at most 200 characters. */
+export function cleanFileName(name: string) {
+	const base = name.split(/[\\/]/).pop() ?? ''
+	// eslint-disable-next-line no-control-regex
+	return base.replace(/[\u0000-\u001f\u007f"]/g, '').trim().slice(0, 200) || 'file'
+}
+
+// --- Retention ---------------------------------------------------------------
+
+/** The retention setting of the Books and the date that a document stored today is kept until. */
+export async function retention(db: D1Database) {
+	const books = await db.prepare(`
+		SELECT time_zone AS timeZone, fiscal_year_start_month AS startMonth, document_retention_years AS years FROM books WHERE id = 1
+	`).first<{ timeZone: string; startMonth: number; years: number }>()
+	const years = books?.years ?? 7
+	const today = dayIn(books?.timeZone ?? 'UTC')
+	// The end of the fiscal year of the stored date, plus the years of the setting.
+	const start = fiscalYearStart(today, books?.startMonth ?? 1)
+	const next = new Date(`${String(Number(start.slice(0, 4)) + 1 + years).padStart(4, '0')}${start.slice(4)}T00:00:00.000Z`)
+	next.setUTCDate(next.getUTCDate() - 1)
+	return { years, today, retainUntil: next.toISOString().slice(0, 10) }
+}
+
+// --- Signed URLs ---------------------------------------------------------------
+
+const keyDays = 30
+type SigningKey = { id: string; secret: string; createdAt: string }
+
+/** The key that signs new URLs. The Worker makes one at first use and a new one each 30 days. */
+async function signingKey(db: D1Database): Promise<SigningKey> {
+	const now = Date.now()
+	const latest = await db.prepare(`
+		SELECT id, secret, created_at AS createdAt FROM document_signing_keys ORDER BY created_at DESC, id DESC LIMIT 1
+	`).first<SigningKey>()
+	if (latest && Date.parse(latest.createdAt) > now - keyDays * 86_400_000) return latest
+	const key = { id: randomHex(8), secret: randomHex(32), createdAt: new Date(now).toISOString() }
+	await db.batch([
+		db.prepare('INSERT INTO document_signing_keys (id, secret, created_at) VALUES (?, ?, ?)').bind(key.id, key.secret, key.createdAt),
+		// The key before this one still checks the URLs of its last minutes. Each key before that one goes.
+		db.prepare('DELETE FROM document_signing_keys WHERE created_at < ?').bind(latest?.createdAt ?? ''),
+	])
+	return key
+}
+
+async function hmacHex(secret: string, message: string) {
+	const key = await crypto.subtle.importKey('raw', unhex(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)))
+}
+
+/**
+ * A URL of the Worker that works with no token until it expires. The
+ * signature covers each of `parts` and the expiry, so the URL gives what it
+ * was signed for and nothing else.
+ */
+export async function signedUrl(db: D1Database, origin: string, path: string, parts: (string | number)[], seconds: number) {
+	const key = await signingKey(db)
+	const expires = Math.floor(Date.now() / 1000) + seconds
+	const signature = await hmacHex(key.secret, [...parts, expires].join('\n'))
+	return {
+		url: `${origin}${path}?key=${key.id}&expires=${expires}&signature=${signature}`,
+		expiresAt: new Date(expires * 1000).toISOString(),
+	}
+}
+
+/** Checks the signature and the expiry of a signed URL for `parts`. */
+export async function checkSignedUrl(db: D1Database, url: URL, parts: (string | number)[]) {
+	const keyId = url.searchParams.get('key') ?? ''
+	const expires = url.searchParams.get('expires') ?? ''
+	const signature = url.searchParams.get('signature') ?? ''
+	const invalid = new LedgerError('The signature of this URL is not valid. Ask for a new URL.', 403)
+	if (!/^[0-9a-f]{16}$/.test(keyId) || !/^\d{1,12}$/.test(expires) || !/^[0-9a-f]{64}$/.test(signature)) throw invalid
+	const key = await db.prepare('SELECT secret FROM document_signing_keys WHERE id = ?').bind(keyId).first<{ secret: string }>()
+	if (!key || !equal(signature, await hmacHex(key.secret, [...parts, expires].join('\n')))) throw invalid
+	if (Number(expires) * 1000 <= Date.now()) throw new LedgerError('This URL has expired. Ask for a new URL.', 403)
+}
+
+// --- Reading documents -----------------------------------------------------------
+
+/** A name for the record of a link, such as `Entry 12` or `Invoice INV-7`. */
+const linkLabel = `CASE link.entity_type
+	WHEN 'journal_entry' THEN (SELECT 'Entry ' || sequence FROM journal_entries WHERE id = link.entity_id)
+	WHEN 'invoice' THEN (SELECT 'Invoice ' || number FROM invoices WHERE id = link.entity_id)
+	WHEN 'bill' THEN (SELECT 'Bill ' || number FROM bills WHERE id = link.entity_id)
+	WHEN 'statement_balance' THEN (
+		SELECT 'Statement of ' || account.name || ' at ' || balance.statement_date FROM bank_statement_balances AS balance
+		JOIN accounts AS account ON account.id = balance.account_id WHERE balance.id = CAST(link.entity_id AS INTEGER))
+	WHEN 'reconciliation' THEN (
+		SELECT 'Reconciliation of ' || account.name || ' through ' || done.through_date FROM bank_reconciliations AS done
+		JOIN accounts AS account ON account.id = done.account_id WHERE done.id = link.entity_id)
+	WHEN 'statement_row' THEN (SELECT bank_date || ' ' || description FROM bank_import_rows WHERE source_key = link.entity_id)
+	WHEN 'statement_file' THEN 'Statement file ' || substr(link.entity_id, 1, 12)
+	WHEN 'export' THEN (SELECT file_name FROM stored_exports WHERE id = link.entity_id)
+END`
+
+const documentSelect = `
+	SELECT doc.id, doc.sha256, doc.size, doc.kind, doc.content_type AS contentType, doc.file_name AS fileName,
+		doc.stored_at AS storedAt, doc.stored_by AS storedById,
+		(SELECT name FROM access_grants WHERE id = doc.stored_by) AS storedByName,
+		doc.retain_until AS retainUntil, doc.hold, doc.purged_at AS purgedAt, doc.purge_reason AS purgeReason,
+		(SELECT name FROM access_grants WHERE id = doc.purged_by) AS purgedByName,
+		(SELECT json_group_array(json_object(
+			'type', link.entity_type, 'id', link.entity_id, 'label', ${linkLabel}, 'linkedAt', link.linked_at,
+			'linkedBy', (SELECT name FROM access_grants WHERE id = link.linked_by)
+		)) FROM (SELECT * FROM document_links WHERE document_id = doc.id ORDER BY id) AS link) AS links
+	FROM documents AS doc
+`
+
+type DocumentRow = {
+	id: string; sha256: string; size: number; kind: DocumentKind; contentType: string; fileName: string
+	storedAt: string; storedById: string; storedByName: string | null; retainUntil: string; hold: number
+	purgedAt: string | null; purgeReason: string | null; purgedByName: string | null; links: string
+}
+
+export type DocumentLink = { type: LinkType; id: string; label: string | null; linkedAt: string; linkedBy: string | null }
+
+function readDocument({ storedById, storedByName, hold, purgedAt, purgeReason, purgedByName, links, ...row }: DocumentRow) {
+	return {
+		...row,
+		storedBy: { id: storedById, name: storedByName },
+		hold: Boolean(hold),
+		purged: purgedAt ? { at: purgedAt, by: purgedByName, reason: purgeReason } : null,
+		links: JSON.parse(links) as DocumentLink[],
+	}
+}
+
+export type StoredDocument = ReturnType<typeof readDocument>
+
+/** A document by its ID, or a 404. */
+export async function readDocumentById(db: D1Database, documentId: string) {
+	const row = await db.prepare(documentSelect + ' WHERE doc.id = ?').bind(documentId).first<DocumentRow>()
+	if (!row) throw new LedgerError('This document does not exist.', 404)
+	return readDocument(row)
+}
+
+const identifier = z.string().trim().min(1).max(200)
+
+export const listDocumentsSchema = z.strictObject({
+	kind: z.enum(documentKinds).optional(),
+	/** The documents of one record. Give both. */
+	entityType: z.enum(linkTypes).optional(),
+	entityId: identifier.optional(),
+	/** The UTC dates that the documents were stored between, inclusive. */
+	from: z.iso.date().optional(),
+	to: z.iso.date().optional(),
+	/** true: only the documents with no link, such as a receipt that waits for its entry. false: only those with a link. */
+	unlinked: z.boolean().optional(),
+	cursor: z.string().regex(/^\d{1,7}$/).optional(),
+	limit: z.number().int().min(1).max(200).optional(),
+}).superRefine(({ entityType, entityId }, ctx) => {
+	if ((entityType === undefined) !== (entityId === undefined)) {
+		ctx.addIssue({ code: 'custom', path: ['entityId'], message: 'Give entityType with entityId.' })
+	}
+})
+
+/** The documents of the Books, latest first, with each link. */
+export async function listDocuments(db: D1Database, input: z.infer<typeof listDocumentsSchema>) {
+	const limit = input.limit ?? 50
+	const offset = Number(input.cursor ?? 0)
+	const { results } = await db.prepare(documentSelect + `
+		WHERE (?1 IS NULL OR doc.kind = ?1)
+			AND (?2 IS NULL OR EXISTS (
+				SELECT 1 FROM document_links WHERE document_id = doc.id AND entity_type = ?2 AND entity_id = ?3))
+			AND (?4 IS NULL OR substr(doc.stored_at, 1, 10) >= ?4) AND (?5 IS NULL OR substr(doc.stored_at, 1, 10) <= ?5)
+			AND (?6 IS NULL OR ?6 = (NOT EXISTS (SELECT 1 FROM document_links WHERE document_id = doc.id)))
+		ORDER BY doc.stored_at DESC, doc.id DESC LIMIT ?7 OFFSET ?8
+	`).bind(
+		input.kind ?? null, input.entityType ?? null, input.entityId ?? null, input.from ?? null, input.to ?? null,
+		input.unlinked === undefined ? null : Number(input.unlinked), limit + 1, offset,
+	).all<DocumentRow>()
+	return {
+		documents: results.slice(0, limit).map(readDocument),
+		nextCursor: results.length > limit ? String(offset + limit) : null,
+	}
+}
+
+/** A signed URL that downloads one document for the next 5 minutes. */
+export function downloadUrl(db: D1Database, origin: string, documentId: string) {
+	return signedUrl(db, origin, `/documents/${documentId}/download`, ['download', documentId], downloadSeconds)
+}
+
+export const getDocumentSchema = z.strictObject({ documentId: identifier })
+
+/** A document with its links and a new download URL. A purged document has no URL. */
+export async function getDocument(db: D1Database, bucket: R2Bucket | undefined, origin: string, documentId: string) {
+	requireBucket(bucket)
+	const document = await readDocumentById(db, documentId)
+	if (document.purged) return { ...document, download: null }
+	const { url, expiresAt } = await downloadUrl(db, origin, document.id)
+	return {
+		...document,
+		download: {
+			downloadUrl: url, expiresAt,
+			command: `curl -fL -o '${document.fileName.replaceAll("'", '')}' '${url}'`,
+			note: 'The URL works with no token for 5 minutes. Do not write it into a note or a record.',
+		},
+	}
+}
+
+/** A document as a record shows it. */
+export type RecordDocument = {
+	id: string; kind: DocumentKind; fileName: string; contentType: string; size: number; sha256: string
+	storedAt: string; purged: boolean; link: LinkRef
+}
+
+/** The documents linked to any of the records, earliest first. */
+export async function documentsFor(db: D1Database, refs: LinkRef[]): Promise<RecordDocument[]> {
+	if (!refs.length) return []
+	const { results } = await db.prepare(`
+		SELECT doc.id, doc.kind, doc.file_name AS fileName, doc.content_type AS contentType, doc.size, doc.sha256,
+			doc.stored_at AS storedAt, doc.purged_at IS NOT NULL AS purged, link.entity_type AS linkType, link.entity_id AS linkId
+		FROM json_each(?1) AS ref
+		JOIN document_links AS link
+			ON link.entity_type = json_extract(ref.value, '$.type') AND link.entity_id = json_extract(ref.value, '$.id')
+		JOIN documents AS doc ON doc.id = link.document_id
+		ORDER BY doc.stored_at, doc.id, link.id
+	`).bind(JSON.stringify(refs)).all<Omit<RecordDocument, 'purged' | 'link'> & { purged: number; linkType: LinkType; linkId: string }>()
+	return results.map(({ purged, linkType, linkId, ...document }) => ({ ...document, purged: Boolean(purged), link: { type: linkType, id: linkId } }))
+}
+
+/** The records of a Journal Entry that a document can support: the entry, its statement rows, and their files. */
+export async function entryRefs(db: D1Database, entryId: string): Promise<LinkRef[]> {
+	const { results } = await db.prepare(`
+		SELECT source_key AS sourceKey, file_fingerprint AS fingerprint FROM bank_import_rows WHERE journal_entry_id = ?
+	`).bind(entryId).all<{ sourceKey: string; fingerprint: string }>()
+	const files = [...new Set(results.map(({ fingerprint }) => fingerprint))]
+	return [
+		{ type: 'journal_entry', id: entryId },
+		...results.map(({ sourceKey }): LinkRef => ({ type: 'statement_row', id: sourceKey })),
+		...files.map((id): LinkRef => ({ type: 'statement_file', id })),
+	]
+}
+
+// --- Storing what the Worker already holds --------------------------------------------
+
+type NewDocument = { sha256: string; size: number; kind: DocumentKind; contentType: string; fileName: string }
+
+/**
+ * The statements that record a document and its links as the current actor.
+ * A document that the Books already hold keeps its row and gets the links.
+ */
+export async function documentStatements(db: D1Database, document: NewDocument, links: LinkRef[]) {
+	const { retainUntil } = await retention(db)
+	const now = new Date().toISOString()
+	const actor = currentActor().id
+	return [
+		db.prepare(`
+			INSERT INTO documents (id, sha256, size, kind, content_type, file_name, stored_at, stored_by, retain_until)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING
+		`).bind(newId('doc'), document.sha256, document.size, document.kind, document.contentType, cleanFileName(document.fileName), now, actor, retainUntil),
+		...links.map((link) => db.prepare(`
+			INSERT INTO document_links (document_id, entity_type, entity_id, linked_at, linked_by)
+			SELECT id, ?2, ?3, ?4, ?5 FROM documents WHERE sha256 = ?1 ON CONFLICT DO NOTHING
+		`).bind(document.sha256, link.type, link.id, now, actor)),
+	]
+}
+
+/**
+ * Puts the text of a statement CSV in the bucket, unless the Books hold a
+ * document with its hash. The hash of the text is the fingerprint of the
+ * import. It writes no row: the caller records the document once its own
+ * write is sure. An object with no row stays in the bucket until the next
+ * post of the same file, and verify_documents lists it.
+ */
+export async function putStatementCsv(db: D1Database, bucket: R2Bucket, csv: string) {
+	const bytes = encoder.encode(csv)
+	const sha256 = await sha256Hex(bytes)
+	const existing = await db.prepare('SELECT 1 FROM documents WHERE sha256 = ?').bind(sha256).first()
+	if (!existing) await bucket.put(objectKey(sha256), bytes, { sha256, httpMetadata: { contentType: 'text/csv' } })
+	return { sha256, size: bytes.length }
+}
+
+/** Records the statement CSV that `putStatementCsv` put, with a link. The result is the ID of the document. */
+export async function recordStatementCsv(db: D1Database, file: { sha256: string; size: number }, link: LinkRef) {
+	await db.batch(await documentStatements(db, {
+		...file, kind: 'statement_csv', contentType: 'text/csv', fileName: `statement-${file.sha256.slice(0, 12)}.csv`,
+	}, [link]))
+	const row = await db.prepare('SELECT id FROM documents WHERE sha256 = ?').bind(file.sha256).first<{ id: string }>()
+	if (!row) throw new Error('The document is missing after the insert.')
+	return row.id
+}
+
+// --- Download ----------------------------------------------------------------------
+
+/** The bytes that a Range header asks for, null for the whole file, or 'invalid'. */
+function rangeOf(header: string | null, size: number) {
+	const match = header?.match(/^bytes=(\d*)-(\d*)$/)
+	if (!match) return null
+	const [, first, last] = match
+	if (!first && !last) return 'invalid' as const
+	if (!first) {
+		const length = Math.min(Number(last), size)
+		return length ? { offset: size - length, length } : 'invalid' as const
+	}
+	const offset = Number(first)
+	const end = last ? Math.min(Number(last), size - 1) : size - 1
+	return offset >= size || end < offset ? 'invalid' as const : { offset, length: end - offset + 1 }
+}
+
+/**
+ * The response of a signed download: the bytes of one document as an
+ * attachment. It has a length, so the client shows its own progress, and it
+ * answers a Range request, so a download that ended early goes on. The
+ * headers keep a stored file from running in the origin of the Ledger.
+ */
+export async function serveDownload(request: Request, url: URL, db: D1Database, bucket: R2Bucket | undefined, documentId: string) {
+	const store = requireBucket(bucket)
+	await checkSignedUrl(db, url, ['download', documentId])
+	const document = await db.prepare(`
+		SELECT sha256, size, content_type AS contentType, file_name AS fileName, purged_at AS purgedAt FROM documents WHERE id = ?
+	`).bind(documentId).first<{ sha256: string; size: number; contentType: string; fileName: string; purgedAt: string | null }>()
+	if (!document) throw new LedgerError('This document does not exist.', 404)
+	if (document.purgedAt) throw new LedgerError(`This document was purged on ${document.purgedAt.slice(0, 10)}. The Books keep its record and its hash.`, 410)
+	const ascii = document.fileName.replace(/[^\x20-\x7e]|[\\"]/g, '_')
+	const headers = new Headers({
+		'Content-Type': document.contentType,
+		'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(document.fileName)}`,
+		'X-Content-Type-Options': 'nosniff',
+		'Content-Security-Policy': "default-src 'none'; sandbox",
+		'Cache-Control': 'private, no-store',
+		'Referrer-Policy': 'no-referrer',
+		'Accept-Ranges': 'bytes',
+		ETag: `"${document.sha256}"`,
+	})
+	const range = rangeOf(request.headers.get('range'), document.size)
+	if (range === 'invalid') {
+		headers.set('Content-Range', `bytes */${document.size}`)
+		return new Response(null, { status: 416, headers })
+	}
+	const length = range?.length ?? document.size
+	headers.set('Content-Length', String(length))
+	if (range) headers.set('Content-Range', `bytes ${range.offset}-${range.offset + range.length - 1}/${document.size}`)
+	const status = range ? 206 : 200
+	if (request.method === 'HEAD') return new Response(null, { status, headers })
+	const object = await store.get(objectKey(document.sha256), range ? { range } : {})
+	if (!object) {
+		throw new LedgerError('The file of this document is missing from the bucket. An accountant can run verify_documents.', 404)
+	}
+	// A stream of a known length, so the response has its Content-Length.
+	const body = new FixedLengthStream(length)
+	object.body.pipeTo(body.writable).catch(() => {})
+	return new Response(body.readable, { status, headers })
+}

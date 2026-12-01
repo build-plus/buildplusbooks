@@ -10,5 +10,8 @@
   // runs first on each request, so the app page opens only with a session.
   "build": {"command": "npm run build:web", "watch_dir": ["web/src", "src/browser-types.ts", "src/version.ts"]},
   "assets": {"directory": "./dist/web", "binding": "ASSETS", "run_worker_first": true},
-  "d1_databases": [{"binding": "DB", "database_name": "build-plus-ledger", "migrations_dir": "migrations"}]
+  "d1_databases": [{"binding": "DB", "database_name": "build-plus-ledger", "migrations_dir": "migrations"}],
+  // The files that the Books keep: statement files, receipts, and exports of closed periods. The Worker
+  // works without this bucket and then stores no file.
+  "r2_buckets": [{"binding": "DOCUMENTS", "bucket_name": "build-plus-ledger-documents"}]
 }

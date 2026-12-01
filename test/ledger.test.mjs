@@ -12,6 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { checkScenarioDocument } from './accounting-scenarios.mjs'
 import { beanCheck, beanCheckCommand, beancountLedger } from './beancount.mjs'
+import { configWithoutDocuments, documentsByDefault } from './worker.mjs'
 
 const agentToken = 'test-only-agent-58c9a91059d44c16'
 const viewToken = 'test-only-view-4dff69c35e914010'
@@ -35,10 +36,12 @@ function unusedPort() {
 async function startWorker(t, { withTaxKey = true, script } = {}) {
 	const storage = await mkdtemp(join(tmpdir(), 'build-plus-ledger-test-'))
 	const port = await unusedPort()
-	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage], { env: localEnv, encoding: 'utf8' })
+	// LEDGER_TEST_NO_DOCUMENTS=1 runs the Worker with no bucket for documents.
+	const config = documentsByDefault ? [] : ['--config', await configWithoutDocuments(storage)]
+	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage, ...config], { env: localEnv, encoding: 'utf8' })
 	assert.equal(migration.status, 0, migration.stdout + migration.stderr)
 	const process = spawn(wrangler, [
-		'dev', ...(script ? [script] : []), '--ip', '127.0.0.1', '--port', String(port),
+		'dev', ...(script ? [script] : []), ...config, '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + agentToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
@@ -678,7 +681,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.ok(config.accounts.length > 0)
 		const summary = await viewer.call('get_books_config', { view: 'summary' })
 		assert.deepEqual(summary, {
-			books: config.books, closedThrough: config.closedThrough, taxIds: config.taxIds, deployment: config.deployment,
+			books: config.books, closedThrough: config.closedThrough, taxIds: config.taxIds, documents: config.documents,
+			deployment: config.deployment,
 		})
 		// The agent reads the running version and where the latest release is published.
 		const { deployment } = summary

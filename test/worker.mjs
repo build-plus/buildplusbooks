@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -29,17 +30,40 @@ function unusedPort() {
 }
 
 /**
- * Starts the Worker. `storage` runs it on the database of an earlier Worker,
- * `ownerToken` gives it another owner token, and `withTaxKey: false` leaves
- * LEDGER_TAX_KEY out. `stop` ends it before the test ends.
+ * A Wrangler configuration of the Worker with no bucket for documents, in
+ * `directory`. Its paths point at this repository.
  */
-export async function startWorker(t, { storage: given, ownerToken = agentToken, withTaxKey = true } = {}) {
+export async function configWithoutDocuments(directory) {
+	const { r2_buckets: _buckets, build: _build, assets, ...base } = JSON.parse(readFileSync('wrangler.jsonc', 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+	const path = join(directory, 'wrangler-no-documents.json')
+	await writeFile(path, JSON.stringify({
+		...base,
+		$schema: undefined,
+		main: resolve(base.main),
+		d1_databases: base.d1_databases.map((database) => ({ ...database, migrations_dir: resolve(database.migrations_dir) })),
+		// The browser app, when a test before this one built it.
+		...(existsSync(assets.directory) ? { assets: { ...assets, directory: resolve(assets.directory) } } : {}),
+	}))
+	return path
+}
+
+/** LEDGER_TEST_NO_DOCUMENTS=1 runs each test on a Worker with no bucket, as a deployment from before document storage. */
+export const documentsByDefault = !globalThis.process.env.LEDGER_TEST_NO_DOCUMENTS
+
+/**
+ * Starts the Worker. `storage` runs it on the database of an earlier Worker,
+ * `ownerToken` gives it another owner token, `withTaxKey: false` leaves
+ * LEDGER_TAX_KEY out, and `documents: false` leaves the DOCUMENTS bucket
+ * out. `stop` ends it before the test ends.
+ */
+export async function startWorker(t, { storage: given, ownerToken = agentToken, withTaxKey = true, documents = documentsByDefault } = {}) {
 	const storage = given ?? await mkdtemp(join(tmpdir(), 'build-plus-ledger-export-test-'))
 	const port = await unusedPort()
-	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage], { env: localEnv, encoding: 'utf8' })
+	const config = documents ? [] : ['--config', await configWithoutDocuments(storage)]
+	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage, ...config], { env: localEnv, encoding: 'utf8' })
 	assert.equal(migration.status, 0, migration.stdout + migration.stderr)
 	const process = spawn(wrangler, [
-		'dev', '--ip', '127.0.0.1', '--port', String(port),
+		'dev', ...config, '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + ownerToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
@@ -81,6 +105,14 @@ export async function databaseFile(storage) {
 	const files = (await readdir(directory)).filter((name) => name.endsWith('.sqlite') && name !== 'metadata.sqlite')
 	assert.equal(files.length, 1, 'Expected one local D1 database file.')
 	return join(directory, files[0])
+}
+
+/** The files of the local R2 bucket of the Worker: one for each object. */
+export async function bucketFiles(storage) {
+	const root = join(storage, 'v3', 'r2')
+	if (!existsSync(root)) return []
+	const files = await readdir(root, { recursive: true, withFileTypes: true })
+	return files.filter((file) => file.isFile() && file.parentPath.endsWith('blobs')).map((file) => join(file.parentPath, file.name))
 }
 
 /** An MCP client with the token of one person or agent. `call` fails on a tool error. */

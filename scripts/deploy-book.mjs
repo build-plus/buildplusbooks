@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
-const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>]'
+const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>] [--no-documents]'
 const databaseId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 function runWrangler(args, env, capture = false) {
@@ -42,6 +42,28 @@ function findDatabase(name, env) {
 	return matches[0]?.uuid
 }
 
+/**
+ * Makes the R2 bucket of the documents if it is missing. The result is false
+ * when the Cloudflare account has no R2: the Books then deploy with no bucket
+ * and store no file, and a later run adds it.
+ */
+function ensureBucket(bucket, env) {
+	if (runWrangler(['r2', 'bucket', 'info', bucket], env, true).status === 0) return true
+	const created = runWrangler(['r2', 'bucket', 'create', bucket], env, true)
+	if (created.status === 0) return true
+	const output = `${created.stdout}\n${created.stderr}`
+	// The bucket exists and `info` could not read it, for example in another jurisdiction.
+	if (/\[code:\s*10004\]|already exists/i.test(output)) return true
+	// 10042: R2 is not turned on for the account. Cloudflare may ask for a payment method first, even for the free tier.
+	if (/\[code:\s*10042\]|enable R2|purchase R2/i.test(output)) {
+		console.warn(`R2 is not turned on for this Cloudflare account, so these Books deploy with no bucket and store no file.
+Turn on R2 in the Cloudflare dashboard (it has a free tier), and run this command again to add the bucket ${bucket}.`)
+		return false
+	}
+	requireSuccess(created, `Creating the R2 bucket ${bucket}`)
+	return true
+}
+
 function requireNewWorker(name, env) {
 	const result = runWrangler(['deployments', 'list', '--name', name, '--json'], env, true)
 	if (result.status === 0) throw new Error(`A Worker named ${name} already exists. Select another Books slug.`)
@@ -53,8 +75,10 @@ function initialConfig(account, name, dbName) {
 	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
 	const binding = base.d1_databases.find((item) => item.binding === 'DB')
 	const fromBookConfig = (path) => relative(join(root, '.books'), resolve(root, path))
+	// The bucket of the documents joins the configuration once it exists.
+	const { r2_buckets: _buckets, ...rest } = base
 	return {
-		...base,
+		...rest,
 		$schema: fromBookConfig(base.$schema),
 		account_id: account,
 		name,
@@ -116,7 +140,7 @@ function showWorkerUrls(output, workerName) {
 function main() {
 	const { values } = parseArgs({ options: {
 		book: { type: 'string' }, account: { type: 'string' },
-		'secrets-file': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+		'secrets-file': { type: 'string' }, 'no-documents': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 	} })
 	if (values.help) {
 		console.log(usage)
@@ -132,12 +156,17 @@ function main() {
 
 	const name = `ledger-${values.book}`
 	const dbName = `${name}-db`
+	const bucketName = `${name}-documents`
 	const path = join(root, '.books', `${values.book}.json`)
 	const existing = existsSync(path)
 	const config = withBrowserApp(existing ? JSON.parse(readFileSync(path, 'utf8')) : initialConfig(account, name, dbName))
 	const binding = config.d1_databases?.[0]
 	if (config.account_id !== account || config.name !== name || config.d1_databases?.length !== 1 || binding?.binding !== 'DB' || binding.database_name !== dbName) {
 		throw new Error(`The saved Books configuration at ${relative(root, path)} points to different resources.`)
+	}
+	const savedBucket = config.r2_buckets?.[0]
+	if (config.r2_buckets && (config.r2_buckets.length !== 1 || savedBucket.binding !== 'DOCUMENTS' || savedBucket.bucket_name !== bucketName)) {
+		throw new Error(`The saved Books configuration at ${relative(root, path)} points to a different R2 bucket.`)
 	}
 	const env = { ...process.env, CLOUDFLARE_ACCOUNT_ID: account }
 	const identity = jsonOutput(['whoami', '--account', account], env)
@@ -161,6 +190,11 @@ function main() {
 		if (!remoteId) throw new Error('Cloudflare has not listed the new D1 database yet. Run the same command again.')
 	}
 	if (!binding.database_id) saveDatabaseId(path, config, remoteId)
+	// The bucket of the documents. Books deployed before document storage get it on the next run.
+	if (!config.r2_buckets && !values['no-documents'] && ensureBucket(bucketName, env)) {
+		config.r2_buckets = [{ binding: 'DOCUMENTS', bucket_name: bucketName }]
+		writeConfig(path, config)
+	}
 
 	buildBrowserApp()
 	requireSuccess(runWrangler(['d1', 'migrations', 'apply', dbName, '--remote', ...configArgs], env), 'Applying D1 migrations')
@@ -171,6 +205,7 @@ function main() {
 		requireSuccess(runWrangler(['deploy', '--no-experimental-provision', ...configArgs, ...secrets],
 			{ ...env, WRANGLER_OUTPUT_FILE_PATH: output }), 'Deploying the Worker')
 		console.log(`Books configuration ${relative(root, path)}`)
+		console.log(config.r2_buckets ? `Documents bucket ${bucketName}` : 'No documents bucket: the Books store no file.')
 		showWorkerUrls(output, name)
 	} finally {
 		rmSync(directory, { recursive: true, force: true })

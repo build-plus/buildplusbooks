@@ -6,6 +6,7 @@ import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
+import { putStatementCsv, recordStatementCsv } from './storage'
 
 const label = z.string().trim().min(1).max(128)
 const scenarioRef = z.string().min(1).max(64)
@@ -293,7 +294,13 @@ function saveStatementRow(
 		lineId, entryId, prior?.source_key ?? null, currentActor().id)
 }
 
-export async function importBankCsv(db: D1Database, input: ImportInput) {
+/**
+ * Previews a statement CSV or applies reviewed rows. A post keeps the CSV as
+ * a document when the Worker has a bucket: the file goes to the bucket before
+ * the first row links to the Journal, and its record links to the
+ * fingerprint of the file. A preview stores nothing.
+ */
+export async function importBankCsv(db: D1Database, input: ImportInput, bucket?: R2Bucket) {
 	const { books, accounts } = await getBooksConfig(db)
 	if (!books) throw new LedgerError('Set up the Books before importing a bank CSV.')
 	if (!accounts.some((account) => account.id === input.accountId && ['asset', 'liability'].includes(account.classification))) {
@@ -362,6 +369,11 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
 	const outcomes = []
+	// The file goes to the bucket once, before the first row of this call links to the Journal.
+	let kept: ReturnType<typeof putStatementCsv> | undefined
+	const keepFile = async () => {
+		if (bucket) await (kept ??= putStatementCsv(db, bucket, input.csv))
+	}
 	// The scenarios with a rule for a row that this call linked to the Journal. Each one runs after the rows.
 	const touched = new Set<string>()
 	for (const selection of input.rows ?? []) {
@@ -398,6 +410,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 				const match = row.candidates.find((candidate) =>
 					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
 				if (!match) throw new LedgerError('Preview again and choose a current match.')
+				await keepFile()
 				try {
 					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, reposted).run()
 				} catch (error) {
@@ -467,6 +480,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 					...(excess && receipt ? [await overpaymentLine(db, receipt.contactId, excess)] : []),
 				],
 			})
+			await keepFile()
 			const options = {
 				after: (entryId: string) => [
 					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate),
@@ -493,7 +507,13 @@ export async function importBankCsv(db: D1Database, input: ImportInput) {
 	}
 	// The scenarios of the rows that posted run against the Books, and each run is recorded.
 	const scenarioRuns = touched.size ? (await runAccountingScenarios(db, 'import', [...touched])).scenarios : []
-	return { currency: books.currency, fingerprint, rows: outcomes, ...(scenarioRuns.length ? { scenarioRuns } : {}) }
+	// The record of the file, once a row of this call links to the Journal.
+	const linked = outcomes.some(({ status }) => !['needs_review', 'already_posted'].includes(status))
+	const documentId = kept && linked ? await recordStatementCsv(db, await kept, { type: 'statement_file', id: fingerprint }) : null
+	return {
+		currency: books.currency, fingerprint, rows: outcomes, ...(scenarioRuns.length ? { scenarioRuns } : {}),
+		...(documentId ? { document: { id: documentId } } : {}),
+	}
 }
 
 export const markDuplicateStatementRowSchema = z.strictObject({

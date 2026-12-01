@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } from './core'
 import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv'
+import { putStatementCsv, recordStatementCsv } from './storage'
 
 /**
  * Bank reconciliation. A statement balance is the balance that a bank or card
@@ -994,9 +995,10 @@ function publicReview({ journal, reconciliation, ...report }: Review, record: Re
 /**
  * Reconciles an account through a date. Without `complete`, it writes
  * nothing. With `complete`, it stores the reconciliation when no exception
- * remains and each warning is accepted.
+ * remains and each warning is accepted. With a bucket, a reconciliation that
+ * completes keeps its statement file as a document linked to it.
  */
-export async function reconcileAccount(db: D1Database, input: z.infer<typeof reconcileAccountSchema>) {
+export async function reconcileAccount(db: D1Database, input: z.infer<typeof reconcileAccountSchema>, bucket?: R2Bucket) {
 	const report = await review(db, input.accountId, input.through, { file: input.statementFile, outstandingAtStart: input.outstandingAtStart })
 	if (!input.complete) return publicReview(report)
 	const laterDates = report.laterReconciliations.map(({ through }) => through)
@@ -1045,6 +1047,8 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 	}
 	const id = crypto.randomUUID()
 	const { journal, reconciliation, ...result } = report
+	// The statement file goes to the bucket before the reconciliation is stored, and its record follows it.
+	const file = bucket && input.statementFile ? await putStatementCsv(db, bucket, input.statementFile.csv) : null
 	try {
 		// The insert writes only while the reconciliation it starts from is still the latest of the account.
 		const inserted = await db.prepare(`
@@ -1087,6 +1091,7 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(id).first<ReconciliationRow>()
 	if (!row) throw new Error('The reconciliation is missing after the insert.')
+	if (file) await recordStatementCsv(db, file, { type: 'reconciliation', id })
 	return publicReview(report, readReconciliation(row))
 }
 
