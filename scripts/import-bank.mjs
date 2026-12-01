@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { splitStatementCsv, statementFingerprint } from './statement-file.mjs'
 
 async function run() {
 	const [csvPath, optionsPath] = process.argv.slice(2)
@@ -15,24 +16,38 @@ async function run() {
 	const options = JSON.parse(optionsText)
 	const selectedPreviewRows = new Set(options.previewRows ?? [])
 	const isPreview = !options.rows?.length
+	// A file too large for one call goes in parts. Row numbers in the options and the output are rows of the file.
+	const parts = splitStatementCsv(csv, { mapping: options.mapping })
+	const split = parts.length > 1
+	const place = new Map(parts.flatMap((part, index) =>
+		part.rowNumbers.map((rowNumber, offset) => [rowNumber, { index, rowNumber: offset + 2 }])))
+	const calls = []
+	const rows = []
+	if (options.rows?.length) {
+		const selections = parts.map(() => [])
+		for (const selection of options.rows) {
+			const target = split ? place.get(selection.rowNumber) : { index: 0, rowNumber: selection.rowNumber }
+			if (target) selections[target.index].push({ ...selection, rowNumber: target.rowNumber })
+			else rows.push({ rowNumber: selection.rowNumber, status: 'needs_review', error: 'The selected row is not in this CSV.', candidates: [] })
+		}
+		selections.forEach((group, index) => {
+			for (let start = 0; start < group.length; start += 5) calls.push({ part: parts[index], rows: group.slice(start, start + 5) })
+		})
+	} else calls.push(...parts.map((part) => ({ part, rows: undefined })))
 	const client = new Client({ name: 'ledger-csv-import', version: '0.1.0' })
 	await client.connect(new StreamableHTTPClientTransport(url, {
 		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
 	}))
 	try {
-		const groups = []
-		if (options.rows?.length) {
-			for (let index = 0; index < options.rows.length; index += 5) groups.push(options.rows.slice(index, index + 5))
-		} else groups.push(undefined)
-		const rows = []
 		let currency
 		let fingerprint
-		for (const group of groups) {
+		const results = []
+		for (const { part, rows: group } of calls) {
 			const response = await client.callTool({
 				name: 'import_bank_csv',
 				arguments: {
 					mode: group ? 'post' : 'preview',
-					csv,
+					csv: part.csv,
 					accountId: options.accountId,
 					mapping: options.mapping,
 					rows: group,
@@ -42,8 +57,9 @@ async function run() {
 			const result = response.structuredContent?.result
 			currency = result.currency
 			fingerprint = result.fingerprint
-			rows.push(...result.rows)
+			results.push(...split ? result.rows.map((row) => ({ ...row, rowNumber: part.rowNumbers[row.rowNumber - 2] })) : result.rows)
 		}
+		rows.unshift(...results)
 		const counts = Object.create(null)
 		for (const row of rows) {
 			const status = row.status ?? 'invalid'
@@ -52,7 +68,10 @@ async function run() {
 		const visible = !isPreview ? rows : selectedPreviewRows.size
 			? rows.filter((row) => selectedPreviewRows.has(row.rowNumber))
 			: options.reviewOnly ? rows.filter((row) => !['ready', 'already_posted'].includes(row.status)) : rows
-		process.stdout.write(JSON.stringify({ currency, fingerprint, counts, rows: visible }, null, 2) + '\n')
+		const file = !split ? { fingerprint } : {
+			chunks: await Promise.all(parts.map(async ({ csv: text, firstRow, lastRow }) => ({ fingerprint: await statementFingerprint(text), firstRow, lastRow }))),
+		}
+		process.stdout.write(JSON.stringify({ currency, ...file, counts, rows: visible }, null, 2) + '\n')
 		if (rows.some((row) => row.status === 'needs_review')) process.exitCode = 2
 	} finally {
 		await client.close()

@@ -910,6 +910,23 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const result = cli(poster.token)
 		assert.equal(result.rows[0].status, 'posted')
 		assert.equal((await call('get_journal_entry', { entryId: result.rows[0].journalEntryId })).statementRows[0].linkedBy, 'Import agent')
+
+		// A file of 1,002 rows goes in two parts. Two coffees of one day at rows 1001 and 1002 stay in one part,
+		// so they are occurrences 1 and 2 as in the whole file.
+		const large = Array.from({ length: 1000 }, (_, index) => `2025-07-${String(index % 31 + 1).padStart(2, '0')},Trade ${index},-${index + 1}.07`)
+		large.splice(999, 0, '2025-07-31,Coffee,-5.00', '2025-07-31,Coffee,-5.00')
+		await writeFile(csvPath, 'Date,Description,Amount\n' + large.join('\n') + '\n')
+		await writeFile(optionsPath, JSON.stringify(options))
+		const split = cli(grant.token)
+		assert.deepEqual(split.chunks.map(({ firstRow, lastRow }) => [firstRow, lastRow]), [[2, 1000], [1001, 1003]])
+		assert.equal(split.fingerprint, undefined)
+		assert.deepEqual(split.rows.map(({ rowNumber }) => rowNumber), Array.from({ length: 1002 }, (_, index) => index + 2))
+		assert.deepEqual(split.rows.slice(998).map(({ rowNumber, description, occurrence }) => [rowNumber, description, occurrence]),
+			[[1000, 'Trade 998', 1], [1001, 'Coffee', 1], [1002, 'Coffee', 2], [1003, 'Trade 999', 1]])
+		const second = await call('import_bank_csv', {
+			mode: 'preview', accountId: 'cash', mapping, csv: 'Date,Description,Amount\n' + large.slice(999).join('\n') + '\n',
+		})
+		assert.equal(second.fingerprint, split.chunks[1].fingerprint)
 	})
 
 	await t.test('An explicit bank ID correction reverses and replaces in one batch', async () => {
@@ -1698,6 +1715,19 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 			statementRowsWithoutJournalLine: '0', outstandingJournalLines: '0', statementRowsNotImported: '200',
 			statementRowsMissing: '-200', openingDifference: '0',
 		})
+		// A file too large for one call sends the rows of the statement period. The result names the rows of the whole file.
+		const earlier = Array.from({ length: 1000 }, (_, index) => `2026-05-${String(index % 31 + 1).padStart(2, '0')},Earlier ${index},1.00`)
+		const largePath = join(storage, 'savings-large.csv')
+		await writeFile(largePath, savingsCsv.replace('\n', '\n' + earlier.join('\n') + '\n'))
+		const largeCli = spawnSync(process.execPath, ['./scripts/reconcile-bank.mjs', largePath, savingsOptionsPath], {
+			env: { ...localEnv, LEDGER_URL: url, LEDGER_AGENT_TOKEN: access.viewer.token }, encoding: 'utf8', timeout: 15_000,
+		})
+		assert.equal(largeCli.status, 2, largeCli.stderr || String(largeCli.error))
+		const fromLarge = JSON.parse(largeCli.stdout)
+		assert.deepEqual(fromLarge.statementRowsNotImported.map(({ rowNumber, description }) => [rowNumber, description]), [[1004, 'Interest']])
+		assert.match(fromLarge.exceptions[0].message, /: row 1004 \(2026-06-30, Interest/)
+		assert.deepEqual(fromLarge.statementFile.rowsSent, { from: '2026-06-01', through: '2026-06-30', count: 3 })
+		assert.deepEqual(fromLarge.differenceExplained, withFile.differenceExplained)
 
 		// Some banks end each row with a comma that the header does not have. The row reads with the columns of the header.
 		const trailing = await viewer.call('import_bank_csv', {

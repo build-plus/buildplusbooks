@@ -61,6 +61,9 @@ source rows and protect against duplicates.
    columns. Map Transaction ID when the institution supplies a stable ID.
    Keep the original columns if you transform a file. The importer uses the
    whole row for deduplication. Use `YYYY-MM-DD` for a normalized file.
+   Do not split a file yourself. The CLI splits a file of more than 1,000
+   transactions or 150,000 characters and keeps identical rows together. Use
+   row numbers of the whole file.
 2. Preview with no `rows` in the options file. Start with `"reviewOnly": true`
    for counts and exceptions. Use `previewRows` to inspect selected rows.
    Check the signs. A card purchase increases the liability with a credit.
@@ -87,7 +90,7 @@ See **Import a bank CSV** in `docs/guide.md` for mapping examples.
 Reconcile each statement after you import its rows, and reconcile each account marked `reconcile` through the period end before a close.
 
 1. Record the balance on the statement with `record_statement_balance`: `accountId`, `statementDate`, `closingBalance`, and for the first statement of an account `periodStart` and `openingBalance`. Copy the values from the statement. Use the sign of the Ledger: a bank balance in funds is positive and a card balance owed is negative. Never record a balance that you computed from the Ledger.
-2. Reconcile with the statement file: `npm run reconcile -- statement.csv options.json`, with `accountId`, `through` (the statement date), and the import `mapping` in the options file. Keep the CSV out of chat. Without the repository, call `reconcile_account` with `accountId` and `through`, and add `statementFile` (`csv` and `mapping`) when you have the file. It writes nothing. `difference` is the statement balance less the ledger balance, and the parts of `differenceExplained` add up to it. Only the file finds a skipped row that another mistake offsets, so use it whenever you have it.
+2. Reconcile with the statement file: `npm run reconcile -- statement.csv options.json`, with `accountId`, `through` (the statement date), and the import `mapping` in the options file. Keep the CSV out of chat. For a file too large for one call, the CLI sends only the rows of the statement period. Without the repository, call `reconcile_account` with `accountId` and `through`, and add `statementFile` (`csv` and `mapping`) when you have the file. It writes nothing. `difference` is the statement balance less the ledger balance, and the parts of `differenceExplained` add up to it. Only the file finds a skipped row that another mistake offsets, so use it whenever you have it.
 3. Resolve each item in `exceptions`:
    - `statement_rows_not_imported`: the statement file has rows that the Books do not have, each listed by row number in `statementRowsNotImported`. Import them with the same file.
    - `statement_rows_missing`: rows on the statement are not imported, or rows are imported twice. Run the reconciliation with the statement file to name the rows. Post each row that is not `already_posted`, and reverse and record each row imported twice.
