@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { agentToken, connect, startWorker } from './worker.mjs'
+import { agentToken, connect, databaseFile, startWorker } from './worker.mjs'
 
 // The accounting rules of the decisions in docs/decisions: the allowance for
 // credit losses, contract liabilities, the statements, and the guards of the
@@ -642,4 +643,55 @@ test('Contacts, Invoices, and Bills page with a cursor in a total order', { time
 	assert.deepEqual(invoices.invoices.map(({ number }) => number), ['INV-2', 'INV-3'])
 	const rest = await owner.call('list_invoices', { limit: 2, cursor: invoices.nextCursor })
 	assert.deepEqual([rest.invoices.map(({ number }) => number), rest.nextCursor], [['INV-1'], null])
+})
+
+test('configure_books removes an account that nothing uses and refuses one in use', async (t) => {
+	const { url, storage, owner, post, contact } = await books(t)
+	const extra = (id, name) => account(id, name, 'expense', 'debit')
+	await owner.call('configure_books', { accounts: [extra('typo', 'Job Matrials'), extra('fuel', 'Fuel'), extra('tools', 'Tools'), extra('permits', 'Permits')] })
+	await post('2026-02-01', [line('fuel', '500'), line('cash', '-500')])
+	const supplier = await contact('Ridge Lumber')
+	await owner.call('save_bill', { contactId: supplier, number: 'T-1', billDate: '2026-02-02', lines: [{ description: 'Saw', unitPrice: '900', accountId: 'tools' }] })
+	await owner.call('upsert_accounting_scenario', {
+		id: 'permits-by-card', title: 'Permits', expectedRevision: 0,
+		checks: [{ kind: 'account_balance', accountId: 'permits', asOf: '2026-12-31', expected: '0' }],
+	})
+
+	// An account in use stays, and the call changes nothing else.
+	const accountant = await connect(t, url, (await owner.call('grant_access', { name: 'Ana Reyes', kind: 'agent', role: 'accountant' })).token)
+	const bookkeeper = await connect(t, url, (await owner.call('grant_access', { name: 'Clerk', kind: 'agent', role: 'bookkeeper' })).token)
+	await bookkeeper.refused('configure_books', { removeAccounts: ['typo'] }, /needs the role accountant/)
+	const refusal = await accountant.refused('configure_books', { name: 'Renamed', removeAccounts: ['typo', 'fuel', 'tools', 'permits', 'payables'] }, /An account in use stays in the chart/)
+	assert.match(refusal, /fuel \(Journal Lines\)/)
+	assert.match(refusal, /tools \(Bill Lines\)/)
+	assert.match(refusal, /permits \(scenario permits-by-card\)/)
+	assert.match(refusal, /payables \(the payable account of the Books\)/)
+	assert.doesNotMatch(refusal, /typo/)
+	const config = await owner.call('get_books_config')
+	assert.equal(config.books.name, 'Review Books')
+	assert.ok(config.accounts.some(({ id }) => id === 'typo'))
+	await accountant.refused('configure_books', { removeAccounts: ['nothing'] }, /has no account nothing/)
+	await accountant.refused('configure_books', { accounts: [extra('typo', 'Typo')], removeAccounts: ['typo'] }, /in accounts or in removeAccounts, not both/)
+	await accountant.refused('configure_books', { requiredCoding: [{ accountId: 'typo', dimensionId: 'job' }], dimensions: [{ id: 'job', name: 'Job', values: ['A'] }], removeAccounts: ['typo'] }, /typo \(required coding\)/)
+
+	// An unused account goes, and the change record keeps its definition.
+	const removed = await accountant.call('configure_books', { removeAccounts: ['typo'] })
+	assert.equal(removed.accounts.some(({ id }) => id === 'typo'), false)
+	const [change] = (await owner.call('list_changes', { entityType: 'books', limit: 1 })).changes
+	assert.equal(change.action, 'configure')
+	assert.deepEqual(change.before.accounts.typo, { classification: 'expense', description: null, id: 'typo', name: 'Job Matrials', normalBalance: 'debit', reconcile: false })
+	assert.equal(change.after.accounts.typo, null)
+	await owner.refused('post_journal_entry', { postingDate: '2026-02-03', idempotencyKey: 'after-removal', lines: [line('typo', '100'), line('cash', '-100')] }, /does not exist/)
+
+	// A DELETE around the Worker stops at the trigger.
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		assert.throws(() => db.prepare("DELETE FROM accounts WHERE id = 'fuel'").run(), /account_in_use/)
+		// An account that only a scenario names, and a scenario that names an account that is gone.
+		assert.throws(() => db.prepare("DELETE FROM accounts WHERE id = 'permits'").run(), /account_in_use/)
+		const gone = JSON.stringify([{ kind: 'account_balance', accountId: 'typo', asOf: '2026-12-31', expected: '0' }])
+		assert.throws(() => db.prepare("UPDATE accounting_scenarios SET checks = ? WHERE id = 'permits-by-card'").run(gone), /scenario_account_missing/)
+	} finally {
+		db.close()
+	}
 })

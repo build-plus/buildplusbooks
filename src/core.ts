@@ -151,6 +151,8 @@ export const configureBooksSchema = z.object({
   reportBasis: reportBasis.optional()
     .describe("The basis the owner files taxes on: accrual or cash, or null when unknown. Agents pass it as the basis of reports. Reports use accrual when a request names no basis."),
   accounts: z.array(accountSchema).max(250).optional(),
+  removeAccounts: z.array(identifier).min(1).max(250).optional()
+    .describe("The IDs of accounts to take out of the chart, such as one added by mistake. An account is removed only when nothing uses it: no Journal Line, statement row, statement balance, or reconciliation, no Invoice or Bill or line of one, no control account setting of the Books, no required coding rule, and no custom scenario. Otherwise the call is refused with what uses it, and nothing changes. The change record keeps the definition of each removed account."),
   dimensions: z.array(dimensionSchema).max(50).optional(),
   requiredCoding: z.array(codingRuleSchema).max(250).optional(),
 });
@@ -373,6 +375,7 @@ const knownDatabaseErrors = [
   ["reversal_of_reversal", "This Journal Entry is a reversal, and a reversal has no reversal. To bring back the entry that it reversed, post that entry again with a new idempotency key.", 409],
   ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
   ["reclass_target_invalid", reclassTargetError, 400],
+  ["account_in_use", "A record uses this account, so it stays in the chart. Read the Books again and try again.", 409],
   ["FOREIGN KEY constraint failed", "An account, contact, or coding value does not exist.", 400],
 ] satisfies [string, string, number][];
 
@@ -398,7 +401,11 @@ function defaultCurrencyScale(currency: string) {
 export async function configureBooks(db: D1Database, input: BooksInput): Promise<BooksConfig> {
   const config = configureBooksSchema.parse(input);
   // One call names each account and dimension once, so the change record matches what the upsert writes.
-  for (const [list, ids] of [["accounts", config.accounts?.map(({ id }) => id)], ["dimensions", config.dimensions?.map(({ id }) => id)]] as const) {
+  for (const [list, ids] of [
+    ["accounts", config.accounts?.map(({ id }) => id)],
+    ["removeAccounts", config.removeAccounts],
+    ["dimensions", config.dimensions?.map(({ id }) => id)],
+  ] as const) {
     const repeated = ids?.find((id, index) => ids.indexOf(id) !== index);
     if (repeated) throw new LedgerError(`List ${repeated} once in ${list}.`);
   }
@@ -510,6 +517,13 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     books.documentRetentionYears,
   ));
 
+  if (config.removeAccounts) {
+    await checkAccountsUnused(db, config.removeAccounts, current, books, config);
+    // After the settings and the rules, so a call that moves a control account to another account also removes it.
+    statements.push(db.prepare("DELETE FROM accounts WHERE id IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(config.removeAccounts)));
+  }
+
   const change = configChange(current, books, config);
   // A call that changes nothing writes nothing and logs nothing.
   if (!change) return current;
@@ -521,6 +535,68 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     await databaseError(db, error);
   }
   return getBooksConfig(db);
+}
+
+/**
+ * Refuses the removal of an account that is not in the chart or that a
+ * record uses: a Journal Line, a statement row, balance, or reconciliation,
+ * an Invoice or a Bill or a line of one, a control account of the Books as
+ * this call leaves them, a required coding rule as this call leaves them, or
+ * a check of a custom scenario. The trigger account_in_use stops a removal
+ * of an account with records in the same batch.
+ */
+async function checkAccountsUnused(db: D1Database, ids: string[], current: BooksConfig, books: Books, config: BooksInput) {
+  const listed = new Set(config.accounts?.map(({ id }) => id));
+  const both = ids.filter((id) => listed.has(id));
+  if (both.length) throw new LedgerError(`List ${both.join(", ")} in accounts or in removeAccounts, not both.`);
+  const known = new Set(current.accounts.map(({ id }) => id));
+  const missing = ids.filter((id) => !known.has(id));
+  if (missing.length) throw new LedgerError(`The chart of accounts has no account ${missing.join(", ")}.`, 404);
+
+  const records = [
+    ["Journal Lines", "SELECT 1 FROM journal_lines WHERE account_id = removed.value"],
+    ["bank statement rows", "SELECT 1 FROM bank_import_rows WHERE account_id = removed.value"],
+    ["statement balances", "SELECT 1 FROM bank_statement_balances WHERE account_id = removed.value"],
+    ["reconciliations", "SELECT 1 FROM bank_reconciliations WHERE account_id = removed.value"],
+    ["Invoice Lines", "SELECT 1 FROM invoice_lines WHERE revenue_account_id = removed.value"],
+    ["Invoices", "SELECT 1 FROM invoices WHERE receivable_account_id = removed.value"],
+    ["Bill Lines", "SELECT 1 FROM bill_lines WHERE account_id = removed.value"],
+    ["Bills", "SELECT 1 FROM bills WHERE payable_account_id = removed.value"],
+  ] as const;
+  const [used, scenarios] = await db.batch<{ accountId: string; uses: string } | { accountId: string; scenarioId: string }>([
+    db.prepare(`
+      SELECT removed.value AS accountId, json_array(${records.map(([, sql]) => `EXISTS (${sql})`).join(", ")}) AS uses
+      FROM json_each(?) AS removed
+    `).bind(JSON.stringify(ids)),
+    // Each account ID that a check names: accountId of a check or of an expected line, and allowedAccountIds of a rule.
+    db.prepare(`
+      SELECT DISTINCT node.value AS accountId, scenario.id AS scenarioId
+      FROM accounting_scenarios AS scenario, json_tree(scenario.checks) AS node
+      WHERE node.type = 'text' AND (node.key = 'accountId' OR node.path LIKE '%.allowedAccountIds')
+        AND node.value IN (SELECT value FROM json_each(?))
+      ORDER BY scenario.id
+    `).bind(JSON.stringify(ids)),
+  ]);
+  const rules = config.requiredCoding ?? current.requiredCoding;
+  const controls = [
+    ["the receivable account", books.receivableAccountId], ["the tax payable account", books.taxPayableAccountId],
+    ["the payable account", books.payableAccountId], ["the customer credit account", books.customerCreditAccountId],
+  ] as const;
+  const refusals = ids.flatMap((id) => {
+    const row = used.results.find((result) => result.accountId === id) as { uses: string } | undefined;
+    const flags = JSON.parse(row?.uses ?? "[]") as number[];
+    const uses = [
+      ...records.filter((_, index) => flags[index]).map(([name]) => name),
+      ...controls.filter(([, accountId]) => accountId === id).map(([name]) => name + " of the Books"),
+      ...rules.some(({ accountId }) => accountId === id) ? ["required coding"] : [],
+      ...(scenarios.results as { accountId: string; scenarioId: string }[])
+        .filter(({ accountId }) => accountId === id).map(({ scenarioId }) => "scenario " + scenarioId),
+    ];
+    return uses.length ? [`${id} (${uses.join(", ")})`] : [];
+  });
+  if (refusals.length) {
+    throw new LedgerError(`An account in use stays in the chart, so nothing changed: ${refusals.join("; ")}.`, 409);
+  }
 }
 
 /**
@@ -549,6 +625,8 @@ function configChange(current: BooksConfig, books: Books, config: BooksInput) {
       ...cashFlow && { cashFlow },
     });
   }
+  // A removed account has its definition before and null after.
+  for (const id of config.removeAccounts ?? []) accounts.delete(id);
   const chart = diffByKey(current.accounts, [...accounts.values()], (account) => account.id);
 
   const sortedValues = (dimension: z.infer<typeof dimensionSchema>) => ({ ...dimension, values: [...dimension.values].sort() });

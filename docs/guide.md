@@ -81,7 +81,13 @@ units. The balance defaults to 0. A close of a period that ends before
 `reconcileFrom` needs no reconciliation of the account. `null` removes the
 day. Neither changes while a reconciliation that starts from them is active:
 reopen it first. See
-[Reconcile a bank account](#reconcile-a-bank-account). No tool deletes an account. `dimensions` adds dimensions and coding
+[Reconcile a bank account](#reconcile-a-bank-account). `removeAccounts` takes an account
+out of the chart, such as one added by mistake, when nothing uses it: no
+Journal Line, statement row, statement balance, or reconciliation, no
+Invoice, Bill, or line of one, no control account setting, no required coding
+rule, and no custom scenario. Otherwise the call is refused with what uses
+the account, and nothing changes. An account in use stays in the chart: rename
+it and post no more to it. `dimensions` adds dimensions and coding
 values and removes none. `requiredCoding` replaces the full list of rules.
 `business` replaces the business details as a whole.
 

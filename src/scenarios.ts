@@ -182,7 +182,14 @@ export async function upsertAccountingScenario(db: D1Database, input: z.infer<ty
 				AND json_array(title, checks, rule, rationale, confirmed_by, confirmed_on, tags) != json_array(?2, ?3, ?4, ?5, ?6, ?7, ?8)
 			RETURNING ${fields}
 		`).bind(id, title, data, ...words, now, actor, expectedRevision)
-	const saved = await change.first<StoredScenario>()
+	let saved: StoredScenario | null
+	try {
+		saved = await change.first<StoredScenario>()
+	} catch (error) {
+		// An account that a check names left the chart between the check above and the save.
+		if (error instanceof Error && error.message.includes('scenario_account_missing')) await checkAccounts(db, input.checks)
+		throw error
+	}
 	if (saved) return definition(saved)
 
 	// A save with the definition that the Books hold changes nothing and returns it.

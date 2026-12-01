@@ -14,6 +14,7 @@
 - A bank CSV row posted to an offset account can name its Contact in `contactId`, so card and bank charges show under their supplier in the P&L grouped by Contact.
 - `save_contact` takes an `idempotencyKey` on a create. A retry with the same key and details returns the first Contact instead of adding a second one.
 - `list_contacts`, `list_invoices`, and `list_bills` return `nextCursor` when more rows match, and page in a fixed order.
+- `configure_books` takes `removeAccounts` to remove an account that nothing uses. An account in use is refused with what uses it.
 
 ### Upgrade from 0.4.0
 

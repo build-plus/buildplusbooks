@@ -762,7 +762,7 @@ The test opens the D1 database file with SQLite and sends each statement below. 
 | Replace an issued Invoice with a draft | `INSERT OR REPLACE INTO invoices (id, contact_id, number, issue_date, currency, currency_scale) SELECT id, contact_id, number, issue_date, currency, currency_scale FROM invoices WHERE status = 'issued' LIMIT 1` | invoice_is_issued |
 | Replace an approved Bill with a draft | `INSERT OR REPLACE INTO bills (id, contact_id, number, bill_date, currency, currency_scale) SELECT id, contact_id, number, bill_date, currency, currency_scale FROM bills WHERE status = 'approved' LIMIT 1` | bill_is_approved |
 | Replace a grant through its token | `INSERT OR REPLACE INTO access_grants (id, name, kind, role, token_hash, granted_at, granted_by) SELECT 'direct', 'Direct', 'person', 'owner', token_hash, granted_at, 'root' FROM access_grants WHERE token_hash IS NOT NULL LIMIT 1` | access_grant_invalid |
-| Delete an account with postings | `DELETE FROM accounts WHERE id = 'cash'` | FOREIGN KEY constraint failed |
+| Delete an account with postings | `DELETE FROM accounts WHERE id = 'cash'` | account_in_use |
 
 ## Check the Journal with Beancount
 
