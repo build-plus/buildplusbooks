@@ -84,6 +84,11 @@ async function settle(
 	if (invoice.status !== 'issued' || !invoice.receivableAccountId || invoice.balanceDue === null) {
 		throw new LedgerError('Only an issued Invoice takes a payment, a credit, or a write-off', 409)
 	}
+	// Money can arrive before its Invoice, as a deposit does. A credit, a write-off, and the use of a customer
+	// credit change an Invoice that exists, so they are dated on or after its issue date.
+	if (type !== 'invoice_payment' && input.postingDate < invoice.issueDate) {
+		throw new LedgerError(`This Invoice is issued on ${invoice.issueDate}. Use that posting date or a later one`)
+	}
 	const balance = BigInt(invoice.balanceDue)
 	if (balance <= 0n) throw new LedgerError('This Invoice has no balance due', 409)
 	const { applied, lines, memo } = await build(invoice, balance)

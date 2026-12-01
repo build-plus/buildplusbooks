@@ -246,3 +246,29 @@ test('A posting date with a mistyped year is refused', async (t) => {
 	assert.equal((await post('1999-12-31', [line('cash', '100'), line('capital', '-100')], { eventDate: '1999-12-30' })).eventDate, '1999-12-30')
 	assert.equal((await owner.call('list_journal_entries', {})).entries.length, 2)
 })
+
+test('A credit, a write-off, and the use of a customer credit are dated on or after the issue of the Invoice', async (t) => {
+	const { owner, key, contact, invoice } = await books(t)
+	const customer = await contact('Hale')
+	const work = { description: 'Work', revenueAccountId: 'sales', unitPrice: '10000' }
+	const first = await invoice(customer, 'INV-20', '2026-03-01', [work])
+	// An overpayment gives the customer a credit for the second Invoice.
+	await owner.call('record_invoice_payment', { invoiceId: first.id, postingDate: '2026-03-05', idempotencyKey: key(), amount: '12000', accountId: 'cash' })
+	const second = await invoice(customer, 'INV-21', '2026-06-10', [work])
+	const early = { invoiceId: second.id, postingDate: '2026-06-09', reason: 'Too early' }
+	await owner.refused('credit_invoice', { ...early, idempotencyKey: key(), amount: '1000' }, /issued on 2026-06-10/)
+	await owner.refused('write_off_invoice', { ...early, idempotencyKey: key(), amount: '1000', expenseAccountId: 'credit-losses' }, /issued on 2026-06-10/)
+	await owner.refused('apply_customer_credit', { invoiceId: second.id, postingDate: '2026-06-09', idempotencyKey: key(), amount: '1000' }, /issued on 2026-06-10/)
+	// The receivables of a day before the issue hold no line of the Invoice.
+	const aging = await owner.call('get_receivables_aging', { asOf: '2026-06-09' })
+	assert.deepEqual([aging.receivableBalance, aging.unlinkedBalance], ['0', '0'])
+	// On the issue date each one posts.
+	const onTheDay = { invoiceId: second.id, postingDate: '2026-06-10' }
+	await owner.call('credit_invoice', { ...onTheDay, idempotencyKey: key(), amount: '1000', reason: 'Discount' })
+	await owner.call('apply_customer_credit', { ...onTheDay, idempotencyKey: key(), amount: '2000' })
+	const written = await owner.call('write_off_invoice', { ...onTheDay, idempotencyKey: key(), amount: '500', expenseAccountId: 'credit-losses', reason: 'Small balance' })
+	assert.equal(written.invoice.balanceDue, '6500')
+	// A payment can come before its Invoice, as a deposit does.
+	const paid = await owner.call('record_invoice_payment', { invoiceId: second.id, postingDate: '2026-06-01', idempotencyKey: key(), amount: '6500', accountId: 'cash' })
+	assert.equal(paid.invoice.settlement, 'settled')
+})
