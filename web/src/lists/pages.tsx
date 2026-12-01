@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { RecordDocuments } from '../documents/parts'
 import type { Application, BillDetail, BillRow, ContactDetail, ContactRow, InvoiceDetail, InvoiceRow, RecordChange } from '../lib/api'
 import { type Books, useBooks } from '../lib/books'
 import { longDate, plural, shortDate, timestamp } from '../lib/format'
@@ -250,6 +251,7 @@ function InvoiceDetails({ invoice, books }: { invoice: InvoiceDetail; books: Boo
 				</dl>
 			</Section>
 			<InTheBooks books={books} journalEntryId={invoice.journalEntryId} voidJournalEntryId={invoice.voidJournalEntryId} applications={invoice.applications} posted={`Issue, ${longDate(invoice.issueDate)}`} />
+			<RecordDocuments documents={invoice.documents} />
 			<History books={books} changes={invoice.changes} />
 		</div>
 	)
@@ -298,6 +300,7 @@ function BillDetails({ bill, books }: { bill: BillDetail; books: Books }) {
 				</table>
 			</Section>
 			<InTheBooks books={books} journalEntryId={bill.journalEntryId} voidJournalEntryId={bill.voidJournalEntryId} applications={bill.applications} posted={`Approval, ${longDate(bill.billDate)}`} />
+			<RecordDocuments documents={bill.documents} />
 			<History books={books} changes={bill.changes} />
 		</div>
 	)

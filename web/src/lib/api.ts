@@ -5,12 +5,19 @@ import type {
 	BrowserConfig,
 	ContactDetail,
 	ContactRow,
+	DocumentKind,
+	DocumentLinkType,
+	DocumentPage,
 	EntryDetail,
 	InvoiceDetail,
 	InvoiceRow,
 	LedgerPage,
 	LedgerSummary,
 	ListPage,
+	StoredDocument,
+	StoredExportRow,
+	UploadState,
+	UploadTicket,
 } from '../../../src/browser-types'
 
 export type * from '../../../src/browser-types'
@@ -107,7 +114,15 @@ export async function saveSettings(settings: Settings) {
  * the file. An error of the export shows on the page, not as a saved file.
  */
 export async function downloadExport(path: string, params: Record<string, string>) {
-	const response = await fetch(`/ledger/api/exports/${path}?${new URLSearchParams(params)}`, { credentials: 'same-origin' })
+	let response: Response
+	// An export of a closed period is stored at its first download. While another request builds it, the
+	// Worker answers 202 with the progress, and this download waits for the stored copy.
+	for (let attempt = 0; ; attempt++) {
+		response = await fetch(`/ledger/api/exports/${path}?${new URLSearchParams(params)}`, { credentials: 'same-origin' })
+		if (response.status !== 202) break
+		if (attempt >= 150) throw new Error('The export still builds. Try again in a few minutes.')
+		await new Promise((resolve) => setTimeout(resolve, 2000))
+	}
 	if (!response.ok) {
 		const body = (await response.json().catch(() => null)) as { error?: string } | null
 		throw new Error(body?.error ?? 'The Ledger could not write the export. Try again.')
@@ -120,4 +135,98 @@ export async function downloadExport(path: string, params: Record<string, string
 	link.click()
 	setTimeout(() => URL.revokeObjectURL(url), 60_000)
 	return name
+}
+
+// --- Documents -----------------------------------------------------------------
+
+/** Sends JSON to a write of the Worker and reads its JSON. An error of the Worker is the message. */
+async function write<T>(path: string, body?: unknown): Promise<T> {
+	const response = await fetch(`/ledger/api/${path}`, {
+		method: 'POST',
+		headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+		credentials: 'same-origin',
+		body: body === undefined ? undefined : JSON.stringify(body),
+	})
+	const result = (await response.json().catch(() => null)) as (T & { error?: string }) | null
+	if (!response.ok || !result) throw new Error(result?.error ?? 'The Ledger could not do this. Try again.')
+	return result
+}
+
+export type DocumentFilters = { kind?: DocumentKind; unlinked?: boolean }
+
+export const documentsQuery = (filters: DocumentFilters = {}) =>
+	queryOptions({
+		queryKey: ['documents', filters],
+		queryFn: ({ signal }) =>
+			read<DocumentPage>('documents', { kind: filters.kind, unlinked: filters.unlinked === undefined ? undefined : filters.unlinked ? '1' : '0', limit: '200' }, signal),
+		staleTime: 30_000,
+	})
+
+/** The uploads of the last day from each client. It reads again every 2 seconds while one is on its way. */
+export const uploadsQuery = queryOptions({
+	queryKey: ['uploads'],
+	queryFn: ({ signal }) => read<{ uploads: UploadState[] }>('uploads', {}, signal),
+	refetchInterval: (query) => (query.state.data?.uploads.some(({ status }) => status === 'waiting' || status === 'receiving') ? 2000 : false),
+})
+
+export const storedExportsQuery = queryOptions({
+	queryKey: ['stored-exports'],
+	queryFn: ({ signal }) => read<{ exports: StoredExportRow[] }>('stored-exports', {}, signal),
+	refetchInterval: (query) => (query.state.data?.exports.some(({ status }) => status === 'building') ? 2000 : false),
+})
+
+/** A signed URL as a path of this origin, so the dev server sends it on to the Worker. */
+const samePath = (signed: string) => {
+	const url = new URL(signed)
+	return url.pathname + url.search
+}
+
+/**
+ * Downloads a document. The page holds no download URL: it asks for one
+ * that lasts 5 minutes when a person chooses the download, and opens it. The
+ * file is an attachment, so the page stays.
+ */
+export async function downloadDocument(documentId: string) {
+	const { downloadUrl } = await write<{ downloadUrl: string }>(`documents/${encodeURIComponent(documentId)}/download`)
+	window.location.assign(samePath(downloadUrl))
+}
+
+export function linkDocument(documentId: string, link: { type: DocumentLinkType; id: string }) {
+	return write<StoredDocument>(`documents/${encodeURIComponent(documentId)}/links`, link)
+}
+
+const TYPES: Record<string, string> = {
+	csv: 'text/csv', pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', heic: 'image/heic', heif: 'image/heic', webp: 'image/webp',
+}
+
+/** The content type of a file. A phone gives no type for some photos, so the name decides then. */
+export const contentTypeOf = (file: File) => TYPES[file.name.split('.').pop()?.toLowerCase() ?? ''] ?? file.type
+
+const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+
+/**
+ * Uploads a file as a document. The browser computes the SHA-256, asks the
+ * Worker for an upload URL, and sends the file there. `onProgress` gets the
+ * bytes sent so far. The Worker checks the size, the type, and the hash.
+ */
+export async function uploadDocument(file: File, kind: DocumentKind, onProgress: (sent: number) => void): Promise<StoredDocument> {
+	const bytes = await file.arrayBuffer()
+	const ticket = await write<UploadTicket>('uploads', {
+		kind, fileName: file.name, contentType: contentTypeOf(file), size: file.size, sha256: hex(await crypto.subtle.digest('SHA-256', bytes)),
+	})
+	if (ticket.stored) return ticket.document
+	return new Promise((resolve, reject) => {
+		const request = new XMLHttpRequest()
+		request.open(ticket.method, samePath(ticket.uploadUrl))
+		request.setRequestHeader('Content-Type', ticket.headers['Content-Type'] ?? contentTypeOf(file))
+		request.responseType = 'json'
+		request.upload.onprogress = (event) => onProgress(event.loaded)
+		request.onerror = () => reject(new Error('The connection ended before the whole file was sent. Try again.'))
+		request.onload = () => {
+			const body = request.response as { document?: StoredDocument; error?: string } | null
+			if (request.status === 201 && body?.document) resolve(body.document)
+			else reject(new Error(body?.error ?? 'The Ledger did not store the file. Try again.'))
+		}
+		request.send(bytes)
+	})
 }

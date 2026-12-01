@@ -120,6 +120,7 @@ import { sealJournal, sealJournalSchema, verifyJournal, verifyJournalSchema } fr
 import {
 	browserSettingsSchema,
 	changesQuerySchema,
+	documentsQuerySchema,
 	ledgerQuerySchema,
 	listQuerySchema,
 	queryOf,
@@ -146,6 +147,7 @@ import {
 } from './exports'
 import {
 	documentsFor,
+	downloadUrl,
 	entryRefs,
 	getDocument,
 	getDocumentSchema,
@@ -157,6 +159,8 @@ import {
 	listDocumentsSchema,
 	purgeDocument,
 	purgeDocumentSchema,
+	readDocumentById,
+	recordLinkSchema,
 	requireBucket,
 	retention,
 	serveDownload,
@@ -664,7 +668,14 @@ async function serveApi(url: URL, env: Env, actor: Actor | null) {
 	const [resource, id, ...rest] = path
 	if (rest.length) return jsonError('Not found.', 404)
 	let body: unknown
-	if (resource === 'config' && !id) body = await readConfig(db, actor)
+	if (resource === 'config' && !id) body = await readConfig(db, actor, documentsConfig(env))
+	else if (resource === 'documents' && !id) {
+		requireBucket(env.DOCUMENTS)
+		body = await listDocuments(db, parse(documentsQuerySchema))
+	}
+	// The uploads of each grant, so a person sees what an agent is sending.
+	else if (resource === 'uploads' && !id) body = await listUploads(db, env.DOCUMENTS, true)
+	else if (resource === 'stored-exports' && !id) body = await listStoredExports(db, env.DOCUMENTS)
 	else if (resource === 'entries' && !id) body = await readLedgerPage(db, parse(ledgerQuerySchema))
 	else if (resource === 'summary' && !id) body = await readLedgerSummary(db, parse(ledgerQuerySchema))
 	else if (resource === 'entries' && id) body = await readEntry(db, id)
@@ -674,6 +685,63 @@ async function serveApi(url: URL, env: Env, actor: Actor | null) {
 	else if (resource === 'changes' && !id) body = await listChanges(db, parse(changesQuerySchema))
 	else return jsonError('Not found.', 404)
 	return Response.json(body, { headers: securityHeaders })
+}
+
+/** What the browser app needs to know of the document storage of this Worker. */
+const documentsConfig = (env: Env) => ({ stored: Boolean(env.DOCUMENTS), maxUploadBytes })
+
+/**
+ * The writes of the Documents page: ask for an upload, ask for a download
+ * URL, and link a document to a record. Each needs a session of a grant and
+ * an Origin of this Worker, and runs as the grant. The file of an upload does
+ * not come here: it goes to the signed URL of the result.
+ */
+async function writeDocuments(request: Request, url: URL, env: Env) {
+	if (request.headers.get('origin') !== url.origin) return jsonError('Origin is not allowed.', 403)
+	const session = await browserSession(request, env)
+	if (!session) return jsonError('Sign in to the Ledger.', 401)
+	const path = url.pathname.slice('/ledger/api/'.length).split('/')
+	const grant = (minimum: Role, what: string) => {
+		// The view token is no grant: a statement shows account numbers, and a shared link should not.
+		if (!session.actor || !hasRole(session.actor, minimum)) {
+			throw new LedgerError(`${what} needs the role ${minimum}${minimum === 'owner' ? '' : ' or a higher role'}. Sign in with the token of your access.`, 403)
+		}
+		return session.actor
+	}
+	const body = async <Schema extends z.ZodType>(schema: Schema) => {
+		if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) throw new LedgerError('Send JSON.', 415)
+		let input: unknown
+		try {
+			input = JSON.parse(await boundedText(request, 8192))
+		} catch (error) {
+			if (error instanceof LedgerError) throw error
+			throw new LedgerError('Invalid JSON request.', 400)
+		}
+		const parsed = schema.safeParse(input)
+		if (!parsed.success) throw new LedgerError(parsed.error.issues.map((issue) => issue.message).join(' '), 400)
+		return parsed.data as z.infer<Schema>
+	}
+	const json = (value: unknown) => Response.json(value, { headers: securityHeaders })
+	const db = env.DB
+	if (path.length === 1 && path[0] === 'uploads') {
+		const actor = grant('bookkeeper', 'An upload')
+		const input = await body(createUploadSchema)
+		return json(await runAs(actor, () => createUpload(db, env.DOCUMENTS, url.origin, input)))
+	}
+	if (path.length === 3 && path[0] === 'documents' && path[2] === 'download') {
+		grant('viewer', 'A download')
+		requireBucket(env.DOCUMENTS)
+		const document = await readDocumentById(db, path[1]!)
+		if (document.purged) return jsonError('This document is purged. The Books keep its record and its hash.', 410)
+		const signed = await downloadUrl(db, url.origin, document.id)
+		return json({ downloadUrl: signed.url, expiresAt: signed.expiresAt })
+	}
+	if (path.length === 3 && path[0] === 'documents' && path[2] === 'links') {
+		const actor = grant('bookkeeper', 'A link')
+		const link = await body(recordLinkSchema)
+		return json(await runAs(actor, () => linkDocument(db, env.DOCUMENTS, { documentId: path[1]!, link })))
+	}
+	return jsonError('Not found.', 404)
 }
 
 /** The actor of a browser session of the view token: read-only. */
@@ -853,7 +921,7 @@ async function serveScenarios(url: URL, env: Env) {
 }
 
 /** The pages of the browser app. Each one opens the same app, which reads the path. */
-const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports)?\/?$/
+const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports|\/documents)?\/?$/
 
 /**
  * The one write of the browser: a setting of the Books. It needs a session of
@@ -880,7 +948,7 @@ async function saveBrowserSettings(request: Request, url: URL, env: Env) {
 	if (!parsed.success) return jsonError('Choose a valid setting.', 400)
 	const actor = session.actor
 	await runAs(actor, () => configureBooks(env.DB, parsed.data))
-	return Response.json(await readConfig(env.DB, actor), { headers: securityHeaders })
+	return Response.json(await readConfig(env.DB, actor, documentsConfig(env)), { headers: securityHeaders })
 }
 
 async function serveBrowser(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
@@ -920,6 +988,7 @@ async function serveBrowser(request: Request, url: URL, env: Env, ctx: Execution
 		return redirect('/ledger', sessionCookie('', 0, url))
 	}
 	if (request.method === 'POST' && url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, url, env)
+	if (request.method === 'POST' && /^\/ledger\/api\/(?:uploads|documents\/)/.test(url.pathname)) return writeDocuments(request, url, env)
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
 	const session = await browserSession(request, env)
 	if (url.pathname.startsWith('/ledger/api/')) {

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Lock } from 'lucide-react'
+import { RecordDocuments } from '../documents/parts'
 import { type EntryDetail, entryQuery } from '../lib/api'
 import { type Books, useBooks } from '../lib/books'
 import { longDate, plural, timestamp } from '../lib/format'
@@ -165,6 +166,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 					</ul>
 				</Section>
 			) : null}
+			<RecordDocuments documents={entry.documents} />
 		</div>
 	)
 }

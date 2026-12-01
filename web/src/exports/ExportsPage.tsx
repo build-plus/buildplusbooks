@@ -1,12 +1,48 @@
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Lock } from 'lucide-react'
-import { useState } from 'react'
-import { downloadExport } from '../lib/api'
+import { useEffect, useState } from 'react'
+import { DownloadButton, fileSize } from '../documents/parts'
+import { downloadExport, type StoredExportRow, storedExportsQuery } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { periodRange } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { secondaryButton } from '../ui/parts'
+
+/** A stored export or its build, with a bar of the rows written against the Journal Lines of its dates. */
+function StoredExport({ item }: { item: StoredExportRow }) {
+	const closed = `Closed through ${longDate(item.close.periodEnd)}${item.close.reopenedAt ? ', reopened since' : ''}`
+	const part = item.expectedRows ? Math.min(1, item.rowsWritten / item.expectedRows) : null
+	return (
+		<li className="px-3 py-2.5">
+			<div className="flex items-center gap-3">
+				<div className="min-w-0 flex-1">
+					<p className="truncate">{item.fileName}</p>
+					<p className={cn('text-xs', item.status === 'failed' ? 'text-destructive' : 'text-muted-foreground')}>
+						{item.status === 'stored'
+							? `${item.document?.size ? fileSize(item.document.size) + ' · ' : ''}${closed} · First read by ${item.startedBy.name ?? 'unknown access'}${item.document?.purged ? ' · Purged' : ''}`
+							: item.status === 'building'
+								? `Builds: ${item.rowsWritten.toLocaleString()} rows written${item.expectedRows ? ` of about ${item.expectedRows.toLocaleString()}` : ''}`
+								: `Not stored: ${item.failure ?? 'the build failed'}`}
+					</p>
+				</div>
+				{item.status === 'stored' && item.document ? <DownloadButton documentId={item.document.id} fileName={item.fileName} disabled={item.document.purged} /> : null}
+			</div>
+			{item.status === 'building' ? (
+				<div
+					role="progressbar"
+					aria-label={`Build of ${item.fileName}`}
+					aria-valuemin={0}
+					aria-valuemax={100}
+					aria-valuenow={part === null ? undefined : Math.round(part * 100)}
+					className="bg-muted mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
+				>
+					<div className={cn('bg-foreground h-full rounded-full', part === null && 'w-1/3 animate-pulse')} style={part === null ? undefined : { width: `${part * 100}%` }} />
+				</div>
+			) : null}
+		</li>
+	)
+}
 
 type Report = { id: string; label: string; dates: 'range' | 'asOf'; basis?: true }
 type Basis = 'accrual' | 'cash'
@@ -71,9 +107,19 @@ export function ExportsPage() {
 	}
 	const csvValid = report.dates === 'range' ? Boolean(from && to && from <= to) : Boolean(asOf)
 
+	const client = useQueryClient()
 	const download = useMutation({
 		mutationFn: ({ path, params }: { kind: 'csv' | 'year-end'; path: string; params: Record<string, string> }) => downloadExport(path, params),
+		// A download of a closed period stores the export.
+		onSettled: () => client.invalidateQueries({ queryKey: storedExportsQuery.queryKey }),
 	})
+	const stored = useQuery({ ...storedExportsQuery, enabled: books.documents.stored })
+	// While a download runs, its build shows in the stored exports.
+	useEffect(() => {
+		if (!download.isPending || !books.documents.stored) return
+		const timer = setInterval(() => void client.invalidateQueries({ queryKey: storedExportsQuery.queryKey }), 2000)
+		return () => clearInterval(timer)
+	}, [download.isPending, books.documents.stored, client])
 	const status = (kind: 'csv' | 'year-end') =>
 		download.variables?.kind !== kind ? null : download.isPending ? (
 			<span className="text-muted-foreground">Writing the file…</span>
@@ -213,6 +259,27 @@ export function ExportsPage() {
 							{status('csv')}
 						</p>
 					</section>
+
+					{books.documents.stored ? (
+						<section aria-labelledby="stored-title">
+							<h2 id="stored-title" className="text-base font-semibold">
+								Stored exports
+							</h2>
+							<p className="text-muted-foreground mt-1 text-[13px]">
+								An export of a closed period is stored at its first download, so the Books keep what a tax preparer received. A later download gives the same file. A package with tax identification
+								numbers is never stored.
+							</p>
+							{stored.data?.exports.length ? (
+								<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
+									{stored.data.exports.map((item) => (
+										<StoredExport key={item.id} item={item} />
+									))}
+								</ul>
+							) : (
+								<p className="mt-3 text-[13px]">{stored.error ? stored.error.message : stored.isPending ? 'Reading the stored exports…' : 'No export is stored yet.'}</p>
+							)}
+						</section>
+					) : null}
 				</div>
 			</div>
 		</Layout>

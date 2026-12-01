@@ -27,10 +27,86 @@ export type BrowserConfig = {
 	closedThrough: string | null
 	accounts: { id: string; name: string; classification: AccountClass; normalBalance: 'debit' | 'credit'; description: string | null }[]
 	dimensions: { id: string; name: string }[]
+	/** Whether the Books store documents, and the largest file that an upload takes. */
+	documents: { stored: boolean; maxUploadBytes: number }
 	/** The name of the grant whose token opened this session, or null for the view token. */
 	viewer: string | null
 	/** The role of that grant, or null for the view token. An accountant or an owner changes the settings. */
 	role: 'viewer' | 'bookkeeper' | 'accountant' | 'owner' | null
+}
+
+export type DocumentKind = 'statement_csv' | 'statement_pdf' | 'receipt' | 'source' | 'export'
+export type DocumentLinkType = 'statement_file' | 'statement_balance' | 'statement_row' | 'reconciliation' | 'journal_entry' | 'invoice' | 'bill' | 'export'
+
+/** A stored file as a record shows it, with the link that ties it to the record. */
+export type RecordDocument = {
+	id: string
+	kind: DocumentKind
+	fileName: string
+	contentType: string
+	size: number
+	sha256: string
+	storedAt: string
+	purged: boolean
+	link: { type: DocumentLinkType; id: string }
+}
+
+/** A stored file with each record that it supports. */
+export type StoredDocument = {
+	id: string
+	sha256: string
+	size: number
+	kind: DocumentKind
+	contentType: string
+	fileName: string
+	storedAt: string
+	storedBy: { id: string; name: string | null }
+	retainUntil: string
+	hold: boolean
+	purged: { at: string; by: string | null; reason: string | null } | null
+	links: { type: DocumentLinkType; id: string; label: string | null; linkedAt: string; linkedBy: string | null }[]
+}
+
+export type DocumentPage = { documents: StoredDocument[]; nextCursor: string | null }
+
+/** An upload that a person or an agent asked for, with how far it has come. */
+export type UploadState = {
+	id: string
+	kind: DocumentKind
+	fileName: string
+	contentType: string
+	size: number
+	status: 'waiting' | 'receiving' | 'stored' | 'failed' | 'expired'
+	bytesReceived: number
+	documentId: string | null
+	failure: string | null
+	createdAt: string
+	expiresAt: string
+	finishedAt: string | null
+	requestedBy: { id: string; name: string | null }
+}
+
+/** What the Worker answers to a request for an upload: where to send the file, or the document that the Books already hold. */
+export type UploadTicket =
+	| { stored: true; document: StoredDocument }
+	| { stored: false; uploadId: string; method: 'PUT'; uploadUrl: string; headers: Record<string, string>; expiresAt: string }
+
+/** An export of a closed period that the Books store, or its build. */
+export type StoredExportRow = {
+	id: string
+	kind: 'csv' | 'year_end'
+	fileName: string
+	status: 'building' | 'stored' | 'failed'
+	parameters: Record<string, unknown>
+	close: { id: string; periodEnd: string; reopenedAt: string | null }
+	journalLines: number
+	rowsWritten: number
+	expectedRows: number | null
+	document: { id: string; sha256: string | null; size: number | null; purged: boolean } | null
+	failure: string | null
+	startedAt: string
+	startedBy: { id: string; name: string | null }
+	finishedAt: string | null
 }
 
 /** What a Journal Entry or a Journal Line came from, with a label to show. */
@@ -124,6 +200,8 @@ export type EntryDetail = {
 		journalLineId: string
 		linkedBy: string
 	}[]
+	/** The stored files of the entry, of its statement rows, and of their statement files. */
+	documents: RecordDocument[]
 }
 
 export type Settlement = 'open' | 'partial' | 'settled' | null
@@ -212,6 +290,7 @@ export type InvoiceDetail = {
 	settlement: Settlement
 	applications: Application[]
 	changes: RecordChange[]
+	documents: RecordDocument[]
 }
 
 export type BillDetail = {
@@ -240,6 +319,7 @@ export type BillDetail = {
 	settlement: Settlement
 	applications: Application[]
 	changes: RecordChange[]
+	documents: RecordDocument[]
 }
 
 export type ContactDetail = {

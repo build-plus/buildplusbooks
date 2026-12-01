@@ -20,6 +20,7 @@ import { balanceDueSelect as billBalanceDue, getBill } from './bills'
 import { changesOf, listChangesSchema } from './changes'
 import { checkDateRange, dayIn, getBooksConfig, getJournalEntry, LedgerError } from './core'
 import { balanceDueSelect as invoiceBalanceDue, getInvoice, settlementOf } from './documents'
+import { documentKinds, documentsFor, entryRefs } from './storage'
 
 /**
  * The reads of the read-only Ledger in the browser. Each one serves a page of
@@ -48,6 +49,14 @@ export const listQuerySchema = z.object({
 	limit: z.coerce.number().int().min(1).max(200).default(100),
 })
 
+/** The filters of the Documents page, from the search parameters of a request. */
+export const documentsQuerySchema = z.object({
+	kind: z.enum(documentKinds).optional(),
+	unlinked: z.enum(['0', '1']).transform((value) => value === '1').optional(),
+	cursor: z.string().regex(/^\d{1,7}$/).optional(),
+	limit: z.coerce.number().int().min(1).max(200).optional(),
+})
+
 /** The filters of list_changes, from the search parameters of a request. */
 export const changesQuerySchema = listChangesSchema.extend({
 	limit: z.coerce.number().int().min(1).max(100).optional(),
@@ -64,7 +73,7 @@ export function queryOf(url: URL) {
 export const browserSettingsSchema = z.strictObject({ postedCoding: z.enum(['fixed', 'open_periods', 'any_period']) })
 
 /** The settings of the Books for the browser, with who opened the session: null for the view token. */
-export async function readConfig(db: D1Database, actor: Actor | null): Promise<BrowserConfig> {
+export async function readConfig(db: D1Database, actor: Actor | null, documents: BrowserConfig['documents']): Promise<BrowserConfig> {
 	const config = await getBooksConfig(db)
 	const books = config.books
 	return {
@@ -85,6 +94,7 @@ export async function readConfig(db: D1Database, actor: Actor | null): Promise<B
 		closedThrough: config.closedThrough,
 		accounts: config.accounts.map((account) => ({ ...account, description: account.description ?? null })),
 		dimensions: config.dimensions.map(({ id, name }) => ({ id, name })),
+		documents,
 		viewer: actor?.name ?? null,
 		role: actor?.role ?? null,
 	}
@@ -405,6 +415,7 @@ export async function readEntry(db: D1Database, entryId: string): Promise<EntryD
 		lines,
 		codingChanges: entry.codingChanges,
 		statementRows: entry.statementRows.map((row) => ({ ...row, amount: String(row.amount) })),
+		documents: await documentsFor(db, await entryRefs(db, entry.id)),
 	}
 }
 
@@ -516,6 +527,7 @@ export async function readInvoice(db: D1Database, invoiceId: string): Promise<In
 		settlement: invoice.settlement as Settlement,
 		applications: invoice.applications,
 		changes: await changesOf(db, 'invoice', invoice.id),
+		documents: await documentsFor(db, [{ type: 'invoice', id: invoice.id }]),
 	}
 }
 
@@ -539,6 +551,7 @@ export async function readBill(db: D1Database, billId: string): Promise<BillDeta
 		settlement: bill.settlement as Settlement,
 		applications: bill.applications as BillDetail['applications'],
 		changes: await changesOf(db, 'bill', bill.id),
+		documents: await documentsFor(db, [{ type: 'bill', id: bill.id }]),
 	}
 }
 
