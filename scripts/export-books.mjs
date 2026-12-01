@@ -53,7 +53,17 @@ async function run() {
 	const url = new URL('/exports/' + (kind === 'csv' ? 'csv/' + encodeURIComponent(report ?? '') : 'year-end'), process.env.LEDGER_URL)
 	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('Use an HTTPS Ledger URL.')
 	url.search = query.toString()
-	const response = await fetch(url, { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } })
+	let response
+	// An export of a closed period is stored at its first download. While another request builds it, the
+	// Books answer 202 with the progress of the build.
+	for (let attempt = 0; ; attempt++) {
+		response = await fetch(url, { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } })
+		if (response.status !== 202) break
+		const build = await response.json()
+		if (attempt >= 300) throw new Error('The export still builds. Run the command again later.')
+		process.stderr.write(`The export builds: ${build.rowsWritten}${build.expectedRows ? ' of about ' + build.expectedRows : ''} rows written.\n`)
+		await new Promise((resolve) => setTimeout(resolve, (build.retryAfterSeconds ?? 2) * 1000))
+	}
 	if (!response.ok) {
 		const body = await response.json().catch(() => ({}))
 		throw new Error(body.error ?? 'The export failed with status ' + response.status + '.')

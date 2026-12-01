@@ -157,8 +157,20 @@ import {
 	retention,
 	serveDownload,
 } from './storage'
+import {
+	buildingStatus,
+	currentStoredExport,
+	type ExportRequest,
+	exportTarget,
+	getStoredExport,
+	getStoredExportSchema,
+	listStoredExports,
+	startBuild,
+	storedExportOf,
+	storedResponse,
+} from './stored-exports'
 import { createUpload, createUploadSchema, getUpload, getUploadSchema, listUploads, maxUploadBytes, receiveUpload } from './uploads'
-import { type ExportSink, StreamSink, ZipWriter } from './zip'
+import { type ByteWriter, type ExportSink, StreamSink, ZipWriter } from './zip'
 import { RELEASES, VERSION } from './version'
 import { renderLogin } from './views'
 import agentSkill from '../.agents/skills/build-plus-books/SKILL.md'
@@ -409,6 +421,7 @@ function redirect(location: string, cookie?: string) {
 }
 
 async function serveMcp(request: Request, url: URL, env: Env) {
+	// The tools build no stored export: a download does.
 	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
 	if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
@@ -488,26 +501,31 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
 	const exportCsvToolSchema = exportCsvSchema.extend({ includeText: z.boolean().default(true) })
-	tool('viewer', 'export_csv', 'Get CSV totals, row count, and a download link for the Journal, general ledger, or a report. Use includeText false when you only need the metadata or file. The default includes CSV text up to 100,000 characters. Download with npm run export.', exportCsvToolSchema, async ({ includeText, ...args }) => {
+	tool('viewer', 'export_csv', 'Get CSV totals, row count, and a download link for the Journal, general ledger, or a report. Use includeText false when you only need the metadata or file. The default includes CSV text up to 100,000 characters. Download with npm run export. With document storage, an export whose last date is in a closed period is stored at its first download: download.stored has its status, and a signed downloadUrl once it is stored.', exportCsvToolSchema, async ({ includeText, ...args }) => {
 		const result = await exportCsvText(db, args, includeText ? 100_000 : 0)
 		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf, basis: args.basis })
 			.filter((entry): entry is [string, string] => entry[1] !== undefined))
+		const stored = await storedExportOf(db, bucket, url.origin, { kind: 'csv', input: args }, actor)
 		return {
 			...result,
 			download: {
+				// The stored copy of an export of a closed period, with a signed URL that needs no header.
+				...(stored ? { stored } : {}),
 				url: url.origin + '/exports/csv/' + args.report + (query.size ? '?' + query : ''),
 				headers: { Authorization: 'Bearer <your token>' },
 				command: ['npm run export -- csv', args.report, ...[...query].map(([key, value]) => '--' + key.replace('asOf', 'as-of') + ' ' + value)].join(' '),
 			},
 		}
 	})
-	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. On the cash basis it also holds the cash-basis P&L and Balance Sheet. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end.', yearEndPackageSchema, async (args) => {
+	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. On the cash basis it also holds the cash-basis P&L and Balance Sheet. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end. With document storage, the package of a closed year without tax IDs is stored at its first download, and download.stored has its status and a signed downloadUrl. A package with tax IDs is never stored: it builds each time.', yearEndPackageSchema, async (args) => {
 		const manifest = await countYearEndPackage(db, args, { actor, taxKeys })
 		// The download names the basis of the manifest, so a change of reportBasis between the two does not change the package.
 		const query = new URLSearchParams({ fiscalYear: String(args.fiscalYear), threshold: args.threshold, basis: manifest.basis })
+		const stored = await storedExportOf(db, bucket, url.origin, { kind: 'year_end', input: { ...args, basis: manifest.basis } }, actor)
 		return {
 			manifest,
 			download: {
+				...(stored ? { stored } : {}),
 				url: url.origin + '/exports/year-end?' + query,
 				headers: { Authorization: 'Bearer <your token>' },
 				command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold} --basis ${manifest.basis}`,
@@ -589,6 +607,8 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		return listDocuments(db, args)
 	})
 	tool('viewer', 'get_document', 'Read one document with its links and a signed downloadUrl. The URL downloads the file with no token for 5 minutes, and each call gives a new one: fetch it with curl or the command in the result. Do not write a download URL into a note, a memo, or a record. A purged document has its record and its hash, and no URL.', getDocumentSchema, (args) => getDocument(db, bucket, url.origin, args.documentId))
+	tool('viewer', 'list_stored_exports', 'List the exports that the Books store and those that build, latest first. An export of a closed period is stored at its first download, so the Books keep what a tax preparer received. Each row has its parameters, the close it was built under, its status (building, stored, or failed), the rows written, and its document. A reopen keeps the row with its close, and the next close gets a new export.', none, () => listStoredExports(db, bucket))
+	tool('viewer', 'get_stored_export', 'Read one stored export or its build: the status, rowsWritten against expectedRows while it builds, and the document once it is stored. Read the file with get_document.', getStoredExportSchema, (args) => getStoredExport(db, bucket, args.exportId))
 	tool('bookkeeper', 'create_upload', 'Ask to upload a file that the Books keep: a receipt (a photo or a PDF), the PDF of a statement, a whole statement CSV, or a source file such as the Bill of a supplier. Give the kind, the file name, the content type, the size in bytes, and the SHA-256 of the file, and optionally the record it supports in link. The result has uploadUrl: send the bytes there with PUT, for example with the curl command in the result. The file does not pass through a tool call. The URL takes that one file once in the next 15 minutes, with no token, and its response is the document. When the Books already hold a file with the hash, the result is that document and no URL. A file is at most 25 MB. Do not write an upload URL into a note or a record.', createUploadSchema, (args) => createUpload(db, bucket, url.origin, args))
 	tool('bookkeeper', 'get_upload', 'Read how far an upload has come: waiting (no byte has come), receiving with bytesReceived, stored with documentId, failed with the reason in failure (wrong hash, wrong type, wrong size, or the connection ended), or expired. After failed or expired, ask for a new URL with create_upload. You read the uploads of your own grant, and an accountant reads each one.', getUploadSchema, (args) => getUpload(db, bucket, args.uploadId))
 	tool('bookkeeper', 'list_uploads', 'List the uploads of the last day with their status, latest first: those of your own grant, or each one for an accountant.', none, () => listUploads(db, bucket, hasRole(actor, 'accountant')))
@@ -656,8 +676,13 @@ const viewTokenActor: Actor = { id: 'view-token', name: 'View token', kind: 'per
  * so the response starts once the export has read its reports and checked its
  * input. An error before that is a JSON error. An error after it ends the
  * download early, and a zip without its end record does not open.
+ *
+ * An export of a closed period is stored: the first request builds it, sends
+ * it to its reader, and keeps it in the bucket, and each later request reads
+ * the bucket. A request while it builds gets the status of the build with
+ * 202, not a second build.
  */
-async function serveExport(env: Env, url: URL, actor: Actor, prefix: string) {
+async function serveExport(env: Env, url: URL, actor: Actor, prefix: string, ctx: ExecutionContext) {
 	const db = env.DB
 	let path: string[]
 	try {
@@ -675,28 +700,73 @@ async function serveExport(env: Env, url: URL, actor: Actor, prefix: string) {
 	let fileName: string
 	let contentType: string
 	let zip = false
+	let request: ExportRequest
 	if (path[0] === 'csv' && path.length === 2) {
 		const input = parse(exportCsvSchema, { ...query, report: path[1] })
+		request = { kind: 'csv', input }
 		fileName = await downloadName(db, { kind: 'csv', input })
 		contentType = 'text/csv; charset=utf-8'
 		run = (sink) => exportCsv(db, input, sink)
 	} else if (path[0] === 'year-end' && path.length === 1) {
 		const input = parse(yearEndQuerySchema, query)
+		request = { kind: 'year_end', input }
 		fileName = await downloadName(db, { kind: 'year-end', fiscalYear: input.fiscalYear })
 		contentType = 'application/zip'
 		zip = true
 		run = (sink) => yearEndPackage(db, input, { actor, taxKeys: { taxKey: env.LEDGER_TAX_KEY, ownerToken: env.LEDGER_AGENT_TOKEN } }, sink)
 	} else return jsonError('Not found.', 404)
 
+	// The stored copy of the export, its build by another request, or a build of this request.
+	const bucket = env.DOCUMENTS
+	const target = bucket ? await exportTarget(db, request, actor) : null
+	let build: Awaited<ReturnType<typeof startBuild>> = null
+	if (bucket && target) {
+		let stored = await currentStoredExport(db, target)
+		// The view token is no grant, so it reads a stored export and builds none.
+		if (!stored && actor !== viewTokenActor) {
+			build = await runAs(actor, () => startBuild(db, bucket, target, { fileName, contentType: contentType.split(';')[0]! }))
+			if (!build) stored = await currentStoredExport(db, target)
+		}
+		if (stored?.status === 'stored') {
+			const response = await storedResponse(bucket, stored, securityHeaders)
+			if (response) return response
+			// The bucket lost the file. This reader gets a new build, and verify_documents shows the loss.
+		} else if (stored) {
+			return Response.json(buildingStatus(stored), { status: 202, headers: { ...securityHeaders, 'Retry-After': '2' } })
+		}
+	}
+
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
 	const writer = writable.getWriter()
 	let started!: () => void
 	const ready = new Promise<void>((resolve) => { started = resolve })
-	const inner: ExportSink = zip ? new ZipWriter(writer) : new StreamSink(writer)
+	// A build keeps each byte as it goes to the reader, and goes on when the reader leaves.
+	let readerLeft = false
+	const out: ByteWriter = !build ? writer : {
+		async write(bytes) {
+			await build.write(bytes)
+			if (!readerLeft) await writer.write(bytes).catch(() => { readerLeft = true })
+		},
+		async close() {
+			// The download ends once the copy is stored, so the next request reads it.
+			await build.store().catch(async (error) => {
+				console.error('Export ' + url.pathname + ' was not stored.', error)
+				await build.fail(error)
+			})
+			await writer.close().catch(() => {})
+		},
+	}
+	const inner: ExportSink = zip ? new ZipWriter(out) : new StreamSink(out)
 	const sink: ExportSink = {
 		file(name, write) {
 			started()
-			return inner.file(name, write)
+			if (!build) return inner.file(name, write)
+			return inner.file(name, (file) => write({
+				async write(text) {
+					await build.rows(text)
+					await file.write(text)
+				},
+			}))
 		},
 		finish: () => inner.finish(),
 	}
@@ -705,10 +775,13 @@ async function serveExport(env: Env, url: URL, actor: Actor, prefix: string) {
 		await sink.finish()
 	}).catch(async (error) => {
 		await writer.abort(error).catch(() => {})
+		await build?.fail(error)
 		throw error
 	})
 	await Promise.race([ready, done])
 	done.catch((error) => console.error('Export ' + url.pathname + ' failed after it started.', error))
+	// The build of a stored export ends even when its reader leaves.
+	if (build) ctx.waitUntil(done.catch(() => {}))
 	return new Response(readable, {
 		headers: {
 			...securityHeaders,
@@ -719,13 +792,13 @@ async function serveExport(env: Env, url: URL, actor: Actor, prefix: string) {
 }
 
 /** A download for an agent or the CLI. It takes the bearer token of a grant or the owner token, as /mcp does. */
-async function serveBearerExport(request: Request, url: URL, env: Env) {
+async function serveBearerExport(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
 	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
 	const actor = await actorOfBearer(bearer, env)
 	if (!actor) return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': 'Bearer' })
-	return serveExport(env, url, actor, '/exports/')
+	return serveExport(env, url, actor, '/exports/', ctx)
 }
 
 /**
@@ -801,7 +874,7 @@ async function saveBrowserSettings(request: Request, url: URL, env: Env) {
 	return Response.json(await readConfig(env.DB, actor), { headers: securityHeaders })
 }
 
-async function serveBrowser(request: Request, url: URL, env: Env) {
+async function serveBrowser(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
 	if (request.method === 'POST' && url.pathname === '/ledger/login') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
 		if (!env.LEDGER_AGENT_TOKEN) return html(renderLogin({ error: 'Set the owner token on this Worker.' }), 503)
@@ -843,7 +916,7 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 	if (url.pathname.startsWith('/ledger/api/')) {
 		if (!session) return jsonError('Sign in to read the Ledger.', 401)
 		if (url.pathname.startsWith('/ledger/api/exports/')) {
-			return serveExport(env, url, session.actor ?? viewTokenActor, '/ledger/api/exports/')
+			return serveExport(env, url, session.actor ?? viewTokenActor, '/ledger/api/exports/', ctx)
 		}
 		return serveApi(url, env, session.actor)
 	}
@@ -865,11 +938,11 @@ function ledgerPage(next: string | null, url: URL) {
 }
 
 export default {
-	async fetch(request: Request, env: Env) {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
 		const url = new URL(request.url)
 		try {
 			if (url.pathname === '/mcp') return await serveMcp(request, url, env)
-			if (url.pathname.startsWith('/exports/')) return await serveBearerExport(request, url, env)
+			if (url.pathname.startsWith('/exports/')) return await serveBearerExport(request, url, env, ctx)
 			if (url.pathname.startsWith('/documents/')) return await serveDocuments(request, url, env)
 			// The scripts and styles of the browser app hold no data of the Books, so they need no session.
 			if (url.pathname.startsWith('/ledger/assets/') && env.ASSETS) {
@@ -878,7 +951,7 @@ export default {
 			}
 			if (appPaths.test(url.pathname) || scenarioPaths.test(url.pathname) || ['/ledger/login', '/ledger/logout'].includes(url.pathname)
 				|| url.pathname.startsWith('/ledger/api/')) {
-				return await serveBrowser(request, url, env)
+				return await serveBrowser(request, url, env, ctx)
 			}
 			if (request.method === 'GET' && url.pathname === '/favicon.ico') return new Response(null, { status: 204 })
 			if (request.method === 'GET' && url.pathname === '/') return redirect('/ledger')

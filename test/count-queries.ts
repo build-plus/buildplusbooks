@@ -9,7 +9,7 @@ type Env = Parameters<typeof worker.fetch>[1]
  * tests run it with `wrangler dev test/count-queries.ts`.
  */
 export default {
-	async fetch(request: Request, env: Env) {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
 		let statements = 0
 		const targets = new WeakMap<object, D1PreparedStatement>()
 		const counted = (statement: D1PreparedStatement): D1PreparedStatement => {
@@ -42,7 +42,7 @@ export default {
 				return typeof value === 'function' ? value.bind(target) : value
 			},
 		})
-		const response = await worker.fetch(request, { ...env, DB: db })
+		const response = await worker.fetch(request, { ...env, DB: db }, ctx)
 		const headers = new Headers(response.headers)
 		headers.set('X-D1-Statements', String(statements))
 		return new Response(response.body, { status: response.status, headers })

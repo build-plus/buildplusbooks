@@ -46,6 +46,12 @@ export interface ExportSink {
 	finish(): Promise<void>
 }
 
+/** Where the bytes of an export go: the writer of a stream, or a writer that also keeps them. */
+export interface ByteWriter {
+	write(bytes: Uint8Array): Promise<void>
+	close(): Promise<void>
+}
+
 /** Text in UTF-8 that is joined into chunks before it goes on. */
 class Chunker {
 	private parts: string[] = []
@@ -87,7 +93,7 @@ export class CountingSink implements ExportSink {
 
 /** Writes the one file of a download as it is, with no archive around it. */
 export class StreamSink implements ExportSink {
-	constructor(private readonly out: WritableStreamDefaultWriter<Uint8Array>) {}
+	constructor(private readonly out: ByteWriter) {}
 
 	async file(_name: string, write: (file: FileWriter) => Promise<void>) {
 		const chunker = new Chunker((bytes) => this.out.write(bytes))
@@ -107,7 +113,7 @@ export class ZipWriter implements ExportSink {
 	private readonly encoder = new TextEncoder()
 	private readonly stamp: { time: number; day: number }
 
-	constructor(private readonly out: WritableStreamDefaultWriter<Uint8Array>, date = new Date()) {
+	constructor(private readonly out: ByteWriter, date = new Date()) {
 		this.stamp = dosTime(date)
 	}
 

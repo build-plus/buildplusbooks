@@ -459,3 +459,148 @@ test('The CLI uploads a file, and keeps a statement that went in parts as one wh
 	const linked = await owner.call('link_document', { documentId: document.id, link: { type: 'statement_row', id: row.statementRows[0].sourceKey } })
 	assert.match(linked.links.at(-1).label, /^2026-03-01 Card sale 1$/)
 })
+
+// --- Stored exports ----------------------------------------------------------------
+
+test('An export of a closed period is stored at its first download and read from the bucket after it', { timeout: 240_000 }, async (t) => {
+	const { url, storage, owner, grant, post, database } = await books(t)
+	const viewer = await grant('viewer')
+	const get = (path, token = viewer.token) => fetch(url + path, { headers: { Authorization: 'Bearer ' + token } })
+	const supplier = await owner.call('save_contact', { name: 'Ash Supply', tax: { registrationNumber: '12-3456789' } })
+	await post('2025-02-03', [line('cash', '900000'), line('capital', '-900000')], { memo: 'Capital' })
+	await post('2025-06-10', [line('supplies', '250000'), line('cash', '-250000')], { memo: 'Lumber', contactId: supplier.id })
+	await post('2026-02-10', [line('cash', '120000'), line('sales', '-120000')], { memo: 'February work' })
+	const journal2025 = '/exports/csv/journal?from=2025-01-01&to=2025-12-31'
+
+	// An export of an open period streams live each time, and nothing stores it.
+	assert.equal((await get(journal2025)).headers.get('x-stored-export'), null)
+	assert.equal((await owner.call('export_csv', { report: 'journal', from: '2025-01-01', to: '2025-12-31' })).download.stored, undefined)
+	assert.deepEqual((await viewer.call('list_stored_exports')).exports, [])
+
+	const close = await owner.call('close_period', { periodEnd: '2025-12-31' })
+	const before = await viewer.call('export_csv', { report: 'journal', from: '2025-01-01', to: '2025-12-31' })
+	assert.equal(before.download.stored.status, 'not_built')
+	// The first download builds the export and streams it. The second reads the bucket: the same bytes, with a length.
+	const first = await get(journal2025)
+	assert.deepEqual([first.status, first.headers.get('x-stored-export')], [200, null])
+	const bytes = Buffer.from(await first.arrayBuffer())
+	const second = await get(journal2025)
+	const exportId = second.headers.get('x-stored-export')
+	assert.match(exportId, /^exp_[0-9a-f]{24}$/)
+	assert.equal(second.headers.get('content-length'), String(bytes.length))
+	assert.match(second.headers.get('content-disposition'), /journal-2025-01-01-to-2025-12-31\.csv/)
+	assert.ok(Buffer.from(await second.arrayBuffer()).equals(bytes))
+	const stored = await viewer.call('get_stored_export', { exportId })
+	assert.deepEqual(
+		[stored.status, stored.kind, stored.parameters, stored.close.id, stored.close.periodEnd, stored.document.sha256, stored.document.size, stored.journalLines, stored.startedBy.id],
+		['stored', 'csv', { kind: 'csv', report: 'journal', from: '2025-01-01', to: '2025-12-31', basis: 'accrual' }, close.id, '2025-12-31', sha256(bytes), bytes.length, 4, viewer.id],
+	)
+	// The rows of the file: the header and the four lines.
+	assert.equal(stored.rowsWritten, 5)
+	// The document of the export, and the signed URL of the tool.
+	const document = await viewer.call('get_document', { documentId: stored.document.id })
+	assert.deepEqual([document.kind, document.contentType, document.links.map(({ type, id }) => [type, id])], ['export', 'text/csv', [['export', exportId]]])
+	const tool = await viewer.call('export_csv', { report: 'journal', from: '2025-01-01', to: '2025-12-31' })
+	assert.deepEqual([tool.download.stored.status, tool.download.stored.exportId, tool.download.stored.sha256], ['stored', exportId, sha256(bytes)])
+	assert.ok(Buffer.from(await (await fetch(tool.download.stored.downloadUrl)).arrayBuffer()).equals(bytes))
+	// The same request from another grant, and other dates of the closed year, and the open year.
+	assert.equal((await get(journal2025, agentToken)).headers.get('x-stored-export'), exportId)
+	assert.equal((await get('/exports/csv/journal?from=2025-01-01&to=2025-06-30')).headers.get('x-stored-export'), null)
+	await (await get('/exports/csv/journal?from=2026-01-01&to=2026-02-28')).arrayBuffer()
+	assert.equal((await get('/exports/csv/journal?from=2026-01-01&to=2026-02-28')).headers.get('x-stored-export'), null)
+	assert.equal((await viewer.call('list_stored_exports')).exports.length, 2)
+
+	// The year-end package without tax IDs is stored. The package of an owner holds tax IDs and is never stored.
+	const packagePath = '/exports/year-end?fiscalYear=2025&threshold=100000'
+	const firstPackage = Buffer.from(await (await get(packagePath)).arrayBuffer())
+	const secondPackage = await get(packagePath)
+	assert.match(secondPackage.headers.get('x-stored-export'), /^exp_/)
+	assert.ok(Buffer.from(await secondPackage.arrayBuffer()).equals(firstPackage))
+	assert.ok(!firstPackage.includes('12-3456789'))
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const withTaxIds = await get(packagePath, agentToken)
+		assert.equal(withTaxIds.headers.get('x-stored-export'), null)
+		await withTaxIds.arrayBuffer()
+	}
+	const ownerTool = await owner.call('export_year_end_package', { fiscalYear: 2025, threshold: '100000' })
+	assert.equal(ownerTool.download.stored, undefined)
+	assert.equal((await viewer.call('export_year_end_package', { fiscalYear: 2025, threshold: '100000' })).download.stored.status, 'stored')
+	const packages = (await viewer.call('list_stored_exports')).exports.filter(({ kind }) => kind === 'year_end')
+	assert.deepEqual(packages.map(({ status, parameters }) => [status, parameters]),
+		[['stored', { kind: 'year_end', fiscalYear: 2025, threshold: '100000', basis: 'accrual' }]])
+
+	// A request for an export that builds gets the status and starts no second build.
+	const building = { kind: 'csv', report: 'trial-balance', asOf: '2025-12-31', basis: 'accrual' }
+	await database((db) => db.prepare(`
+		INSERT INTO stored_exports (id, kind, request, basis, last_date, close_id, file_name, status, journal_lines, rows_written, started_at, started_by)
+		VALUES ('exp_aaaaaaaaaaaaaaaaaaaaaaaa', 'csv', ?, 'accrual', '2025-12-31', ?, 'trial-balance-2025-12-31.csv', 'building', 4, 2, ?, 'root')
+	`).run(JSON.stringify(building), close.id, new Date().toISOString()))
+	const waiting = await get('/exports/csv/trial-balance?asOf=2025-12-31')
+	assert.deepEqual([waiting.status, waiting.headers.get('retry-after')], [202, '2'])
+	const status = await waiting.json()
+	assert.deepEqual([status.status, status.exportId, status.rowsWritten, status.journalLines], ['building', 'exp_aaaaaaaaaaaaaaaaaaaaaaaa', 2, 4])
+	assert.equal((await viewer.call('export_csv', { report: 'trial-balance', asOf: '2025-12-31' })).download.stored.status, 'building')
+	assert.equal((await viewer.call('list_stored_exports')).exports.filter(({ parameters }) => parameters.report === 'trial-balance').length, 1)
+	// A build that ended with no result is failed at the next request, which builds the export.
+	await database((db) => db.prepare("UPDATE stored_exports SET started_at = '2026-01-01T00:00:00.000Z' WHERE id = 'exp_aaaaaaaaaaaaaaaaaaaaaaaa'").run())
+	const rebuilt = await get('/exports/csv/trial-balance?asOf=2025-12-31')
+	assert.equal(rebuilt.status, 200)
+	await rebuilt.arrayBuffer()
+	assert.equal((await viewer.call('get_stored_export', { exportId: 'exp_aaaaaaaaaaaaaaaaaaaaaaaa' })).status, 'failed')
+	assert.match((await get('/exports/csv/trial-balance?asOf=2025-12-31')).headers.get('x-stored-export'), /^exp_(?!a{24})/)
+
+	// A reopen keeps the stored export with its close. The next close gets a new one, with the correction.
+	await owner.call('reopen_period', { periodEnd: '2025-12-31', reason: 'A late Bill' })
+	assert.equal((await get(journal2025)).headers.get('x-stored-export'), null)
+	await post('2025-12-30', [line('rent', '50000'), line('cash', '-50000')], { memo: 'December rent' })
+	const closedAgain = await owner.call('close_period', { periodEnd: '2025-12-31' })
+	const corrected = Buffer.from(await (await get(journal2025)).arrayBuffer())
+	assert.ok(corrected.includes('December rent') && !bytes.includes('December rent'))
+	const latest = await get(journal2025)
+	const newExportId = latest.headers.get('x-stored-export')
+	assert.notEqual(newExportId, exportId)
+	assert.ok(Buffer.from(await latest.arrayBuffer()).equals(corrected))
+	const [old, next] = await Promise.all([exportId, newExportId].map((id) => viewer.call('get_stored_export', { exportId: id })))
+	assert.deepEqual([old.close.id, Boolean(old.close.reopenedAt), next.close.id, next.close.reopenedAt], [close.id, true, closedAgain.id, null])
+	assert.notEqual(next.document.id, old.document.id)
+	// The Books still have the file that the first reader got.
+	const kept = await viewer.call('get_document', { documentId: old.document.id })
+	assert.ok(Buffer.from(await (await fetch(kept.download.downloadUrl)).arrayBuffer()).equals(bytes))
+	// A stored export has no update and no delete.
+	await database((db) => {
+		assert.throws(() => db.prepare("UPDATE stored_exports SET file_name = 'x' WHERE id = ?").run(exportId), /stored_export_fixed/)
+		assert.throws(() => db.prepare('DELETE FROM stored_exports').run(), /stored_export_fixed/)
+	})
+	// Each object of the bucket is a document: no part of a build stays.
+	const keys = await bucketFiles(storage)
+	assert.ok(keys.length >= 4 && keys.every((key) => /^sha256\/[0-9a-f]{64}$/.test(key)), keys.join(', '))
+
+	// The CLI downloads the stored copy.
+	const { spawnSync } = await import('node:child_process')
+	const { readFileSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const out = join(storage, 'journal.csv')
+	const cli = spawnSync(process.execPath, ['scripts/export-books.mjs', 'csv', 'journal', '--from', '2025-01-01', '--to', '2025-12-31', '--out', out],
+		{ env: { ...process.env, LEDGER_URL: url, LEDGER_AGENT_TOKEN: viewer.token }, encoding: 'utf8' })
+	assert.equal(cli.status, 0, cli.stdout + cli.stderr)
+	assert.ok(readFileSync(out).equals(corrected))
+})
+
+test('A large export goes to the bucket in parts and ends at the key of its hash', { timeout: 120_000 }, async (t) => {
+	const { url, storage } = await startWorker(t, { script: 'test/collector-entry.ts' })
+	// 12 MB: two parts of 5 MiB and a last part.
+	const size = 12_000_000
+	const hash = createHash('sha256')
+	for (let written = 0, index = 0; written < size; index++) {
+		const chunk = Buffer.alloc(Math.min(700_001, size - written), index % 251)
+		hash.update(chunk)
+		written += chunk.length
+	}
+	const expected = hash.digest('hex')
+	const result = await (await fetch(`${url}/collect?size=${size}`)).json()
+	assert.deepEqual(result, { sha256: expected, size, storedSize: size, checksum: expected, temporary: false })
+	assert.deepEqual(await bucketFiles(storage), ['sha256/' + expected])
+	// A small file is one put.
+	const small = await (await fetch(`${url}/collect?size=1000`)).json()
+	assert.deepEqual([small.size, small.storedSize, small.temporary, small.checksum], [1000, 1000, false, small.sha256])
+})

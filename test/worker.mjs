@@ -54,17 +54,17 @@ export const documentsByDefault = !globalThis.process.env.LEDGER_TEST_NO_DOCUMEN
 /**
  * Starts the Worker. `storage` runs it on the database of an earlier Worker,
  * `ownerToken` gives it another owner token, `withTaxKey: false` leaves
- * LEDGER_TAX_KEY out, and `documents: false` leaves the DOCUMENTS bucket
- * out. `stop` ends it before the test ends.
+ * LEDGER_TAX_KEY out, `documents: false` leaves the DOCUMENTS bucket out,
+ * and `script` runs another entry. `stop` ends it before the test ends.
  */
-export async function startWorker(t, { storage: given, ownerToken = agentToken, withTaxKey = true, documents = documentsByDefault } = {}) {
+export async function startWorker(t, { storage: given, ownerToken = agentToken, withTaxKey = true, documents = documentsByDefault, script } = {}) {
 	const storage = given ?? await mkdtemp(join(tmpdir(), 'build-plus-ledger-export-test-'))
 	const port = await unusedPort()
 	const config = documents ? [] : ['--config', await configWithoutDocuments(storage)]
 	const migration = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', storage, ...config], { env: localEnv, encoding: 'utf8' })
 	assert.equal(migration.status, 0, migration.stdout + migration.stderr)
 	const process = spawn(wrangler, [
-		'dev', ...config, '--ip', '127.0.0.1', '--port', String(port),
+		'dev', ...(script ? [script] : []), ...config, '--ip', '127.0.0.1', '--port', String(port),
 		'--persist-to', storage, '--show-interactive-dev-session', 'false',
 		'--var', 'LEDGER_AGENT_TOKEN:' + ownerToken,
 		'--var', 'LEDGER_VIEW_TOKEN:' + viewToken,
