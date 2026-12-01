@@ -398,8 +398,9 @@ type OpenBillRow = {
 }
 
 /**
- * The open Bills at the end of `asOf` by days past due. `unlinkedBalance` is
- * the part of the payable accounts that no Bill explains.
+ * The open Bills at the end of `asOf` by days past due, plus any payments
+ * posted on or before `asOf` for Bills dated after `asOf` (`prepayments`).
+ * `unlinkedBalance` is the part of the payable accounts that no Bill explains.
  */
 export async function getPayablesAging(db: D1Database, input: z.infer<typeof agingSchema> = {}) {
 	const books = await currentBooks(db)
@@ -416,7 +417,7 @@ export async function getPayablesAging(db: D1Database, input: z.infer<typeof agi
 						AND line.source_type = 'bill' AND line.source_id = b.id
 						AND line.account_id = b.payable_account_id) AS balance
 				FROM bills b JOIN contacts c ON c.id = b.contact_id
-				WHERE b.status != 'draft' AND b.bill_date <= ?1
+				WHERE b.status != 'draft'
 			) WHERE balance != '0' ORDER BY COALESCE(dueDate, date), number
 		`).bind(asOf),
 		db.prepare(`
@@ -427,16 +428,30 @@ export async function getPayablesAging(db: D1Database, input: z.infer<typeof agi
 				)
 		`).bind(asOf),
 	])
+	const allOpen = open.results as OpenBillRow[]
+	const dated = allOpen.filter((row) => row.date <= asOf)
+	const preBill = allOpen.filter((row) => row.date > asOf)
 	const { rows, totals, total } = ageDocuments(
-		(open.results as OpenBillRow[]).map((row) => ({ ...row, balance: BigInt(row.balance) })), asOf,
+		dated.map((row) => ({ ...row, balance: BigInt(row.balance) })), asOf,
 	)
+	const prepayments = preBill.map((row) => ({
+		id: row.id,
+		number: row.number,
+		contactId: row.contactId,
+		contactName: row.contactName,
+		billDate: row.date,
+		amount: (-BigInt(row.balance)).toString(),
+	}))
+	const prepaymentsTotal = preBill.reduce((sum, row) => sum - BigInt(row.balance), 0n)
 	const payableBalance = BigInt((control.results[0] as { balance: string }).balance)
 	return {
 		currency: books.currency,
 		asOf,
 		bills: rows,
 		totals,
+		prepayments,
+		prepaymentsTotal: prepaymentsTotal.toString(),
 		payableBalance: payableBalance.toString(),
-		unlinkedBalance: (payableBalance - total).toString(),
+		unlinkedBalance: (payableBalance - total + prepaymentsTotal).toString(),
 	}
 }

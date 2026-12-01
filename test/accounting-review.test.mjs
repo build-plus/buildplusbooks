@@ -1097,3 +1097,33 @@ test('compareWith P&L and Balance Sheet columns include multi-step and classifie
 	assert.equal(bs.columns[2].cash, '101000')
 	assert.equal(bs.columns[2].currentAssets, '101000')
 })
+
+test('Receivables and payables aging report pre-issue and pre-bill payments as prepayments instead of unlinkedBalance', async (t) => {
+	const { owner, contact, invoice } = await books(t)
+	const cust = await contact('Retainer Customer')
+	const supp = await contact('Deposit Supplier')
+	const inv = await invoice(cust, 'INV-PRE', '2026-05-15', [{ description: 'Retainer', revenueAccountId: 'sales', unitPrice: '100000' }])
+	await owner.call('record_invoice_payment', {
+		invoiceId: inv.id, amount: '40000', postingDate: '2026-05-10', accountId: 'cash', idempotencyKey: 'pre-inv-pay',
+	})
+	const billDraft = await owner.call('save_bill', {
+		contactId: supp, number: 'BILL-PRE', billDate: '2026-05-15',
+		lines: [{ description: 'Deposit', accountId: 'materials', unitPrice: '60000' }],
+	})
+	const bill = await owner.call('approve_bill', { billId: billDraft.id })
+	await owner.call('record_bill_payment', {
+		billId: bill.id, amount: '25000', postingDate: '2026-05-10', accountId: 'cash', idempotencyKey: 'pre-bill-pay',
+	})
+
+	const ar = await owner.call('get_receivables_aging', { asOf: '2026-05-12' })
+	assert.equal(ar.invoices.length, 0)
+	assert.equal(ar.unlinkedBalance, '0')
+	assert.equal(ar.prepaymentsTotal, '40000')
+	assert.deepEqual(ar.prepayments.map(({ number, issueDate, amount }) => [number, issueDate, amount]), [['INV-PRE', '2026-05-15', '40000']])
+
+	const ap = await owner.call('get_payables_aging', { asOf: '2026-05-12' })
+	assert.equal(ap.bills.length, 0)
+	assert.equal(ap.unlinkedBalance, '0')
+	assert.equal(ap.prepaymentsTotal, '25000')
+	assert.deepEqual(ap.prepayments.map(({ number, billDate, amount }) => [number, billDate, amount]), [['BILL-PRE', '2026-05-15', '25000']])
+})

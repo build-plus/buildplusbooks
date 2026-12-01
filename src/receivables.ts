@@ -343,10 +343,11 @@ type OpenInvoiceRow = {
 }
 
 /**
- * The open Invoices at the end of `asOf` by days past due, and the unapplied
- * credit of each customer. `unlinkedBalance` is the part of the receivable
- * accounts that no Invoice explains. It is zero when each receivable line
- * names an Invoice.
+ * The open Invoices at the end of `asOf` by days past due, any payments posted
+ * on or before `asOf` for Invoices issued after `asOf` (`prepayments`), and the
+ * unapplied credit of each customer. `unlinkedBalance` is the part of the
+ * receivable accounts that no Invoice explains. It is zero when each receivable
+ * line names an Invoice.
  */
 export async function getReceivablesAging(db: D1Database, input: z.infer<typeof agingSchema> = {}) {
 	const books = await currentBooks(db)
@@ -364,7 +365,7 @@ export async function getReceivablesAging(db: D1Database, input: z.infer<typeof 
 						AND line.source_type = 'invoice' AND line.source_id = i.id
 						AND line.account_id = i.receivable_account_id) AS balance
 				FROM invoices i JOIN contacts c ON c.id = i.contact_id
-				WHERE i.status != 'draft' AND i.issue_date <= ?1
+				WHERE i.status != 'draft'
 			) WHERE balance != '0' ORDER BY COALESCE(dueDate, date), number
 		`).bind(asOf),
 		db.prepare(`
@@ -383,17 +384,31 @@ export async function getReceivablesAging(db: D1Database, input: z.infer<typeof 
 				)
 		`).bind(asOf),
 	])
+	const allOpen = open.results as OpenInvoiceRow[]
+	const issued = allOpen.filter((row) => row.date <= asOf)
+	const preIssue = allOpen.filter((row) => row.date > asOf)
 	const { rows, totals, total } = ageDocuments(
-		(open.results as OpenInvoiceRow[]).map((row) => ({ ...row, balance: BigInt(row.balance) })), asOf,
+		issued.map((row) => ({ ...row, balance: BigInt(row.balance) })), asOf,
 	)
+	const prepayments = preIssue.map((row) => ({
+		id: row.id,
+		number: row.number,
+		contactId: row.contactId,
+		contactName: row.contactName,
+		issueDate: row.date,
+		amount: (-BigInt(row.balance)).toString(),
+	}))
+	const prepaymentsTotal = preIssue.reduce((sum, row) => sum - BigInt(row.balance), 0n)
 	const receivableBalance = BigInt((control.results[0] as { balance: string }).balance)
 	return {
 		currency: books.currency,
 		asOf,
 		invoices: rows,
 		totals,
+		prepayments,
+		prepaymentsTotal: prepaymentsTotal.toString(),
 		customerCredits: credits.results,
 		receivableBalance: receivableBalance.toString(),
-		unlinkedBalance: (receivableBalance - total).toString(),
+		unlinkedBalance: (receivableBalance - total + prepaymentsTotal).toString(),
 	}
 }
