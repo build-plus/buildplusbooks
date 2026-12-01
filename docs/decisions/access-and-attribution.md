@@ -35,6 +35,20 @@ A person and the agent of that person have separate grants, so an entry
 shows which one posted it. The grant does not link an agent to its person.
 The name carries that link.
 
+## Browser sessions
+
+The browser Ledger opens with the view token or the token of a grant. Sign-in
+gives the browser a random session token. The `browser_sessions` table keeps
+its hash, its grant, and its end, so sign-out ends the session on the Worker
+and a copy of the cookie stops working. A session lasts 12 hours. It also ends
+when its grant is revoked, for the view token when the view token changes, and
+for each session when the owner token changes. The cookie is `SameSite=Lax`: a link from an email keeps
+the session, each GET only reads, and each POST checks its `Origin`. Sign-in
+stops for an IP address after 10 failures in 15 minutes. The database keeps an
+HMAC of the address, not the address. Sessions and failures are not records of
+the Books, so the Worker ends sessions and deletes old rows.
+[Browser sessions table](../../migrations/0007_browser_sessions.sql)
+
 ## Changes outside the Journal
 
 A posting records its grant on the Journal Entry. The other writes record

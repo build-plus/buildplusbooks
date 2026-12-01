@@ -178,11 +178,10 @@ async function actorOfBearer(token: string, env: Env): Promise<Actor | null> {
 	return actorOfToken(env.DB, token)
 }
 
-const viewTokenSession = 'view-token'
 // The source types that decide the balance due of a document and the credit of a customer.
 const balanceSources = ['invoice', 'bill', 'customer_credit']
 
-async function signSession(session: string, expiration: string, secret: string) {
+async function hmac(secret: string, message: string) {
 	const key = await crypto.subtle.importKey(
 		'raw',
 		encoder.encode(secret),
@@ -190,36 +189,100 @@ async function signSession(session: string, expiration: string, secret: string) 
 		false,
 		['sign'],
 	)
-	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('view:' + session + ':' + expiration)))
+	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)))
 }
 
-/**
- * A browser session names the view token or a grant. The owner token signs
- * it. A session of a grant ends when the grant is revoked. The result names
- * who opened the session: null for the view token, else the grant.
- */
-async function browserSession(request: Request, env: Env): Promise<{ actor: Actor | null } | null> {
+async function sha256(value: string) {
+	return hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)))
+}
+
+/** The session token in the cookie of a request, or null. */
+function sessionToken(request: Request) {
 	const cookie = request.headers.get('cookie')?.split(';')
 		.map((part) => part.trim())
 		.find((part) => part.startsWith(browserCookie + '='))
-	const match = cookie?.slice(browserCookie.length + 1).match(/^([a-z0-9-]{1,64})\.(\d{10,12})\.([a-f0-9]{64})$/)
-	if (!env.LEDGER_AGENT_TOKEN || !match || Number(match[2]) <= Math.floor(Date.now() / 1000)) return null
-	const secret = sessionSecret(match[1], env)
-	if (!secret || !equal(match[3], await signSession(match[1], match[2], secret))) return null
-	if (match[1] === viewTokenSession) return { actor: null }
-	const grant = await actorOfGrant(env.DB, match[1])
+	return cookie?.slice(browserCookie.length + 1).match(/^[a-f0-9]{64}$/)?.[0] ?? null
+}
+
+/**
+ * A browser session names the view token or a grant. The browser holds a
+ * random token, and the browser_sessions table holds its hash. A session ends
+ * at sign-out or after 12 hours. A session of a grant also ends when the grant
+ * is revoked. The result names who opened the session: null for the view
+ * token, else the grant.
+ */
+async function browserSession(request: Request, env: Env): Promise<{ actor: Actor | null } | null> {
+	const token = sessionToken(request)
+	if (!env.LEDGER_AGENT_TOKEN || !token) return null
+	const row = await env.DB.prepare(`
+		SELECT grant_id AS grantId, secret_mac AS secretMac FROM browser_sessions
+		WHERE token_hash = ? AND ended_at IS NULL AND expires_at > ?
+	`).bind(await sha256(token), new Date().toISOString()).first<{ grantId: string | null; secretMac: string }>()
+	if (!row) return null
+	const secret = sessionSecret(row.grantId, env)
+	if (!secret || !equal(row.secretMac, await hmac(secret, 'session:' + token))) return null
+	if (!row.grantId) return { actor: null }
+	const grant = await actorOfGrant(env.DB, row.grantId)
 	return grant ? { actor: grant } : null
 }
 
-/** The secret that signs a session. A session of the view token ends when either token changes. */
-function sessionSecret(session: string, env: Env) {
-	if (session !== viewTokenSession) return env.LEDGER_AGENT_TOKEN
+/**
+ * The secret that a session checks: the owner token, and for a session of
+ * the view token also the view token. A session ends when its secret changes.
+ */
+function sessionSecret(grantId: string | null, env: Env) {
+	if (grantId) return env.LEDGER_AGENT_TOKEN
 	return env.LEDGER_VIEW_TOKEN ? env.LEDGER_AGENT_TOKEN + '\n' + env.LEDGER_VIEW_TOKEN : undefined
 }
 
+/** Opens a session for the view token (null) or a grant, and deletes the sessions that have expired. */
+async function openSession(grantId: string | null, env: Env) {
+	const token = hex(crypto.getRandomValues(new Uint8Array(32)).buffer)
+	const now = new Date()
+	const expires = new Date(now.getTime() + sessionSeconds * 1000)
+	await env.DB.batch([
+		env.DB.prepare('DELETE FROM browser_sessions WHERE expires_at <= ?1').bind(now.toISOString()),
+		env.DB.prepare(`
+			INSERT INTO browser_sessions (token_hash, grant_id, secret_mac, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
+		`).bind(await sha256(token), grantId, await hmac(sessionSecret(grantId, env)!, 'session:' + token), now.toISOString(), expires.toISOString()),
+	])
+	return token
+}
+
+// Sign-in from one client stops after this many failures within the window.
+const loginFailureLimit = 10
+const loginWindowSeconds = 15 * 60
+
+/** The key of the client of a request: an HMAC of its IP address, so the database keeps no IP address. */
+function loginClient(request: Request, env: Env) {
+	return hmac(env.LEDGER_AGENT_TOKEN!, 'login:' + (request.headers.get('cf-connecting-ip') ?? 'unknown'))
+}
+
+/**
+ * Deletes the failures outside the window. Returns the seconds until the
+ * client can try again, or 0 when it has fewer failures than the limit.
+ */
+async function loginWait(client: string, env: Env) {
+	const now = Date.now()
+	const [, limit] = await env.DB.batch<{ failedAt: string }>([
+		env.DB.prepare('DELETE FROM browser_login_failures WHERE failed_at <= ?1')
+			.bind(new Date(now - loginWindowSeconds * 1000).toISOString()),
+		// The failure that keeps the client at the limit. Once it leaves the window, the client can try again.
+		env.DB.prepare(`
+			SELECT failed_at AS failedAt FROM browser_login_failures WHERE client_hash = ?1
+			ORDER BY failed_at DESC LIMIT 1 OFFSET ?2
+		`).bind(client, loginFailureLimit - 1),
+	])
+	const failedAt = limit.results[0]?.failedAt
+	if (!failedAt) return 0
+	return Math.max(1, Math.ceil((Date.parse(failedAt) + loginWindowSeconds * 1000 - now) / 1000))
+}
+
+// Lax sends the cookie on a link from another site into the Ledger, which only reads.
+// A POST from another site carries no cookie, and each POST checks its Origin.
 function sessionCookie(value: string, maxAge: number, url: URL) {
 	const secure = url.protocol === 'https:' ? '; Secure' : ''
-	return browserCookie + '=' + value + '; Path=/ledger; HttpOnly; SameSite=Strict; Max-Age=' + maxAge + secure
+	return browserCookie + '=' + value + '; Path=/ledger; HttpOnly; SameSite=Lax; Max-Age=' + maxAge + secure
 }
 
 function sameOrigin(request: Request, url: URL) {
@@ -258,11 +321,12 @@ const securityHeaders = {
 	'Referrer-Policy': 'same-origin',
 }
 
-function html(content: string, status = 200) {
+function html(content: string, status = 200, headers: Record<string, string> = {}) {
 	return new Response(content, {
 		status,
 		headers: {
 			...securityHeaders,
+			...headers,
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		},
@@ -498,17 +562,33 @@ async function serveBrowser(request: Request, url: URL, env: Env) {
 		const form = new URLSearchParams(await boundedText(request, 4096))
 		const token = form.get('token') ?? ''
 		const next = ledgerPage(form.get('next'), url)
+		// A client at the limit of failures waits, even with a correct token.
+		const client = await loginClient(request, env)
+		const wait = await loginWait(client, env)
+		if (wait) {
+			const minutes = Math.ceil(wait / 60)
+			const error = `Too many sign-ins failed. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`
+			return html(renderLogin({ error, next }), 429, { 'Retry-After': String(wait) })
+		}
 		// The view token or the token of a grant opens the read-only Ledger.
-		const session = await matchesToken(token, env.LEDGER_VIEW_TOKEN)
-			? viewTokenSession
+		const grantId = await matchesToken(token, env.LEDGER_VIEW_TOKEN)
+			? null
 			: (await actorOfToken(env.DB, token))?.id
-		if (!session) return html(renderLogin({ error: 'The token is incorrect.', next }), 401)
-		const expiration = String(Math.floor(Date.now() / 1000) + sessionSeconds)
-		const signature = await signSession(session, expiration, sessionSecret(session, env) ?? env.LEDGER_AGENT_TOKEN)
-		return redirect(next, sessionCookie(session + '.' + expiration + '.' + signature, sessionSeconds, url))
+		if (grantId === undefined) {
+			await env.DB.prepare('INSERT INTO browser_login_failures (client_hash, failed_at) VALUES (?1, ?2)')
+				.bind(client, new Date().toISOString()).run()
+			return html(renderLogin({ error: 'The token is incorrect.', next }), 401)
+		}
+		return redirect(next, sessionCookie(await openSession(grantId, env), sessionSeconds, url))
 	}
 	if (request.method === 'POST' && url.pathname === '/ledger/logout') {
 		if (!sameOrigin(request, url)) return jsonError('Origin is not allowed.', 403)
+		// Sign-out ends the session in the database, so a copy of the cookie no longer opens it.
+		const token = sessionToken(request)
+		if (token) {
+			await env.DB.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE token_hash = ?2 AND ended_at IS NULL')
+				.bind(new Date().toISOString(), await sha256(token)).run()
+		}
 		return redirect('/ledger', sessionCookie('', 0, url))
 	}
 	if (request.method === 'POST' && url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, url, env)

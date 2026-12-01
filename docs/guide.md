@@ -649,6 +649,24 @@ a grant with the role accountant or owner. The page CSP allows scripts
 from the Worker only, and connections to the Worker and to the GitHub API for
 the version notice.
 
+Sign-in sets a cookie with a random session token. The Worker keeps only the
+SHA-256 of the token, in the `browser_sessions` table. A session ends after
+12 hours and at **Sign out**. Sign out ends the session on the Worker, so a
+copy of the cookie no longer opens the Ledger. A session of a grant ends when
+the grant is revoked. A session of the view token ends when the view token
+changes. Each session ends when the owner token changes. The cookie is `SameSite=Lax`, so a link from an email
+or another site opens the Ledger in the session. Each browser GET only reads.
+Each POST, the sign-in, the sign-out, and the settings, checks the `Origin`,
+so a page of another site cannot send it.
+
+After 10 failed sign-ins from one IP address in 15 minutes, the Worker refuses
+sign-in from that address with status 429 and a `Retry-After` header, even with
+a correct token. It tries again once the oldest of those failures is 15
+minutes old. A successful sign-in does not clear the failures. The
+`browser_login_failures` table keeps an HMAC of the address with the owner
+token, not the address, and each sign-in deletes the failures older than 15
+minutes and the sessions that have expired.
+
 ## Change the Ledger
 
 Add a SQL migration for each schema change. Keep the triggers that protect
