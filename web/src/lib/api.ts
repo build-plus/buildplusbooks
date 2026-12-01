@@ -1,5 +1,10 @@
+import { startAuthentication, startRegistration } from '@simplewebauthn/browser'
 import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
+	AccessGrant,
+	AccessView,
+	AccountDetail,
+	AccountView,
 	BillDetail,
 	BillRow,
 	BrowserConfig,
@@ -9,6 +14,7 @@ import type {
 	DocumentLinkType,
 	DocumentPage,
 	EntryDetail,
+	InviteResult,
 	InvoiceDetail,
 	InvoiceRow,
 	LedgerPage,
@@ -96,18 +102,75 @@ export const detailQuery = <Kind extends ListKind>(kind: Kind, id: string) =>
 
 export type Settings = { postedCoding: NonNullable<BrowserConfig['books']>['postedCoding'] }
 
-/** Saves a setting of the Books. Only a session of an accountant or an owner can. The result is the new settings. */
-export async function saveSettings(settings: Settings) {
-	const response = await fetch('/ledger/api/settings', {
+type Refusal = { error?: string; reauth?: boolean }
+
+async function send<Result>(path: string, body: unknown) {
+	const response = await fetch(path, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
 		credentials: 'same-origin',
-		body: JSON.stringify(settings),
+		body: JSON.stringify(body),
 	})
-	const body = (await response.json().catch(() => null)) as (BrowserConfig & { error?: string }) | null
-	if (!response.ok || !body) throw new Error(body?.error ?? 'The Ledger could not save the setting. Try again.')
-	return body
+	return { response, body: (await response.json().catch(() => null)) as (Result & Refusal) | null }
 }
+
+type AuthenticationOptions = Parameters<typeof startAuthentication>[0]['optionsJSON']
+type RegistrationOptions = Parameters<typeof startRegistration>[0]['optionsJSON']
+
+/** Checks the passkey of the person again. The Worker gives a new session, which opens the changes of access for 10 minutes. */
+async function confirmPasskey() {
+	const options = await send<AuthenticationOptions>('/ledger/auth/passkey/options', {})
+	if (!options.response.ok || !options.body) throw new Error(options.body?.error ?? 'The passkey check did not start. Try again.')
+	const answer = await startAuthentication({ optionsJSON: options.body })
+	const verified = await send('/ledger/auth/passkey/verify', { response: answer })
+	if (!verified.response.ok) throw new Error(verified.body?.error ?? 'The passkey check did not pass. Try again.')
+}
+
+/**
+ * Sends a write to the Worker as JSON. A change of access needs a passkey
+ * check in the last 10 minutes: when the Worker asks for one, the browser
+ * shows its passkey prompt and the write goes again.
+ */
+async function write<Result>(path: string, body: unknown = {}): Promise<Result> {
+	let result = await send<Result>(`/ledger/api/${path}`, body)
+	if (result.response.status === 403 && result.body?.reauth) {
+		await confirmPasskey()
+		result = await send<Result>(`/ledger/api/${path}`, body)
+	}
+	if (!result.response.ok || !result.body) throw new Error(result.body?.error ?? 'The Ledger could not save this. Try again.')
+	return result.body
+}
+
+/** Saves a setting of the Books. Only a session of an accountant or an owner can. The result is the new settings. */
+export const saveSettings = (settings: Settings) => write<BrowserConfig>('settings', settings)
+
+export const accountQuery = queryOptions({
+	queryKey: ['account'],
+	queryFn: ({ signal }) => read<AccountDetail>('account', {}, signal),
+	staleTime: 60_000,
+})
+
+export const accessQuery = queryOptions({
+	queryKey: ['access'],
+	queryFn: ({ signal }) => read<AccessView>('access', {}, signal),
+	staleTime: 60_000,
+})
+
+/** Registers one more passkey for the person on this device. */
+export async function addPasskey() {
+	const optionsJSON = await write<RegistrationOptions>('account/passkeys/options')
+	const response = await startRegistration({ optionsJSON })
+	return write<AccountView>('account/passkeys', { response })
+}
+
+export const renamePasskey = (id: string, name: string) => write<AccountView>('account/passkeys/rename', { id, name })
+export const removePasskey = (id: string) => write<AccountView>('account/passkeys/remove', { id })
+export const saveEmail = (email: string | null) => write<AccountView>('account/email', { email })
+export const signOutEverywhere = () => write<{ signedOut: boolean }>('account/sign-out-everywhere')
+
+export type InviteInput = { name: string; role: BrowserConfig['role']; email?: string; personId?: string }
+export const invitePerson = (input: InviteInput) => write<InviteResult>('access/invite', input)
+export const revokeGrant = (grantId: string, reason: string) => write<AccessGrant>('access/revoke', { grantId, reason })
 
 /**
  * Downloads an export of the Books and saves it as a file. The Worker names
@@ -138,19 +201,6 @@ export async function downloadExport(path: string, params: Record<string, string
 }
 
 // --- Documents -----------------------------------------------------------------
-
-/** Sends JSON to a write of the Worker and reads its JSON. An error of the Worker is the message. */
-async function write<T>(path: string, body?: unknown): Promise<T> {
-	const response = await fetch(`/ledger/api/${path}`, {
-		method: 'POST',
-		headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-		credentials: 'same-origin',
-		body: body === undefined ? undefined : JSON.stringify(body),
-	})
-	const result = (await response.json().catch(() => null)) as (T & { error?: string }) | null
-	if (!response.ok || !result) throw new Error(result?.error ?? 'The Ledger could not do this. Try again.')
-	return result
-}
 
 export type DocumentFilters = { kind?: DocumentKind; unlinked?: boolean }
 

@@ -16,6 +16,8 @@ const NAV = [
 	{ to: '/settings', label: 'Settings', icon: Settings, end: false },
 ] as const
 
+const ROLE_LABEL = { viewer: 'Viewer', bookkeeper: 'Bookkeeper', accountant: 'Accountant', owner: 'Owner' } as const
+
 type SidebarState = { collapsed: boolean; toggle: () => void }
 const SidebarContext = createContext<SidebarState>({ collapsed: false, toggle: () => {} })
 
@@ -79,7 +81,9 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 				</span>
 				<div className="min-w-0 flex-1 leading-tight">
 					<p className="truncate text-sm font-semibold">{books.books.name}</p>
-					<p className="text-muted-foreground truncate text-xs">{books.role === 'accountant' ? 'Accountant' : books.role === 'owner' ? 'Owner' : 'Read-only'}</p>
+					<p className="text-muted-foreground truncate text-xs" title={`${books.viewer}, ${books.role}`}>
+						{books.viewer} · {ROLE_LABEL[books.role]}
+					</p>
 				</div>
 				{onClose ? (
 					<button type="button" onClick={onClose} aria-label="Close the menu" className="hover:bg-accent -mr-1 grid size-8 place-items-center rounded-md">

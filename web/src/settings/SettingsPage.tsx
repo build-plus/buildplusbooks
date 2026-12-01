@@ -4,6 +4,8 @@ import { configQuery, saveSettings, type Settings } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { Layout } from '../shell/AppShell'
+import { AccessSection } from './AccessSection'
+import { SignInSection } from './SignInSection'
 import { Facts } from '../ui/parts'
 
 const CODING_CHOICES: { value: Settings['postedCoding']; label: string; detail: (closedThrough: string | null) => string }[] = [
@@ -20,9 +22,10 @@ const CODING_CHOICES: { value: Settings['postedCoding']; label: string; detail: 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
 
 /**
- * The settings of the Books. An accountant or an owner, signed in with the
- * token of their access, changes the coding of posted entries here. The
- * other settings show what the agent set with configure_books.
+ * The settings of the Books. An accountant or an owner changes the coding of
+ * posted entries here. Each person manages their passkeys, and an owner
+ * manages the access. The other settings show what the agent set with
+ * configure_books.
  */
 export function SettingsPage() {
 	const books = useBooks()
@@ -81,7 +84,7 @@ export function SettingsPage() {
 								<span className="text-muted-foreground flex items-center gap-1.5">
 									<Lock className="size-3.5" />
 									Only an accountant or an owner changes this.{' '}
-									{books.viewer ? `${books.viewer} has the role ${books.role}.` : 'Sign in with the token of your access, not the view token.'}
+									{books.viewer} has the role {books.role}.
 								</span>
 							) : save.isError ? (
 								<span className="text-destructive">{save.error.message}</span>
@@ -90,6 +93,8 @@ export function SettingsPage() {
 							) : null}
 						</p>
 					</section>
+					<SignInSection />
+					{books.role === 'owner' ? <AccessSection /> : null}
 					<section aria-labelledby="books-title">
 						<h2 id="books-title" className="text-base font-semibold">
 							Books

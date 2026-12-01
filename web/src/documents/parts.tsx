@@ -22,22 +22,19 @@ export function fileSize(bytes: number) {
 
 /**
  * The download of one document. The page asks the Worker for a URL that
- * lasts 5 minutes when the reader chooses it. A session of the view token
- * gets none.
+ * lasts 5 minutes when the reader chooses it.
  */
 export function DownloadButton({ documentId, fileName, disabled }: { documentId: string; fileName: string; disabled?: boolean }) {
-	const books = useBooks()
 	const download = useMutation({ mutationFn: () => downloadDocument(documentId) })
-	const signedIn = books.role !== null
 	return (
 		<span className="flex shrink-0 items-center gap-2">
 			{download.isError ? <span role="alert" className="text-destructive text-xs">{download.error.message}</span> : null}
 			<button
 				type="button"
 				className={iconButton}
-				disabled={disabled || !signedIn || download.isPending}
+				disabled={disabled || download.isPending}
 				aria-label={`Download ${fileName}`}
-				title={signedIn ? `Download ${fileName}` : 'Sign in with the token of your access to download a document.'}
+				title={`Download ${fileName}`}
 				onClick={() => download.mutate()}
 			>
 				<Download className="size-4" />

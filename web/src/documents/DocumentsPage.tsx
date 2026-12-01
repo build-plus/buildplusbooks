@@ -140,7 +140,7 @@ function Stored() {
 								) : null}
 							</div>
 						) : (
-							<p className="mt-3 text-[13px]">A bookkeeper, an accountant, or an owner uploads files. Sign in with the token of your access.</p>
+							<p className="mt-3 text-[13px]">A bookkeeper, an accountant, or an owner uploads files. Your role is {books.role}.</p>
 						)}
 						{sending.length ? (
 							<ul aria-live="polite" className="mt-4 flex flex-col gap-3 text-[13px]">
