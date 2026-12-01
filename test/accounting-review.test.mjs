@@ -272,3 +272,14 @@ test('A credit, a write-off, and the use of a customer credit are dated on or af
 	const paid = await owner.call('record_invoice_payment', { invoiceId: second.id, postingDate: '2026-06-01', idempotencyKey: key(), amount: '6500', accountId: 'cash' })
 	assert.equal(paid.invoice.settlement, 'settled')
 })
+
+test('A reversal has no reversal', async (t) => {
+	const { owner, key, post } = await books(t)
+	const sale = await post('2026-06-01', [line('cash', '50000'), line('sales', '-50000')], { memo: 'Cash sale' })
+	const reversal = await owner.call('reverse_journal_entry', { entryId: sale.id, postingDate: '2026-06-02', idempotencyKey: key() })
+	await owner.refused('reverse_journal_entry', { entryId: reversal.id, postingDate: '2026-06-03', idempotencyKey: key() }, /a reversal has no reversal/)
+	// The entry posts again as a new entry, which a statement row can link.
+	const again = await post('2026-06-03', [line('cash', '50000'), line('sales', '-50000')], { memo: 'Cash sale' })
+	assert.deepEqual([again.reversesEntryId, again.reversedByEntryId], [null, null])
+	assert.equal((await owner.call('get_profit_and_loss', { from: '2026-06-01', to: '2026-06-30' })).revenue, '50000')
+})

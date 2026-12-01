@@ -348,6 +348,7 @@ const knownDatabaseErrors = [
   ["journal_date_invalid", "Use a real calendar date in YYYY-MM-DD form.", 400],
   ["journal_date_out_of_range", "The posting date or the event date is before 1900 or more than one year after today. Check the year.", 400],
   ["journal_recorded_at_invalid", "The time of the posting is not the current time. Try again.", 409],
+  ["reversal_of_reversal", "This Journal Entry is a reversal, and a reversal has no reversal. To bring back the entry that it reversed, post that entry again with a new idempotency key.", 409],
   ["reversal_before_original", "A reversal posts on or after the date of the original Journal Entry.", 400],
   ["FOREIGN KEY constraint failed", "An account, contact, or coding value does not exist.", 400],
 ] satisfies [string, string, number][];
@@ -697,6 +698,7 @@ async function reversalInput(
       );
     }
   }
+  if (original.reversesEntryId) throw new LedgerError("This Journal Entry is a reversal, and a reversal has no reversal. To bring back the entry that it reversed, post that entry again with a new idempotency key.", 409);
   if (input.postingDate < original.postingDate) {
     throw new LedgerError("A reversal posts on or after the date of the original Journal Entry.");
   }
