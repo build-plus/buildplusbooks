@@ -20,14 +20,13 @@ export default defineConfig({
 		emptyOutDir: true,
 		assetsDir: 'ledger/assets',
 		rolldownOptions: {
-			// Worker-rendered pages refer to their scripts by stable paths.
+			// Worker-rendered pages refer to their script by a stable path.
 			input: {
 				index: root + 'index.html',
 				auth: root + 'src/auth/auth.ts',
-				'scenario-prompts': root + 'src/scenario-prompts.tsx',
 			},
 			output: {
-				entryFileNames: ({ name }) => name === 'auth' || name === 'scenario-prompts'
+				entryFileNames: ({ name }) => name === 'auth'
 					? 'ledger/assets/[name].js'
 					: 'ledger/assets/[name]-[hash].js',
 			},
@@ -35,7 +34,7 @@ export default defineConfig({
 	},
 	server: {
 		proxy: {
-			...Object.fromEntries(['api', 'auth', 'login', 'logout', 'setup', 'enroll', 'invite', 'scenarios', 'assets'].map((path) => ['/ledger/' + path, proxy])),
+			...Object.fromEntries(['api', 'auth', 'login', 'logout', 'setup', 'enroll', 'invite', 'scenarios.md', 'assets'].map((path) => ['/ledger/' + path, proxy])),
 			'/documents': proxy,
 		},
 	},

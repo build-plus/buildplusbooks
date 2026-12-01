@@ -43,7 +43,7 @@ export function escapeHtml(value: string) {
 }
 
 /** A whole page with its styles in the document, as the Content Security Policy of the Worker asks. */
-export function renderDocument({ title, styles, body, module }: { title: string; styles: string; body: string; module?: string }) {
+export function renderDocument({ title, styles, body }: { title: string; styles: string; body: string }) {
 	return `<!doctype html>
 <html lang="en">
 <head>
@@ -51,7 +51,6 @@ export function renderDocument({ title, styles, body, module }: { title: string;
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<title>${escapeHtml(title)}</title>
 	<style>${designTokens}${documentCss}${styles}</style>
-${module ? `	<script type="module" src="${escapeHtml(module)}"></script>` : ''}
 </head>
 <body>${body}
 </body>

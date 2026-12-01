@@ -1,27 +1,31 @@
+import type { ScenarioCheckRow, ScenarioChecks, ScenarioDetail, ScenarioRow, ScenarioRunStart } from './browser-types'
 import { getBooksConfig } from './core'
 import {
 	checkAccountingScenarios,
+	readScenario,
+	recordAccountingScenarios,
 	readScenarioHistory,
 	type RuleViolation,
+	type Scenario,
 	scenarioGrantNames,
 	type ScenarioRun,
 } from './scenarios'
 import { VERSION } from './version'
-import { escapeHtml, renderDocument } from './views'
 import bundledScenarios from '../docs/accounting-scenarios.md'
 
 /**
- * The scenarios page of the browser: each custom scenario of the Books with
- * its rule, who confirmed it, and the result of each check against the
- * Journal at the time of the request. The owner shares it with an accountant
- * as a page, a print, or a Markdown file. A request runs the checks and
- * writes nothing. The page and the Markdown file come from one model, so
- * they show the same results.
+ * The scenarios of the browser: the Scenarios page of the app reads the list
+ * of the custom scenarios with the latest recorded run of each, and the
+ * details of one, which run no check. A check from the page runs only when
+ * the reader asks for it, and is a recorded run of their grant. The Markdown
+ * file runs each check at the time of the request and writes nothing. The
+ * page and the Markdown file describe a check with one function, so they
+ * show the same results.
  */
 
 export type ScenarioPageQuery = { scenario?: string; bundled: boolean }
 
-/** The search parameters of the page: one scenario with its history, and whether to add the bundled scenarios. */
+/** The search parameters of the Markdown file: one scenario with its history, and whether to add the bundled scenarios. */
 export function scenarioPageQuery(url: URL): ScenarioPageQuery {
 	const scenario = url.searchParams.get('scenario') ?? ''
 	return {
@@ -30,17 +34,7 @@ export function scenarioPageQuery(url: URL): ScenarioPageQuery {
 	}
 }
 
-type CheckRow = {
-	label: string
-	kind: string
-	expected: string[]
-	actual: string[]
-	passed: boolean
-	/** The Journal Entry of the check. */
-	entryId?: string
-	/** The statement rows that break a statement rule, and how many do. */
-	violations?: { count: number; rows: (Omit<RuleViolation, 'amount' | 'counterparts'> & { amount: string; otherSide: string })[] }
-}
+type CheckRow = ScenarioCheckRow & { actual: string[]; passed: boolean }
 
 type ScenarioSection = {
 	id: string
@@ -80,7 +74,7 @@ const metricNames = {
 	revenue: 'Revenue', expenses: 'Expenses', netProfit: 'Net profit', assets: 'Assets', liabilities: 'Liabilities',
 	equity: 'Equity', retainedEarnings: 'Retained earnings', currentYearEarnings: 'Current year earnings',
 }
-const startNames = { mcp: 'Scenario tool', close: 'Period close', import: 'Statement import' }
+const startNames = { mcp: 'Scenario tool', close: 'Period close', import: 'Statement import', browser: 'Scenarios page' }
 const partNames = {
 	title: 'title', rule: 'rule', rationale: 'rationale', confirmedBy: 'confirmed by', confirmedOn: 'confirmed on',
 	tags: 'tags', checks: 'checks',
@@ -99,10 +93,17 @@ const minute = (time: string) => time.slice(0, 16).replace('T', ' ') + ' UTC'
 
 const count = (number: number, one: string, many: string) => `${number.toLocaleString('en-US')} ${number === 1 ? one : many}`
 
-function checkRow({ check, actual, passed }: ScenarioRun['results'][number], scale: number, accountName: (id: string) => string): CheckRow {
+/**
+ * A check in words: what it proves, what it expects, and with a result, what
+ * the Books hold and whether it passed. A check with no result has its
+ * expectation only.
+ */
+function describeCheck(check: Scenario['checks'][number], result: { actual: unknown; passed: boolean } | null, scale: number, accountName: (id: string) => string): ScenarioCheckRow {
+	const { actual } = result ?? { actual: undefined }
+	const passed = result?.passed ?? null
 	const amount = (value: unknown) => typeof value === 'string' ? money(value, scale) : 'None'
 	const row = (label: string, expected: string[], shown: string[]) =>
-		({ label: check.label ?? label, kind: kindNames[check.kind], expected, actual: shown, passed })
+		({ label: check.label ?? label, kind: kindNames[check.kind], expected, actual: result ? shown : null, passed })
 	switch (check.kind) {
 		case 'profit_and_loss':
 			return row(`${metricNames[check.metric]} from ${check.from} through ${check.to}${check.basis === 'cash' ? ', cash basis' : ''}`,
@@ -124,7 +125,7 @@ function checkRow({ check, actual, passed }: ScenarioRun['results'][number], sca
 		case 'account_balance':
 			return row(`Balance of ${accountName(check.accountId)} at ${check.asOf}`, [amount(check.expected)], [amount(actual)])
 		case 'statement_rule': {
-			const found = actual as { rows: number; violations: number; violatingRows: RuleViolation[] }
+			const found = (actual ?? { rows: 0, violations: 0, violatingRows: [] }) as { rows: number; violations: number; violatingRows: RuleViolation[] }
 			const { from, to } = check.match
 			const range = from && to ? ` from ${from} through ${to}` : from ? ` from ${from}` : to ? ` through ${to}` : ''
 			return {
@@ -136,7 +137,7 @@ function checkRow({ check, actual, passed }: ScenarioRun['results'][number], sca
 					],
 					[count(found.rows, 'row', 'rows'), found.violations.toLocaleString('en-US') + ' outside the rule'],
 				),
-				...(found.violations ? { violations: {
+				...(result && found.violations ? { violations: {
 					count: found.violations,
 					rows: found.violatingRows.map(({ counterparts, amount: rowAmount, ...violation }) => ({
 						...violation,
@@ -149,8 +150,11 @@ function checkRow({ check, actual, passed }: ScenarioRun['results'][number], sca
 	}
 }
 
-/** Runs the checks of the page and reads what it shows. It writes nothing. */
-export async function readScenarioPage(db: D1Database, query: ScenarioPageQuery): Promise<PageModel> {
+const checkRow = ({ check, ...result }: ScenarioRun['results'][number], scale: number, accountName: (id: string) => string) =>
+	describeCheck(check, result, scale, accountName) as CheckRow
+
+/** Runs the checks of the Markdown file and reads what it shows. It writes nothing. */
+export async function readScenarioFile(db: D1Database, query: ScenarioPageQuery): Promise<PageModel> {
 	const [config, runs, grants, history] = await Promise.all([
 		getBooksConfig(db),
 		checkAccountingScenarios(db, query.scenario ? [query.scenario] : undefined),
@@ -211,7 +215,7 @@ function markdownTable(columns: string[], rows: string[][]) {
 	return [line(columns), line(columns.map(() => '---')), ...rows.map((cells) => line(cells.map(cell)))].join('\n')
 }
 
-/** The page as a Markdown document, to attach to an email. */
+/** The scenarios as a Markdown document, to attach to an email. */
 export function renderScenarioMarkdown(model: PageModel) {
 	const parts = [
 		`# Scenarios of ${cell(model.booksName)}`,
@@ -275,225 +279,101 @@ export function renderScenarioMarkdown(model: PageModel) {
 }
 
 // ---------------------------------------------------------------------------
-// HTML
+// The Scenarios page of the app
 
-const styles = `
-body { margin: 0; padding: calc(var(--books-space) * 8) calc(var(--books-space) * 6) calc(var(--books-space) * 16); }
-main { max-width: 60rem; margin: 0 auto; }
-a { color: inherit; text-underline-offset: var(--books-underline-offset-document); }
-a:focus-visible { outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring); outline-offset: var(--books-focus-offset-spacious); }
-.mark { font-weight: var(--books-weight-bold); letter-spacing: var(--books-tracking-brand); font-size: var(--books-text-detail); margin: 0 0 calc(var(--books-space) * 6); }
-h1 { font-size: var(--books-text-scenarios-title); line-height: var(--books-leading-document-title); margin: 0 0 var(--books-space); font-weight: var(--books-weight-semibold); }
-h2 { font-size: var(--books-text-detail); text-transform: uppercase; letter-spacing: var(--books-tracking-document-heading); color: var(--books-color-document-muted-foreground); margin: calc(var(--books-space) * 10) 0 calc(var(--books-space) * 3); font-weight: var(--books-weight-semibold); }
-h3 { font-size: var(--books-text-document-heading); line-height: var(--books-leading-document-heading); margin: 0; font-weight: var(--books-weight-semibold); }
-h4 { font-size: var(--books-text-document-base); margin: calc(var(--books-space) * 6) 0 calc(var(--books-space) * 2); font-weight: var(--books-weight-semibold); }
-p { margin: 0 0 calc(var(--books-space) * 3); }
-.meta { color: var(--books-color-document-muted-foreground); margin: 0 0 calc(var(--books-space) * 4); }
-.summary { font-size: var(--books-text-document-heading); font-weight: var(--books-weight-semibold); margin: 0 0 calc(var(--books-space) * 4); }
-.links { display: flex; flex-wrap: wrap; gap: var(--books-space) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); padding: var(--books-space-none); list-style: none; }
-.scenario { background: var(--books-color-card); border: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); border-radius: var(--books-radius-scenario); padding: calc(var(--books-space) * 4.4) calc(var(--books-space) * 5); margin: 0 0 calc(var(--books-space) * 4); }
-.scenario header { display: flex; align-items: baseline; justify-content: space-between; gap: calc(var(--books-space) * 4); margin: 0 0 calc(var(--books-space) * 3); }
-.scenario-actions { display: flex; flex: none; gap: calc(var(--books-space) * 2); align-items: center; }
-.scenario-empty-fallback { text-align: center; padding: calc(var(--books-space) * 12) calc(var(--books-space) * 4); color: var(--books-color-document-muted-foreground); }
-.scenario-empty-fallback p { margin: 0 0 var(--books-space); }
-.scenario-empty-fallback strong { color: var(--books-color-foreground); }
-[data-scenario-prompt]:empty { display: none; }
-[data-scenario-prompt] button { cursor: pointer; }
-[data-scenario-prompt] button:focus-visible { outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring); outline-offset: var(--books-focus-offset); }
-.books-empty-state-copy p { margin: 0; }
-[data-scenario-prompt] .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-@media screen { [data-scenario-prompt]:not(:empty) + .scenario-empty-fallback { display: none; } }
-.badge { flex: none; font-size: var(--books-text-compact); font-weight: var(--books-weight-semibold); border-radius: var(--books-radius-full); padding: calc(var(--books-space) * .4) calc(var(--books-space) * 2.4); border: var(--books-border-width) var(--books-border-style); }
-.pass { color: var(--books-color-success-foreground); border-color: var(--books-color-success-border); background: var(--books-color-success-background); }
-.fail { color: var(--books-color-error-foreground); border-color: var(--books-color-error-border); background: var(--books-color-error-background); }
-dl { display: grid; grid-template-columns: 7rem 1fr; gap: calc(var(--books-space) * 1.2) calc(var(--books-space) * 4); margin: 0 0 calc(var(--books-space) * 4); }
-dt { color: var(--books-color-document-muted-foreground); }
-dd { margin: 0; overflow-wrap: anywhere; }
-.scroll { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: var(--books-text-detail); margin: 0 0 calc(var(--books-space) * 3); }
-th, td { text-align: left; vertical-align: top; padding: calc(var(--books-space) * 1.6) calc(var(--books-space) * 3) calc(var(--books-space) * 1.6) var(--books-space-none); border-top: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); overflow-wrap: anywhere; }
-th { color: var(--books-color-document-muted-foreground); font-weight: var(--books-weight-medium); border-top: var(--books-border-none); white-space: nowrap; }
-td.result, th.result { white-space: nowrap; padding-right: var(--books-space-none); }
-td.fail, td.pass { background: var(--books-color-transparent); font-weight: var(--books-weight-semibold); }
-.number { font-variant-numeric: var(--books-numerals-tabular); }
-.note { color: var(--books-color-document-muted-foreground); font-size: var(--books-text-detail); }
-code { font: var(--books-text-compact) var(--books-font-mono); overflow-wrap: anywhere; }
-.bundled { border-top: var(--books-border-width) var(--books-border-style) var(--books-color-document-border); margin-top: calc(var(--books-space) * 12); }
-@media print {
-	:root { background: var(--books-color-card); font-size: var(--books-text-caption); }
-	body { padding: var(--books-space-none); }
-	main { max-width: none; }
-	.links, [data-scenario-prompt], .agent-prompt-tooltip-positioner { display: none; }
-	.scenario-empty-fallback { padding: var(--books-space-none); text-align: left; }
-	.scenario { border: var(--books-border-none); border-top: var(--books-border-width) var(--books-border-style) var(--books-color-print-border); border-radius: var(--books-radius-none); padding: calc(var(--books-space) * 3) var(--books-space-none) var(--books-space-none); break-inside: avoid; }
-	h2 { break-after: avoid; }
-	tr, dl { break-inside: avoid; }
-	a { text-decoration: none; }
-	.scroll { overflow: visible; }
-}
-`
-
-function htmlTable(columns: string[], rows: string[][], resultColumn = -1) {
-	const cells = (tag: string, values: string[], classes: (index: number) => string) =>
-		'<tr>' + values.map((value, index) => `<${tag}${classes(index)}>${value}</${tag}>`).join('') + '</tr>'
-	return `<div class="scroll"><table>
-<thead>${cells('th', columns.map(escapeHtml), (index) => index === resultColumn ? ' class="result"' : '')}</thead>
-<tbody>
-${rows.map((row) => cells('td', row, (index) => index === resultColumn ? ` class="result ${row[index] === 'Pass' ? 'pass' : 'fail'}"` : '')).join('\n')}
-</tbody>
-</table></div>`
+/** The names of the accounts and the scale of the money, to put checks in words. */
+async function wording(db: D1Database) {
+	const config = await getBooksConfig(db)
+	const names = new Map(config.accounts.map((account) => [account.id, account.name]))
+	return { scale: config.books?.currencyScale ?? 2, accountName: (id: string) => names.get(id) ?? id }
 }
 
-const lines = (values: string[]) => values.map(escapeHtml).join('<br>')
-const entryLink = (entryId: string, text: string) => `<a href="${escapeHtml(entryHref(entryId))}">${escapeHtml(text)}</a>`
-const scenarioSubject = (scenario: ScenarioSection) => `${scenario.title} (${scenario.id}). Current result: ${result(scenario.passed)}.`
+type StoredRun = { ranAt: string; startedBy: ScenarioRunStart; ranBy: string | null; revision: number; passed: number; failedChecks: number }
+const runView = (run: StoredRun) => ({ ...run, ranBy: run.ranBy ?? 'Unknown access', passed: run.passed === 1 })
 
-function scenarioEmpty({ title, description, request, subject }: { title: string; description: string; request: string; subject?: string }) {
-	return `<div data-scenario-prompt="${escapeHtml(request)}" data-prompt-subject="${escapeHtml(subject ?? '')}" data-empty-title="${escapeHtml(title)}" data-empty-description="${escapeHtml(description)}"></div>
-<div class="scenario-empty-fallback"><p><strong>${escapeHtml(title)}</strong></p><p>${escapeHtml(description)}</p></div>`
-}
-
-function scenarioHtml(scenario: ScenarioSection, pageQuery: (changes: Record<string, string | null>) => string) {
-	const facts = [
-		...(scenario.rule ? [['Rule', scenario.rule]] : []),
-		...(scenario.rationale ? [['Rationale', scenario.rationale]] : []),
-		['Confirmed', scenario.confirmation],
-		['Revision', scenario.revision.replace(/^Revision /, '')],
-	]
-	const violations = scenario.checks.flatMap((check) => {
-		if (!check.violations) return []
-		const { count: total, rows } = check.violations
-		return [
-			`<h4>Rows outside the rule “${escapeHtml(check.label)}”${rows.length < total ? `, the first ${rows.length} of ${total}` : ''}</h4>`,
-			htmlTable(['Bank date', 'Description', 'Amount', 'Entry', 'Other side'], rows.map((row) => [
-				escapeHtml(row.bankDate), escapeHtml(row.description), `<span class="number">${escapeHtml(row.amount)}</span>`,
-				entryLink(row.entryId, 'Entry ' + row.sequence), escapeHtml(row.otherSide),
-			])),
-		]
-	})
-	return `<article class="scenario" id="${escapeHtml(scenario.id)}">
-<header>
-<h3><a href="${escapeHtml(pageQuery({ scenario: scenario.id }))}">${escapeHtml(scenario.title)}</a></h3>
-<div class="scenario-actions">
-<span class="badge ${scenario.passed ? 'pass' : 'fail'}">${result(scenario.passed)}</span>
-<span data-scenario-prompt="Review this accounting scenario in Build Plus Books. Explain the rule and summarize the latest check results, including what caused any failures." data-prompt-subject="${escapeHtml(scenarioSubject(scenario))}"></span>
-</div>
-</header>
-<dl>
-${facts.map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`).join('\n')}
-</dl>
-${htmlTable(['Check', 'Kind', 'Expected', 'Actual', 'Result'], scenario.checks.map((check) => [
-		check.entryId ? `${escapeHtml(check.label)}<br>${entryLink(check.entryId, 'Open the entry')}` : escapeHtml(check.label),
-		escapeHtml(check.kind), `<span class="number">${lines(check.expected)}</span>`, `<span class="number">${lines(check.actual)}</span>`,
-		result(check.passed),
-	]), 4)}
-${violations.join('\n')}
-</article>`
-}
-
-/** The inline marks of the bundled document: code, bold, and links to another site. */
-function inlineHtml(text: string) {
-	return escapeHtml(text)
-		.replace(/`([^`]+)`/g, '<code>$1</code>')
-		.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-		.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, href: string) =>
-			/^https:\/\//.test(href) ? `<a href="${href}" rel="noreferrer">${label}</a>` : label)
+/**
+ * Each custom scenario with the latest recorded run of a tool, a close, or an
+ * import. It runs no check, so it costs one query however many checks the
+ * scenarios have.
+ */
+export async function readScenarioList(db: D1Database): Promise<{ scenarios: ScenarioRow[] }> {
+	const { results } = await db.prepare(`
+		SELECT scenario.id, scenario.title, scenario.tags, scenario.revision, scenario.updated_at AS updatedAt,
+			json_array_length(scenario.checks) AS checkCount,
+			run.ran_at AS ranAt, run.started_by AS startedBy, run.revision AS runRevision, run.passed,
+			(SELECT name FROM access_grants WHERE id = run.ran_by) AS ranBy,
+			(SELECT COUNT(*) FROM json_each(run.results) WHERE json_extract(value, '$.passed') = 0) AS failedChecks
+		FROM accounting_scenarios AS scenario
+		LEFT JOIN accounting_scenario_runs AS run
+			ON run.id = (SELECT MAX(id) FROM accounting_scenario_runs WHERE scenario_id = scenario.id)
+		ORDER BY scenario.id
+	`).all<Omit<ScenarioRow, 'tags' | 'lastRun'> & { tags: string } & Partial<Omit<StoredRun, 'revision'>> & { runRevision: number | null }>()
+	return {
+		scenarios: results.map(({ id, title, tags, revision, updatedAt, checkCount, runRevision, ranAt, startedBy, ranBy, passed, failedChecks }) => ({
+			id, title, tags: JSON.parse(tags) as string[], revision, updatedAt, checkCount,
+			lastRun: runRevision === null || !ranAt || !startedBy ? null
+				: runView({ ranAt, startedBy, ranBy: ranBy ?? null, revision: runRevision, passed: passed ?? 0, failedChecks: failedChecks ?? 0 }),
+		})),
+	}
 }
 
 /**
- * The bundled scenario document as HTML. The test writes that document with
- * headings, paragraphs, and tables only, and this reads no more of Markdown.
- * Each heading goes two levels down, under the heading of its section.
+ * One scenario with its checks, its revisions, and its latest 20 runs. The
+ * checks show the results of the latest run of this revision, and the
+ * expectations alone when no run checked it. It runs no check.
  */
-function bundledHtml(markdown: string) {
-	const splitRow = (row: string) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/)
-		.map((value) => value.trim().replaceAll('\\|', '|'))
-	return markdown.trim().split(/\n{2,}/).map((block) => {
-		const heading = block.match(/^(#{1,3}) (.+)$/)
-		if (heading) {
-			const level = Math.min(heading[1].length + 2, 4)
-			return `<h${level}>${inlineHtml(heading[2])}</h${level}>`
-		}
-		const rows = block.split('\n')
-		if (rows.length >= 2 && rows.every((row) => row.startsWith('|'))) {
-			const [header, , ...body] = rows
-			return htmlTable(splitRow(header).map((value) => value.replaceAll('`', '')), body.map((row) => splitRow(row).map(inlineHtml)))
-		}
-		return `<p>${inlineHtml(rows.join(' '))}</p>`
-	}).join('\n')
+export async function readScenarioDetail(db: D1Database, id: string): Promise<ScenarioDetail | null> {
+	const scenario = await readScenario(db, id)
+	if (!scenario) return null
+	const [words, history, latest, saved] = await Promise.all([
+		wording(db),
+		readScenarioHistory(db, id),
+		db.prepare(`
+			SELECT ran_at AS ranAt, started_by AS startedBy, revision, passed, results,
+				(SELECT name FROM access_grants WHERE id = run.ran_by) AS ranBy,
+				(SELECT COUNT(*) FROM json_each(run.results) WHERE json_extract(value, '$.passed') = 0) AS failedChecks
+			FROM accounting_scenario_runs AS run WHERE scenario_id = ? AND revision = ? ORDER BY id DESC LIMIT 1
+		`).bind(id, scenario.revision).first<StoredRun & { results: string }>(),
+		db.prepare('SELECT name FROM access_grants WHERE id = ?').bind(scenario.updatedBy).first<{ name: string }>(),
+	])
+	const results = latest ? JSON.parse(latest.results) as { actual: unknown; passed: boolean }[] : []
+	return {
+		id: scenario.id,
+		title: scenario.title,
+		rule: scenario.rule ?? null,
+		rationale: scenario.rationale ?? null,
+		confirmedBy: scenario.confirmedBy ?? null,
+		confirmedOn: scenario.confirmedOn ?? null,
+		tags: scenario.tags,
+		revision: scenario.revision,
+		updatedAt: scenario.updatedAt,
+		updatedBy: saved?.name ?? 'Unknown access',
+		checks: scenario.checks.map((check, index) => describeCheck(check, results[index] ?? null, words.scale, words.accountName)),
+		resultsOf: latest ? runView(latest) : null,
+		revisions: history.revisions.map((revision) => ({
+			...revision,
+			changed: revision.changed?.map((part) => partNames[part]) ?? null,
+		})),
+		runs: history.runs,
+	}
 }
 
-/** The page as a printable document, with interactive agent prompts on screen. */
-export function renderScenarioPage(model: PageModel) {
-	// A link to this page with other search parameters. Null leaves a parameter out.
-	const pageQuery = (changes: Record<string, string | null>, path = '/ledger/scenarios') => {
-		const search = new URLSearchParams()
-		const current: Record<string, string | null> = { scenario: model.selected, bundled: model.bundled ? '1' : null, ...changes }
-		for (const [name, value] of Object.entries(current)) if (value) search.set(name, value)
-		return path + (search.size ? '?' + search : '')
+/**
+ * Checks each scenario, or one, against the Journal now, for the reader who
+ * asked, and records each run with their grant, so the list shows it after a
+ * reload. Null when the Books have no scenario with the ID.
+ */
+export async function checkScenarios(db: D1Database, id?: string): Promise<ScenarioChecks | null> {
+	if (id && !await readScenario(db, id)) return null
+	const [words, { runs, ranAt }] = await Promise.all([wording(db), recordAccountingScenarios(db, 'browser', id ? [id] : undefined)])
+	return {
+		ranAt,
+		scenarios: runs.map(({ scenario, passed, results }) => ({
+			id: scenario.id,
+			revision: scenario.revision,
+			passed,
+			failedChecks: results.filter((result) => !result.passed).length,
+			checks: results.map((result) => checkRow(result, words.scale, words.accountName)),
+		})),
 	}
-	const links = [
-		['/ledger', 'Ledger'],
-		...(model.selected ? [[pageQuery({ scenario: null }), 'All scenarios']] : []),
-		[pageQuery({}, '/ledger/scenarios.md'), 'Markdown file'],
-		[pageQuery({ bundled: model.bundled ? null : '1' }), model.bundled ? 'Hide the bundled scenarios' : 'Show the bundled scenarios'],
-	]
-	const empty = model.selected ? {
-		title: 'Scenario not found',
-		description: `The Books have no scenario ${model.selected}.`,
-		request: 'Find the accounting scenario I’m looking for in Build Plus Books. List the closest matches and describe what each checks.',
-		subject: `Requested scenario ID ${model.selected}.`,
-	} : {
-		title: 'No custom scenarios yet',
-		description: 'Scenarios save accounting decisions and check them against the Books.',
-		request: 'Help me define my first accounting scenario in Build Plus Books. Ask which treatment I want to verify and propose a rule and checks for me to confirm before saving it.',
-	}
-	const history = model.history ? `
-<h2>Revisions</h2>
-${htmlTable(['Revision', 'Saved', 'Saved by', 'Change'], model.history.revisions.map((revision) => [
-		String(revision.revision), escapeHtml(minute(revision.savedAt)), escapeHtml(revision.savedBy),
-		escapeHtml(changedParts(revision.changed, revision.revision)),
-	]))}
-<h2>Recorded runs</h2>
-${model.history.runs.length ? htmlTable(['Run', 'Started by', 'Run by', 'Revision', 'Result'], model.history.runs.map((run) => [
-		escapeHtml(minute(run.ranAt)), startNames[run.startedBy], escapeHtml(run.ranBy), String(run.revision),
-		run.passed ? 'Pass' : 'Fail',
-	]), 4) + '<p class="note">The latest 20 runs of a scenario tool, a close, or a statement import. This page records no run.</p>'
-		: scenarioEmpty({
-			title: 'No recorded runs yet',
-			description: 'Recorded runs appear after an agent runs the scenario or a close or statement import checks it.',
-			request: 'Run this accounting scenario in Build Plus Books and explain what its checks found.',
-			subject: `Scenario ID ${model.selected}.`,
-		})}` : ''
-	return renderDocument({
-		title: `Scenarios · ${model.booksName}`,
-		styles,
-		module: '/ledger/assets/scenario-prompts.js',
-		body: `
-<main>
-<p class="mark">BUILD+BOOKS</p>
-<h1>Scenarios of ${escapeHtml(model.booksName)}</h1>
-<p class="meta">${[
-			model.currency ? `All amounts are in ${escapeHtml(model.currency)}.` : '',
-			model.closedThrough ? `The Books are closed through ${escapeHtml(model.closedThrough)}.` : 'The Books have no closed period.',
-			`Checked against the Journal on ${escapeHtml(minute(model.ranAt))}.`,
-		].filter(Boolean).join(' ')}</p>
-<p class="summary">${escapeHtml(summary(model))}</p>
-<ul class="links">
-${links.map(([href, text]) => `<li><a href="${escapeHtml(href)}">${escapeHtml(text)}</a></li>`).join('\n')}
-</ul>
-${model.scenarioCount ? '' : scenarioEmpty(empty)}
-${model.groups.map(({ tag, scenarios }) => `<section>
-<h2>${escapeHtml(tag)}</h2>
-${scenarios.map((scenario) => scenarioHtml(scenario, pageQuery)).join('\n')}
-</section>`).join('\n')}
-${history}
-${model.bundled ? `<section class="bundled">
-<h2>Bundled scenarios</h2>
-<p class="note">${inlineHtml(bundledNote)}</p>
-${bundledHtml(bundledScenarios)}
-</section>` : ''}
-<div id="scenario-prompts"></div>
-</main>`,
-	})
 }

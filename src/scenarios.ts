@@ -138,6 +138,12 @@ function getScenario(db: D1Database, id: string) {
 	return db.prepare(`SELECT ${fields} FROM accounting_scenarios WHERE id = ?`).bind(id).first<StoredScenario>()
 }
 
+/** One custom scenario as the Books hold it, or null. It runs no check. */
+export async function readScenario(db: D1Database, id: string) {
+	const stored = await getScenario(db, id)
+	return stored ? definition(stored) : null
+}
+
 /** Each account that a check of the new kinds names is in the chart, so a mistyped ID does not pass in silence. */
 async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 	const ids = [...new Set(assertions.flatMap((check) => {
@@ -334,8 +340,8 @@ async function evaluate(db: D1Database, scenario: Scenario) {
 }
 export type ScenarioRun = Awaited<ReturnType<typeof evaluate>>
 
-/** What started a recorded run: a scenario tool, a close, or a statement import. */
-export type RunStart = 'mcp' | 'close' | 'import'
+/** What started a recorded run: a scenario tool, a close, a statement import, or a person on the Scenarios page. */
+export type RunStart = 'mcp' | 'close' | 'import' | 'browser'
 
 /**
  * The statements that record runs for the grant of the request. With
@@ -411,11 +417,17 @@ export function summarizeRuns(runs: ScenarioRun[], ranAt: string) {
 	}
 }
 
-/** Checks each custom scenario against the Books and records each run. */
-export async function runAccountingScenarios(db: D1Database, startedBy: RunStart = 'mcp', ids?: string[]) {
+/** Checks each custom scenario against the Books, or those of `ids`, and records each run with the grant of the request. */
+export async function recordAccountingScenarios(db: D1Database, startedBy: RunStart, ids?: string[]) {
 	const runs = await checkAccountingScenarios(db, ids)
 	const ranAt = new Date().toISOString()
 	await saveRuns(db, runs, startedBy, ranAt)
+	return { runs, ranAt }
+}
+
+/** Checks each custom scenario against the Books and records each run. */
+export async function runAccountingScenarios(db: D1Database, startedBy: RunStart = 'mcp', ids?: string[]) {
+	const { runs, ranAt } = await recordAccountingScenarios(db, startedBy, ids)
 	return summarizeRuns(runs, ranAt)
 }
 

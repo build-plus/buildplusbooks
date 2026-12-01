@@ -8,6 +8,7 @@ import { LedgerPage } from './ledger/LedgerPage'
 import { configQuery } from './lib/api'
 import { BooksProvider, isConfigured } from './lib/books'
 import { ContactsPage, InvoicesPage, PayablesPage } from './lists/pages'
+import { ScenariosPage } from './scenarios/ScenariosPage'
 import { SettingsPage } from './settings/SettingsPage'
 import { AppShell } from './shell/AppShell'
 import { EmptyState } from './ui/PromptSuggestion'
@@ -41,9 +42,10 @@ function App() {
 						<Route path="invoices/:id?" element={<InvoicesPage />} />
 						<Route path="payables/:id?" element={<PayablesPage />} />
 						<Route path="contacts/:id?" element={<ContactsPage />} />
-						<Route path="documents" element={<DocumentsPage />} />
-						<Route path="exports" element={<ExportsPage />} />
-						<Route path="settings" element={<SettingsPage />} />
+						<Route path="documents/:tab?" element={<DocumentsPage />} />
+						<Route path="exports/:tab?" element={<ExportsPage />} />
+						<Route path="scenarios/:id?" element={<ScenariosPage />} />
+						<Route path="settings/:tab?" element={<SettingsPage />} />
 						<Route path="*" element={<Navigate to="/" replace />} />
 					</Route>
 				</Routes>

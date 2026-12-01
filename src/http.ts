@@ -8,19 +8,15 @@ export const securityHeaders = {
 	'Referrer-Policy': 'same-origin',
 }
 
-/**
- * A page that the Worker renders itself. The sign-in script can request pages
- * from this origin. A static script, such as the scenario prompts, only loads
- * its assets from this origin.
- */
-export function html(content: string, status = 200, headers: Record<string, string> = {}, { script = false }: { script?: boolean | 'static' } = {}) {
+/** A page that the Worker renders itself. The sign-in script can request pages from this origin. */
+export function html(content: string, status = 200, headers: Record<string, string> = {}, { script = false }: { script?: boolean } = {}) {
 	return new Response(content, {
 		status,
 		headers: {
 			...securityHeaders,
 			...headers,
 			'Content-Type': 'text/html; charset=utf-8',
-			'Content-Security-Policy': "default-src 'none'; " + (script ? "script-src 'self'; " : '') + (script === true ? "connect-src 'self'; " : '')
+			'Content-Security-Policy': "default-src 'none'; " + (script ? "script-src 'self'; connect-src 'self'; " : '')
 				+ "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		},
 	})
@@ -86,10 +82,10 @@ export async function jsonBody(request: Request, maxSize = 16_384): Promise<Reco
 }
 
 /** The pages of the browser app. Each one opens the same app, which reads the path. */
-export const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts)(?:\/[^/]+)?|\/settings|\/exports|\/documents)?\/?$/
+export const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts|scenarios)(?:\/[^/]+)?|\/(?:settings|exports|documents)(?:\/[a-z-]+)?)?\/?$/
 
-/** The scenarios page and its Markdown file. The Worker renders their content. */
-export const scenarioPaths = /^\/ledger\/scenarios(?:\.md)?$/
+/** The Markdown file of the scenarios. The Worker writes its content. */
+export const scenarioPaths = /^\/ledger\/scenarios\.md$/
 
 /** A page of the browser app on this origin to open after sign-in, or the Ledger. */
 export function ledgerPage(next: string | null | undefined, url: URL) {

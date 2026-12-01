@@ -416,3 +416,71 @@ export type MailView = {
 	/** What is missing, when the Books cannot send. */
 	problem: string | null
 }
+
+/** What started a recorded run of a scenario: a scenario tool, a period close, a statement import, or a check on the Scenarios page. */
+export type ScenarioRunStart = 'mcp' | 'close' | 'import' | 'browser'
+
+/** A recorded run of a scenario. */
+export type ScenarioRunView = {
+	ranAt: string
+	startedBy: ScenarioRunStart
+	/** The name of the grant of the run. */
+	ranBy: string
+	/** The revision of the scenario that the run checked. */
+	revision: number
+	passed: boolean
+	failedChecks: number
+}
+
+/** A custom scenario in the list, with its latest recorded run. Reading the list runs no check. */
+export type ScenarioRow = {
+	id: string
+	title: string
+	tags: string[]
+	revision: number
+	updatedAt: string
+	checkCount: number
+	lastRun: ScenarioRunView | null
+}
+
+/** A check of a scenario in words. With no result, `actual` and `passed` are null. */
+export type ScenarioCheckRow = {
+	label: string
+	kind: string
+	expected: string[]
+	actual: string[] | null
+	passed: boolean | null
+	/** The Journal Entry of the check. */
+	entryId?: string
+	/** The statement rows that break a statement rule, the first 50, and how many do. */
+	violations?: { count: number; rows: { entryId: string; sequence: number; bankDate: string; description: string; amount: string; otherSide: string }[] }
+}
+
+/**
+ * One scenario: its rule, its checks with the results of the latest recorded
+ * run of this revision, its revisions, and its latest 20 runs.
+ */
+export type ScenarioDetail = {
+	id: string
+	title: string
+	rule: string | null
+	rationale: string | null
+	confirmedBy: string | null
+	confirmedOn: string | null
+	tags: string[]
+	revision: number
+	updatedAt: string
+	/** The name of the grant that saved this revision. */
+	updatedBy: string
+	checks: ScenarioCheckRow[]
+	/** The run whose results the checks show, or null when no run checked this revision. */
+	resultsOf: ScenarioRunView | null
+	revisions: { revision: number; savedAt: string; savedBy: string; changed: string[] | null }[]
+	runs: ScenarioRunView[]
+}
+
+/** A check of the scenarios that the reader asked for. Each one is a recorded run of the grant of the reader. */
+export type ScenarioChecks = {
+	ranAt: string
+	scenarios: { id: string; revision: number; passed: boolean; failedChecks: number; checks: ScenarioCheckRow[] }[]
+}

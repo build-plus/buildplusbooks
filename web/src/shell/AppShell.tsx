@@ -7,15 +7,23 @@ import { useDesktop, useStoredState } from '../lib/hooks'
 import { FeedbackDialog, FeedbackTrigger } from './FeedbackDialog'
 import { VersionNotice } from './VersionNotice'
 
-const NAV = [
-	{ to: '/', label: 'Ledger', icon: BookOpen, end: true },
-	{ to: '/invoices', label: 'Invoices', icon: FileText, end: false },
-	{ to: '/payables', label: 'Payables', icon: ReceiptText, end: false },
-	{ to: '/contacts', label: 'Contacts', icon: Users, end: false },
-	{ to: '/documents', label: 'Documents', icon: Paperclip, end: false },
-	{ to: '/exports', label: 'Exports', icon: Download, end: false },
-	{ to: '/settings', label: 'Settings', icon: Settings, end: false },
-] as const
+type NavItem = { to: string; label: string; icon: typeof BookOpen; end?: boolean }
+
+/** The records of the Books, then the pages that keep, export, check, and set them up. */
+const NAV: NavItem[][] = [
+	[
+		{ to: '/', label: 'Ledger', icon: BookOpen, end: true },
+		{ to: '/invoices', label: 'Invoices', icon: FileText },
+		{ to: '/payables', label: 'Payables', icon: ReceiptText },
+		{ to: '/contacts', label: 'Contacts', icon: Users },
+	],
+	[
+		{ to: '/documents', label: 'Documents', icon: Paperclip },
+		{ to: '/exports', label: 'Exports', icon: Download },
+		{ to: '/scenarios', label: 'Scenarios', icon: ClipboardCheck },
+		{ to: '/settings', label: 'Settings', icon: Settings },
+	],
+]
 
 const ROLE_LABEL = { viewer: 'Viewer', bookkeeper: 'Bookkeeper', accountant: 'Accountant', owner: 'Owner' } as const
 
@@ -51,7 +59,8 @@ export function AppShell() {
 	return (
 		<FeedbackDialog>
 			<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
-				<div className="flex h-full min-h-0">
+				{/* The shell clips what its pages place, so the window itself never scrolls. */}
+				<div className="flex h-full min-h-0 overflow-clip">
 					{desktop ? (
 						<div
 							data-collapsed={collapsed || undefined}
@@ -95,36 +104,30 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 					</button>
 				) : null}
 			</div>
-			<ul className="flex flex-col gap-0.5 px-2 pt-2">
-				{NAV.map(({ to, label, icon: Icon, end }) => (
-					<li key={to}>
-						<NavLink
-							to={to}
-							end={end}
-							className={({ isActive }) =>
-								cn(
-									'flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors',
-									isActive ? 'bg-accent text-foreground font-medium' : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground',
-								)
-							}
-						>
-							<Icon className="size-4 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
-							{label}
-						</NavLink>
-					</li>
+			<div className="scroll-thin flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto px-2 pt-2 pb-4">
+				{NAV.map((group, index) => (
+					<ul key={index} className="flex flex-col gap-0.5">
+						{group.map(({ to, label, icon: Icon, end = false }) => (
+							<li key={to}>
+								<NavLink
+									to={to}
+									end={end}
+									className={({ isActive }) =>
+										cn(
+											'flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors',
+											isActive ? 'bg-accent text-foreground font-medium' : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground',
+										)
+									}
+								>
+									<Icon className="size-4 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
+									{label}
+								</NavLink>
+							</li>
+						))}
+					</ul>
 				))}
-				{/* The Worker renders the scenarios page itself, so this link leaves the app. */}
-				<li>
-					<a
-						href="/ledger/scenarios"
-						className="text-muted-foreground hover:bg-accent/70 hover:text-foreground flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors"
-					>
-						<ClipboardCheck className="size-4 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
-						Scenarios
-					</a>
-				</li>
-			</ul>
-			<div className="mt-auto space-y-2 border-t-thin px-4 py-3">
+			</div>
+			<div className="shrink-0 space-y-2 border-t-thin px-4 py-3">
 				<VersionNotice />
 				<FeedbackTrigger />
 				<form method="post" action="/ledger/logout">
@@ -208,7 +211,7 @@ export function Layout({
 				</nav>
 				{actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
 			</header>
-			<main className="relative flex min-h-0 w-full flex-1 flex-col">{children}</main>
+			<main className="relative flex min-h-0 w-full flex-1 flex-col overflow-clip">{children}</main>
 		</div>
 	)
 }

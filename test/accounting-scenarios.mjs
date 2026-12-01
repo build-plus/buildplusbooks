@@ -272,7 +272,7 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		table(['Action', 'Response of the Worker'], rulebook.refusals),
 		'Each save of a scenario keeps its revision, and each recorded run stays. The database refuses a change to either without the Worker, and a reclass that names no posted entry.',
 		table(['Attempt', 'Statement', 'Response of the database'], rulebook.guards.map(([action, sql, response]) => [action, code(sql), response])),
-		'The page `/ledger/scenarios` shows each custom scenario with its rule, its confirmation, and the result of each check at the time of the request. It lists the rows that break a statement rule, prints as a document, and has a Markdown file at `/ledger/scenarios.md`. It shows this document only with `?bundled=1`.',
+		'The **Scenarios** page of the browser at `/ledger/scenarios` lists each custom scenario with the result of its latest recorded run, and shows its rule, its checks, its revisions, and its runs at the right. It checks the scenarios against the Journal only when the reader asks, and records each of those runs with the grant of the reader. The Markdown file at `/ledger/scenarios.md` checks each scenario at the time of the request, lists the rows that break a statement rule, and adds this document with `?bundled=1`.',
 		'## Back up the database',
 		'The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row. The test exports the database of the Worker, loads the file in an empty SQLite database, and compares the Journal, the Invoices, the Bills, the close records, the access records, and the statement rows. The triggers of the restored database refuse a change to a posted line.',
 		'## Change a posted record without the Worker',

@@ -5,6 +5,7 @@ import { contentTypeOf, type DocumentKind, type DocumentLinkType, documentsQuery
 import { useBooks } from '../lib/books'
 import { cn, plural, shortDate, timestamp } from '../lib/format'
 import { Layout } from '../shell/AppShell'
+import { type PageTab, TabbedPage } from '../shell/TabbedPage'
 import { secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 import { DocumentPrompt, DownloadButton, fileSize, KIND_LABEL } from './parts'
@@ -101,10 +102,12 @@ function Stored() {
 	// The uploads of other clients, such as an agent, that are on their way or failed. This page shows its own above.
 	const others = (uploads.data?.uploads ?? []).filter(({ status }) => status !== 'stored')
 	const waiting = (documents.data?.documents ?? []).filter((document) => !document.links.length && !document.purged && document.kind !== 'export')
-	return (
-		<Layout title="Documents">
-			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-				<div className="mx-auto flex max-w-3xl flex-col gap-10 px-4 py-8 sm:px-6">
+	const tabs: PageTab[] = [
+		{
+			id: 'upload',
+			label: 'Upload',
+			content: (
+				<>
 					<section aria-labelledby="upload-title">
 						<div className="flex items-center gap-2">
 							<h2 id="upload-title" className="text-base font-semibold">Upload</h2>
@@ -167,7 +170,6 @@ function Stored() {
 							</ul>
 						) : null}
 					</section>
-
 					{others.length ? (
 						<section aria-labelledby="uploads-title">
 							<h2 id="uploads-title" className="text-base font-semibold">
@@ -181,62 +183,74 @@ function Stored() {
 							</ul>
 						</section>
 					) : null}
-
-					<section aria-labelledby="receipts-title">
-						<div className="flex items-center gap-2">
-							<h2 id="receipts-title" className="text-base font-semibold">Receipts to match</h2>
-							{waiting.length ? (
-								<PromptSuggestion variant="icon" context={{ request: 'Find my unlinked receipts in Build Plus Books and propose a matching Journal Entry or statement row for each one. Show me the matches before saving them.' }} />
-							) : null}
-						</div>
-						<p className="text-muted-foreground mt-1 text-[13px]">
-							Files with no link to a record yet. Your agent matches each one to its Journal Entry or to the statement row of its card charge, or you link it here.
-						</p>
+				</>
+			),
+		},
+		{
+			id: 'to-match',
+			label: 'Receipts to match',
+			count: waiting.length,
+			content: (
+				<section aria-labelledby="receipts-title">
+					<div className="flex items-center gap-2">
+						<h2 id="receipts-title" className="text-base font-semibold">Receipts to match</h2>
 						{waiting.length ? (
-							<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
-								{waiting.map((document) => (
-									<DocumentRow key={document.id} document={document} canLink={canWrite} onLinked={refresh} />
-								))}
-							</ul>
-						) : documents.isPending ? (
-							<p className="text-muted-foreground mt-3 text-detail">Reading the documents…</p>
-						) : documents.data ? (
-							<EmptyState
-								title="No files are waiting for a link"
-								context={{ request: 'Help me add a receipt to Build Plus Books and find the Journal Entry or statement row it supports. Show me the match before linking it.' }}
-							/>
+							<PromptSuggestion variant="icon" context={{ request: 'Find my unlinked receipts in Build Plus Books and propose a matching Journal Entry or statement row for each one. Show me the matches before saving them.' }} />
 						) : null}
-					</section>
-
-					<section aria-labelledby="all-title">
-						<div className="flex items-center gap-2">
-							<h2 id="all-title" className="text-base font-semibold">All documents</h2>
-							{documents.data?.documents.length ? (
-								<PromptSuggestion variant="icon" context={{ request: 'Summarize the documents my Books store, grouped by kind. Flag files that still need a link to a record.' }} />
-							) : null}
-						</div>
-						<p className="text-muted-foreground mt-1 text-[13px]">
-							{documents.data ? `${documents.data.nextCursor ? 'The latest ' : ''}${plural(documents.data.documents.length, 'document')}, latest first.` : 'Statement files, receipts, source files, and exports of closed periods.'}
-						</p>
-						{documents.error ? <p role="alert" className="text-destructive mt-3 text-[13px]">{documents.error.message}</p> : null}
+					</div>
+					<p className="text-muted-foreground mt-1 text-[13px]">
+						Files with no link to a record yet. Your agent matches each one to its Journal Entry or to the statement row of its card charge, or you link it here.
+					</p>
+					{waiting.length ? (
+						<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
+							{waiting.map((document) => (
+								<DocumentRow key={document.id} document={document} canLink={canWrite} onLinked={refresh} />
+							))}
+						</ul>
+					) : documents.isPending ? (
+						<p className="text-muted-foreground mt-3 text-detail">Reading the documents…</p>
+					) : documents.data ? (
+						<EmptyState
+							title="No files are waiting for a link"
+							context={{ request: 'Help me add a receipt to Build Plus Books and find the Journal Entry or statement row it supports. Show me the match before linking it.' }}
+						/>
+					) : null}
+				</section>
+			),
+		},
+		{
+			id: 'all',
+			label: 'All documents',
+			content: (
+				<section aria-labelledby="all-title">
+					<div className="flex items-center gap-2">
+						<h2 id="all-title" className="text-base font-semibold">All documents</h2>
 						{documents.data?.documents.length ? (
-							<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
-								{documents.data.documents.map((document) => (
-									<DocumentRow key={document.id} document={document} canLink={false} onLinked={refresh} />
-								))}
-							</ul>
-						) : documents.data ? (
-							<EmptyState
-								title="No documents yet"
-								description="The Books keep a copy of each imported statement CSV."
-								context={{ request: 'Help me choose which receipts, statements, or other source files to store in Build Plus Books. Ask for the files I have.' }}
-							/>
+							<PromptSuggestion variant="icon" context={{ request: 'Summarize the documents my Books store, grouped by kind. Flag files that still need a link to a record.' }} />
 						) : null}
-					</section>
-				</div>
-			</div>
-		</Layout>
-	)
+					</div>
+					<p className="text-muted-foreground mt-1 text-[13px]">
+						{documents.data ? `${documents.data.nextCursor ? 'The latest ' : ''}${plural(documents.data.documents.length, 'document')}, latest first.` : 'Statement files, receipts, source files, and exports of closed periods.'}
+					</p>
+					{documents.error ? <p role="alert" className="text-destructive mt-3 text-[13px]">{documents.error.message}</p> : null}
+					{documents.data?.documents.length ? (
+						<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
+							{documents.data.documents.map((document) => (
+								<DocumentRow key={document.id} document={document} canLink={false} onLinked={refresh} />
+							))}
+						</ul>
+					) : documents.data ? (
+						<EmptyState
+							title="No documents yet"
+							description="The Books keep a copy of each imported statement CSV."
+							context={{ request: 'Help me choose which receipts, statements, or other source files to store in Build Plus Books. Ask for the files I have.' }}
+						/>
+					) : null}
+				</section>
+			),
+		},
+	]
+	return <TabbedPage title="Documents" path="/documents" tabs={tabs} width="max-w-3xl" />
 }
 
 function UploadRow({ upload, timeZone }: { upload: UploadState; timeZone: string }) {

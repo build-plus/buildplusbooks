@@ -115,7 +115,7 @@ import {
 	runAccountingScenarios, runAccountingScenariosSchema,
 	upsertAccountingScenario, upsertAccountingScenarioSchema,
 } from './scenarios'
-import { readScenarioPage, renderScenarioMarkdown, renderScenarioPage, scenarioPageQuery } from './scenario-page'
+import { checkScenarios, readScenarioDetail, readScenarioFile, readScenarioList, renderScenarioMarkdown, scenarioPageQuery } from './scenario-page'
 import { sealJournal, sealJournalSchema, verifyJournal, verifyJournalSchema } from './seal'
 import {
 	browserSettingsSchema,
@@ -498,6 +498,10 @@ async function serveApi(url: URL, env: Env, actor: Actor) {
 	else if (resource === 'bills') body = id ? await readBill(db, id) : await readBills(db, parse(listQuerySchema))
 	else if (resource === 'contacts') body = id ? await readContact(db, id) : await readContacts(db, parse(listQuerySchema))
 	else if (resource === 'changes' && !id) body = await listChanges(db, parse(changesQuerySchema))
+	else if (resource === 'scenarios') {
+		body = id ? await readScenarioDetail(db, id) : await readScenarioList(db)
+		if (!body) return jsonError('The Books have no scenario ' + id + '.', 404)
+	}
 	else return jsonError('Not found.', 404)
 	return Response.json(body, { headers: securityHeaders })
 }
@@ -704,24 +708,21 @@ async function serveDocuments(request: Request, url: URL, env: Env) {
 }
 
 /**
- * The scenarios page, or its Markdown file: each custom scenario with the
- * result of its checks at the time of the request. It writes nothing.
+ * The scenarios as a Markdown file: each custom scenario with the result of
+ * its checks at the time of the request. It writes nothing.
  */
-async function serveScenarios(url: URL, env: Env) {
-	const model = await readScenarioPage(env.DB, scenarioPageQuery(url))
+async function serveScenarioFile(url: URL, env: Env) {
+	const model = await readScenarioFile(env.DB, scenarioPageQuery(url))
 	// A link to a scenario that the Books do not have.
 	const status = model.selected && !model.scenarioCount ? 404 : 200
-	if (url.pathname.endsWith('.md')) {
-		return new Response(renderScenarioMarkdown(model), {
-			status,
-			headers: {
-				...securityHeaders,
-				'Content-Type': 'text/markdown; charset=utf-8',
-				'Content-Disposition': `inline; filename="scenarios-${model.ranAt.slice(0, 10)}.md"`,
-			},
-		})
-	}
-	return html(renderScenarioPage(model), status, {}, { script: 'static' })
+	return new Response(renderScenarioMarkdown(model), {
+		status,
+		headers: {
+			...securityHeaders,
+			'Content-Type': 'text/markdown; charset=utf-8',
+			'Content-Disposition': `inline; filename="scenarios-${model.ranAt.slice(0, 10)}.md"`,
+		},
+	})
 }
 
 /**
@@ -745,6 +746,25 @@ async function saveBrowserSettings(request: Request, env: Env, actor: Actor) {
 	return Response.json(await readConfig(env.DB, actor, documentsConfig(env)), { headers: securityHeaders })
 }
 
+/**
+ * A check of the scenarios from the Scenarios page: each one, or the one of
+ * the path. Each role reads the Books, so each one checks them, and each
+ * check is a recorded run of the grant of the person.
+ */
+async function checkBrowserScenarios(url: URL, env: Env, actor: Actor) {
+	const path = url.pathname.slice('/ledger/api/scenario-checks'.length).split('/').filter(Boolean)
+	if (path.length > 1) return jsonError('Not found.', 404)
+	let id: string | undefined
+	try {
+		id = path[0] === undefined ? undefined : decodeURIComponent(path[0])
+	} catch {
+		return jsonError('The path is not valid.', 400)
+	}
+	const checked = await runAs(actor, () => checkScenarios(env.DB, id))
+	if (!checked) return jsonError('The Books have no scenario ' + id + '.', 404)
+	return Response.json(checked, { headers: securityHeaders })
+}
+
 const accountPath = /^\/ledger\/api\/(?:account|access|mail)(?:\/|$)/
 
 /**
@@ -761,6 +781,7 @@ async function serveBrowser(request: Request, url: URL, env: Env, ctx: Execution
 		if (url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, env, session.actor)
 		if (accountPath.test(url.pathname)) return serveAccount(request, url, env, session)
 		if (/^\/ledger\/api\/(?:uploads|documents\/)/.test(url.pathname)) return writeDocuments(request, url, env, session.actor)
+		if (/^\/ledger\/api\/scenario-checks(?:\/|$)/.test(url.pathname)) return checkBrowserScenarios(url, env, session.actor)
 		return jsonError('Method not allowed.', 405)
 	}
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)
@@ -775,7 +796,7 @@ async function serveBrowser(request: Request, url: URL, env: Env, ctx: Execution
 		if (!env.LEDGER_AGENT_TOKEN) return html(renderNotice({ title: 'Sign-in is not ready', text: 'Set the owner token on this Worker.' }), 503)
 		return loginPage(url, env, url.pathname + url.search)
 	}
-	if (scenarioPaths.test(url.pathname)) return serveScenarios(url, env)
+	if (scenarioPaths.test(url.pathname)) return serveScenarioFile(url, env)
 	return appPage(url, env)
 }
 

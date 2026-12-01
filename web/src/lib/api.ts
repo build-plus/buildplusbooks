@@ -22,6 +22,9 @@ import type {
 	LedgerPage,
 	LedgerSummary,
 	ListPage,
+	ScenarioChecks,
+	ScenarioDetail,
+	ScenarioRow,
 	StoredDocument,
 	StoredExportRow,
 	UploadState,
@@ -101,6 +104,26 @@ export const detailQuery = <Kind extends ListKind>(kind: Kind, id: string) =>
 		queryFn: ({ signal }) => read<Details[Kind]>(`${kind}/${encodeURIComponent(id)}`, {}, signal),
 		staleTime: 5 * 60_000,
 	})
+
+export const scenariosQuery = queryOptions({
+	queryKey: ['scenarios'],
+	queryFn: ({ signal }) => read<{ scenarios: ScenarioRow[] }>('scenarios', {}, signal),
+	staleTime: 60_000,
+})
+
+export const scenarioQuery = (id: string) =>
+	queryOptions({
+		queryKey: ['scenario', id],
+		queryFn: ({ signal }) => read<ScenarioDetail>(`scenarios/${encodeURIComponent(id)}`, {}, signal),
+		staleTime: 60_000,
+	})
+
+/**
+ * Checks the scenarios against the Journal now, or one with `id`, and records
+ * each run with the grant of the person. It runs each check, so the page runs
+ * it only when asked.
+ */
+export const checkScenarios = (id?: string) => write<ScenarioChecks>(id ? `scenario-checks/${encodeURIComponent(id)}` : 'scenario-checks')
 
 export type Settings = { postedCoding: NonNullable<BrowserConfig['books']>['postedCoding'] }
 

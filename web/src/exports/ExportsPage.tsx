@@ -6,7 +6,7 @@ import { downloadExport, type StoredExportRow, storedExportsQuery } from '../lib
 import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { periodRange } from '../lib/period'
-import { Layout } from '../shell/AppShell'
+import { type PageTab, TabbedPage } from '../shell/TabbedPage'
 import { secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 
@@ -157,169 +157,184 @@ export function ExportsPage() {
 		</label>
 	)
 
-	return (
-		<Layout title="Exports">
-			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-				<div className="mx-auto flex max-w-2xl flex-col gap-10 px-4 py-8 sm:px-6">
-					<section aria-labelledby="package-title">
-						<div className="flex items-center gap-2">
-							<h2 id="package-title" className="text-base font-semibold">Year-end package</h2>
-							<PromptSuggestion
-								variant="icon"
-								context={{
-									request: thresholdMinor
-										? 'Prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and summarize any checks that need attention.'
-										: 'Help me prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and ask for the payment threshold for 1099 review.',
-									subject: `Fiscal year ${year} (${range.from} through ${range.to}), ${basis} basis${thresholdMinor ? `, threshold ${books.money(thresholdMinor)}` : ''}`,
-								}}
-							/>
-						</div>
-						<p className="text-muted-foreground mt-1 text-detail">
-							One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
-							above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
-							manifest lists each file and the checks it ran against the reports.
-						</p>
-						<form
-							className="mt-4 flex flex-wrap items-end gap-3"
-							onSubmit={(event) => {
-								event.preventDefault()
-								if (thresholdMinor) download.mutate({ kind: 'year-end', path: 'year-end', params: { fiscalYear: String(year), threshold: thresholdMinor, basis } })
+	const tabs: PageTab[] = [
+		{
+			id: 'year-end',
+			label: 'Year-end package',
+			content: (
+				<section aria-labelledby="package-title">
+					<div className="flex items-center gap-2">
+						<h2 id="package-title" className="text-base font-semibold">Year-end package</h2>
+						<PromptSuggestion
+							variant="icon"
+							context={{
+								request: thresholdMinor
+									? 'Prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and summarize any checks that need attention.'
+									: 'Help me prepare my Build Plus Books year-end package for the tax preparer. Check whether the fiscal year is closed and ask for the payment threshold for 1099 review.',
+								subject: `Fiscal year ${year} (${range.from} through ${range.to}), ${basis} basis${thresholdMinor ? `, threshold ${books.money(thresholdMinor)}` : ''}`,
 							}}
-						>
-							<label className={label}>
-								Fiscal year
-								<select className={input} value={year} onChange={(event) => setYear(Number(event.target.value))}>
-									{years.map((value) => {
-										const dates = fiscalYear(value, startMonth)
-										return (
-											<option key={value} value={value}>
-												{startMonth === 1 ? value : `${value} (${dates.from} to ${dates.to})`}
-											</option>
-										)
-									})}
-								</select>
-							</label>
-							{basisSelect}
-							<label className={label}>
-								List Contacts paid at least ({currency})
-								<input
-									className={cn(input, 'w-40', threshold && !thresholdMinor && 'border-destructive')}
-									inputMode="decimal"
-									placeholder="2,000.00"
-									value={threshold}
-									onChange={(event) => setThreshold(event.target.value)}
-									aria-invalid={Boolean(threshold && !thresholdMinor)}
-									required
-								/>
-							</label>
-							<button type="submit" className={secondaryButton} disabled={!thresholdMinor || download.isPending}>
-								<Download className="size-3.5" />
-								Download zip
-							</button>
-						</form>
-						<p className="mt-3 text-detail">
-							{closed
-								? `The Books are closed through ${longDate(books.closedThrough!)}, so the numbers of this year are final.`
-								: range.to < books.today
-									? `This year is not closed. Entries can still post on or before ${longDate(range.to)}. Close it first for final numbers.`
-									: 'This year has not ended. The package is a draft.'}
-						</p>
-						<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-detail">
-							{withTaxIds ? null : <Lock className="size-3.5 shrink-0" />}
-							{withTaxIds
-								? `The list holds full tax identification numbers, because you have the role ${books.role}. Keep the zip as private as a tax return.`
-								: 'The list leaves out tax identification numbers. An accountant or an owner gets them.'}
-						</p>
-						<p role="status" className="mt-2 min-h-5 text-detail">
-							{status('year-end')}
-						</p>
-					</section>
-
-					<section aria-labelledby="csv-title">
-						<div className="flex items-center gap-2">
-							<h2 id="csv-title" className="text-base font-semibold">Reports as CSV</h2>
-							<PromptSuggestion variant="icon" context={reportContext} />
-						</div>
-						<p className="text-muted-foreground mt-1 text-detail">
-							Amounts are plain decimals that a spreadsheet reads as numbers. They match the reports of the same dates.
-						</p>
-						<form
-							className="mt-4 flex flex-wrap items-end gap-3"
-							onSubmit={(event) => {
-								event.preventDefault()
-								if (csvValid) download.mutate({ kind: 'csv', path: `csv/${report.id}`, params: csvParams })
-							}}
-						>
-							<label className={label}>
-								Report
-								<select className={input} value={report.id} onChange={(event) => setReport(REPORTS.find(({ id }) => id === event.target.value)!)}>
-									{REPORTS.map(({ id, label }) => (
-										<option key={id} value={id}>
-											{label}
+						/>
+					</div>
+					<p className="text-muted-foreground mt-1 text-detail">
+						One zip for the tax preparer: the trial balance, P&amp;L, and Balance Sheet at the year end, the general ledger, receivables and payables aging, the Contacts paid at or
+						above an amount for 1099 review, the close status, and the Journal in Beancount. On the cash basis it also holds the cash-basis P&amp;L and Balance Sheet. Its
+						manifest lists each file and the checks it ran against the reports.
+					</p>
+					<form
+						className="mt-4 flex flex-wrap items-end gap-3"
+						onSubmit={(event) => {
+							event.preventDefault()
+							if (thresholdMinor) download.mutate({ kind: 'year-end', path: 'year-end', params: { fiscalYear: String(year), threshold: thresholdMinor, basis } })
+						}}
+					>
+						<label className={label}>
+							Fiscal year
+							<select className={input} value={year} onChange={(event) => setYear(Number(event.target.value))}>
+								{years.map((value) => {
+									const dates = fiscalYear(value, startMonth)
+									return (
+										<option key={value} value={value}>
+											{startMonth === 1 ? value : `${value} (${dates.from} to ${dates.to})`}
 										</option>
-									))}
-								</select>
-							</label>
-							{report.basis && basisSelect}
-							{report.dates === 'range' ? (
-								<>
-									<label className={label}>
-										From
-										<input type="date" className={input} value={from} onChange={(event) => setFrom(event.target.value)} required />
-									</label>
-									<label className={label}>
-										To
-										<input type="date" className={input} value={to} onChange={(event) => setTo(event.target.value)} required />
-									</label>
-								</>
-							) : (
+									)
+								})}
+							</select>
+						</label>
+						{basisSelect}
+						<label className={label}>
+							List Contacts paid at least ({currency})
+							<input
+								className={cn(input, 'w-40', threshold && !thresholdMinor && 'border-destructive')}
+								inputMode="decimal"
+								placeholder="2,000.00"
+								value={threshold}
+								onChange={(event) => setThreshold(event.target.value)}
+								aria-invalid={Boolean(threshold && !thresholdMinor)}
+								required
+							/>
+						</label>
+						<button type="submit" className={secondaryButton} disabled={!thresholdMinor || download.isPending}>
+							<Download className="size-3.5" />
+							Download zip
+						</button>
+					</form>
+					<p className="mt-3 text-detail">
+						{closed
+							? `The Books are closed through ${longDate(books.closedThrough!)}, so the numbers of this year are final.`
+							: range.to < books.today
+								? `This year is not closed. Entries can still post on or before ${longDate(range.to)}. Close it first for final numbers.`
+								: 'This year has not ended. The package is a draft.'}
+					</p>
+					<p className="text-muted-foreground mt-1 flex items-center gap-1.5 text-detail">
+						{withTaxIds ? null : <Lock className="size-3.5 shrink-0" />}
+						{withTaxIds
+							? `The list holds full tax identification numbers, because you have the role ${books.role}. Keep the zip as private as a tax return.`
+							: 'The list leaves out tax identification numbers. An accountant or an owner gets them.'}
+					</p>
+					<p role="status" className="mt-2 min-h-5 text-detail">
+						{status('year-end')}
+					</p>
+				</section>
+			),
+		},
+		{
+			id: 'csv',
+			label: 'Reports as CSV',
+			content: (
+				<section aria-labelledby="csv-title">
+					<div className="flex items-center gap-2">
+						<h2 id="csv-title" className="text-base font-semibold">Reports as CSV</h2>
+						<PromptSuggestion variant="icon" context={reportContext} />
+					</div>
+					<p className="text-muted-foreground mt-1 text-detail">
+						Amounts are plain decimals that a spreadsheet reads as numbers. They match the reports of the same dates.
+					</p>
+					<form
+						className="mt-4 flex flex-wrap items-end gap-3"
+						onSubmit={(event) => {
+							event.preventDefault()
+							if (csvValid) download.mutate({ kind: 'csv', path: `csv/${report.id}`, params: csvParams })
+						}}
+					>
+						<label className={label}>
+							Report
+							<select className={input} value={report.id} onChange={(event) => setReport(REPORTS.find(({ id }) => id === event.target.value)!)}>
+								{REPORTS.map(({ id, label }) => (
+									<option key={id} value={id}>
+										{label}
+									</option>
+								))}
+							</select>
+						</label>
+						{report.basis && basisSelect}
+						{report.dates === 'range' ? (
+							<>
 								<label className={label}>
-									At the end of
-									<input type="date" className={input} value={asOf} onChange={(event) => setAsOf(event.target.value)} required />
+									From
+									<input type="date" className={input} value={from} onChange={(event) => setFrom(event.target.value)} required />
 								</label>
-							)}
-							<button type="submit" className={secondaryButton} disabled={!csvValid || download.isPending}>
-								<Download className="size-3.5" />
-								Download CSV
-							</button>
-						</form>
-						<p role="status" className="mt-2 min-h-5 text-detail">
-							{status('csv')}
-						</p>
-					</section>
-
-					{books.documents.stored ? (
-						<section aria-labelledby="stored-title">
-							<div className="flex items-center gap-2">
-								<h2 id="stored-title" className="text-base font-semibold">Stored exports</h2>
+								<label className={label}>
+									To
+									<input type="date" className={input} value={to} onChange={(event) => setTo(event.target.value)} required />
+								</label>
+							</>
+						) : (
+							<label className={label}>
+								At the end of
+								<input type="date" className={input} value={asOf} onChange={(event) => setAsOf(event.target.value)} required />
+							</label>
+						)}
+						<button type="submit" className={secondaryButton} disabled={!csvValid || download.isPending}>
+							<Download className="size-3.5" />
+							Download CSV
+						</button>
+					</form>
+					<p role="status" className="mt-2 min-h-5 text-detail">
+						{status('csv')}
+					</p>
+				</section>
+			),
+		},
+		...(books.documents.stored
+			? [
+					{
+						id: 'stored',
+						label: 'Stored exports',
+						count: stored.data?.exports.length,
+						content: (
+							<section aria-labelledby="stored-title">
+								<div className="flex items-center gap-2">
+									<h2 id="stored-title" className="text-base font-semibold">Stored exports</h2>
+									{stored.data?.exports.length ? (
+										<PromptSuggestion variant="icon" context={{ request: 'Review my stored exports in Build Plus Books. Summarize which closed periods have exports and flag any failed builds.' }} />
+									) : null}
+								</div>
+								<p className="text-muted-foreground mt-1 text-[13px]">
+									An export of a closed period is stored at its first download, so the Books keep what a tax preparer received. A later download gives the same file. A package with tax identification
+									numbers is never stored.
+								</p>
 								{stored.data?.exports.length ? (
-									<PromptSuggestion variant="icon" context={{ request: 'Review my stored exports in Build Plus Books. Summarize which closed periods have exports and flag any failed builds.' }} />
-								) : null}
-							</div>
-							<p className="text-muted-foreground mt-1 text-[13px]">
-								An export of a closed period is stored at its first download, so the Books keep what a tax preparer received. A later download gives the same file. A package with tax identification
-								numbers is never stored.
-							</p>
-							{stored.data?.exports.length ? (
-								<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
-									{stored.data.exports.map((item) => (
-										<StoredExport key={item.id} item={item} />
-									))}
-								</ul>
-							) : stored.error ? (
-								<p role="alert" className="text-destructive mt-3 text-detail">{stored.error.message}</p>
-							) : stored.isPending ? (
-								<p className="text-muted-foreground mt-3 text-detail">Reading the stored exports…</p>
-							) : (
-								<EmptyState
-									title="No stored exports yet"
-									context={{ request: 'Check which periods are closed in Build Plus Books and help me choose a report to export and store.' }}
-								/>
-							)}
-						</section>
-					) : null}
-				</div>
-			</div>
-		</Layout>
-	)
+									<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
+										{stored.data.exports.map((item) => (
+											<StoredExport key={item.id} item={item} />
+										))}
+									</ul>
+								) : stored.error ? (
+									<p role="alert" className="text-destructive mt-3 text-detail">{stored.error.message}</p>
+								) : stored.isPending ? (
+									<p className="text-muted-foreground mt-3 text-detail">Reading the stored exports…</p>
+								) : (
+									<EmptyState
+										title="No stored exports yet"
+										context={{ request: 'Check which periods are closed in Build Plus Books and help me choose a report to export and store.' }}
+									/>
+								)}
+							</section>
+						),
+					},
+				]
+			: []),
+	]
+
+	return <TabbedPage title="Exports" path="/exports" tabs={tabs} />
 }

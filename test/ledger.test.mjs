@@ -401,112 +401,144 @@ async function scenarioRulebook(t) {
 		assert.deepEqual([changes.at(-1).after.rule, changes.at(-1).after.tags], [scenario.rule, ['classification', 'member']])
 	})
 
-	await t.test('The scenarios page shows each rule and its results to a signed-in reader, and writes nothing', async () => {
-		// The page needs a session. Sign-in opens it.
-		const signedOut = await fetch(url + '/ledger/scenarios?bundled=1')
+	await t.test('The Scenarios page lists each rule with its latest run, and records a check only when asked', async () => {
+		// The page and its reads need a session. Sign-in opens the page.
+		const signedOut = await fetch(url + '/ledger/scenarios/' + id)
 		assert.equal(signedOut.status, 200)
 		const form = await signedOut.text()
-		assert.match(form, /data-next="\/ledger\/scenarios\?bundled=1"/)
+		assert.match(form, new RegExp('data-next="/ledger/scenarios/' + id + '"'))
 		assert.equal(form.includes(scenario.title), false)
 		assert.equal((await (await fetch(url + '/ledger/scenarios.md')).text()).includes(scenario.title), false)
+		assert.equal((await fetch(url + '/ledger/api/scenarios')).status, 401)
+		assert.equal((await postJson(url, '/ledger/api/scenario-checks')).status, 401)
 		// The outside accountant has a viewer grant with a token. The token opens the browser once, to
 		// register a passkey. The passkey then signs in to the grant and opens the page that was asked for.
 		const outside = await enrollSession(url, grants.viewer.token, { name: 'Outside accountant' })
-		const login = await passkeySignIn(url, outside.authenticator, { next: '/ledger/scenarios?bundled=1' })
-		assert.equal(login.next, '/ledger/scenarios?bundled=1')
+		// The address of the earlier page still opens after sign-in. The app sends it to the scenario.
+		const login = await passkeySignIn(url, outside.authenticator, { next: '/ledger/scenarios?scenario=' + id })
+		assert.equal(login.next, '/ledger/scenarios?scenario=' + id)
 		const cookie = login.cookie
 		const get = (path) => fetch(url + path, { headers: { Cookie: cookie } })
+		/** A read of the page, with the number of D1 statements that it ran. */
+		const read = async (path, status = 200) => {
+			const response = await get('/ledger/api/' + path)
+			assert.equal(response.status, status, path)
+			return { body: await response.json(), statements: Number(response.headers.get('x-d1-statements')) }
+		}
+		/** A check from the page: a POST of this origin with the session. */
+		const check = async (path, status = 200) => {
+			const response = await postJson(url, '/ledger/api/scenario-checks' + path, {}, { cookie })
+			assert.equal(response.status, status, path)
+			return { body: await response.json(), statements: Number(response.headers.get('x-d1-statements')) }
+		}
 		const tableCounts = () => database((db) => Object.fromEntries(
 			db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name").all()
 				.map(({ name }) => [name, db.prepare(`SELECT COUNT(*) AS rows FROM "${name}"`).get().rows])))
 		const before = await tableCounts()
 		assert.equal(before.accounting_scenario_revisions, 4)
 
-		const response = await get('/ledger/scenarios')
-		assert.equal(response.status, 200)
-		// The page costs a few D1 statements and about one for each check, so Books with many checks stay within the limit of a request.
-		assert.ok(Number(response.headers.get('x-d1-statements')) <= 12, 'The scenarios page ran ' + response.headers.get('x-d1-statements') + ' D1 statements.')
-		assert.match(response.headers.get('content-type'), /^text\/html/)
-		// The document loads its prompt module from this origin.
-		assert.match(response.headers.get('content-security-policy'), /^default-src 'none'; script-src 'self'; style-src 'unsafe-inline';/)
-		const page = await response.text()
-		const promptScript = '<script type="module" src="/ledger/assets/scenario-prompts.js"></script>'
-		assert.deepEqual(page.match(/<script\b[^>]*>[^<]*<\/script>/gi), [promptScript])
-		assert.equal((await fetch(url + '/ledger/assets/scenario-prompts.js')).status, 200)
-		assert.match(page, new RegExp('data-prompt-subject="[^"]*' + id + '[^"]*"'))
-		for (const text of [
-			'Scenarios of Rulebook Studio', 'All amounts are in USD.', 'The Books are closed through 2026-02-28.', '2 of 2 scenarios pass',
-			scenario.title, scenario.rule, scenario.rationale, 'Dana Whitfield on 2026-03-02', 'Revision 3, saved by Agent of the owner'.replace('Revision ', ''),
-			rule.label, 'Other side in Guaranteed Payments', 'Software cost of January', '@media print',
-		]) assert.equal(page.includes(text), true, text)
-		// The scenarios are in the section of their first tag, and a scenario with no tag is last.
-		assert.deepEqual([...page.matchAll(/<h2>([^<]+)<\/h2>/g)].map((match) => match[1]), ['classification', 'No tag'])
-		// The bundled scenarios show only when the reader asks for them.
-		assert.equal(page.includes('<h2>Bundled scenarios</h2>'), false)
-		assert.equal(page.includes('Issue, collect, and reverse'), false)
-		const withBundled = await (await get('/ledger/scenarios?bundled=1')).text()
-		const version = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
-		for (const text of ['<h2>Bundled scenarios</h2>', '<code>npm test</code> checks them against a temporary database', 'version ' + version, 'Issue, collect, and reverse', scenario.title]) {
-			assert.equal(withBundled.includes(text), true, text)
+		// The page is the app, at the list and at one scenario.
+		for (const path of ['/ledger/scenarios', '/ledger/scenarios/' + id]) {
+			const page = await get(path)
+			assert.equal(page.status, 200, path)
+			assert.match(await page.text(), /<div id="root">/)
 		}
-		assert.deepEqual(withBundled.match(/<script\b[^>]*>[^<]*<\/script>/gi), [promptScript])
 
-		// The Markdown file has the same checks and results as the page.
+		// The list runs no check: the session and one statement, however many checks the scenarios have.
+		const list = await read('scenarios')
+		assert.equal(list.statements, 2)
+		assert.deepEqual(list.body.scenarios.map(({ id: listed, title, tags, revision, checkCount }) => [listed, title, tags, revision, checkCount]), [
+			['january-software', 'Software cost of January', [], 1, 1],
+			[id, scenario.title, ['classification', 'member'], 3, scenario.checks.length],
+		])
+		// Each row has the latest recorded run of a tool, a close, or an import.
+		const latest = list.body.scenarios.find((row) => row.id === id).lastRun
+		assert.deepEqual([latest.startedBy, latest.revision, latest.passed, latest.failedChecks, latest.ranBy], ['mcp', 3, true, 0, 'Outside accountant'])
+
+		// One scenario: its rule, its checks with the results of its latest run, its revisions, and its runs.
+		const { body: one, statements: oneStatements } = await read('scenarios/' + id)
+		assert.ok(oneStatements <= 8, 'The details ran ' + oneStatements + ' D1 statements.')
+		assert.deepEqual([one.rule, one.rationale, one.confirmedBy, one.confirmedOn, one.revision, one.updatedBy], [scenario.rule, scenario.rationale, 'Dana Whitfield', '2026-03-02', 3, 'Agent of the owner'])
+		assert.deepEqual([one.resultsOf.startedBy, one.resultsOf.revision, one.resultsOf.passed], ['mcp', 3, true])
+		assert.deepEqual(one.checks.map(({ label, passed }) => [label, passed]), [
+			[rule.label, true], ['Guaranteed payments of January', true], ['Checking agrees with the January statement', true],
+		])
+		assert.deepEqual(one.checks[0].expected, ['Other side in Guaranteed Payments', 'At least 2 rows'])
+		assert.deepEqual(one.checks[0].actual, ['4 rows', '0 outside the rule'])
+		assert.deepEqual(one.revisions.map(({ revision, changed }) => [revision, changed]), [[3, ['checks']], [2, ['confirmed on', 'checks']], [1, null]])
+		assert.deepEqual([...new Set(one.runs.map(({ startedBy }) => startedBy))].sort(), ['close', 'import', 'mcp'])
+		assert.equal((await read('scenarios/no-such-scenario', 404)).body.error, 'The Books have no scenario no-such-scenario.')
+
+		// No read of the list or of a scenario wrote a row.
+		assert.deepEqual(await tableCounts(), before)
+
+		// A check runs only when the reader asks. It checks each scenario against the Journal now and
+		// records each run with the grant of the person, so the list shows it after a reload.
+		assert.equal((await fetch(url + '/ledger/api/scenario-checks', { headers: { Cookie: cookie } })).status, 404)
+		assert.equal((await postJson(url, '/ledger/api/scenario-checks', {}, { cookie, origin: 'https://example.com' })).status, 403)
+		const checked = await check('')
+		// It costs a few D1 statements and about one for each check, so Books with many checks stay within the limit of a request.
+		assert.ok(checked.statements <= 14, 'The check ran ' + checked.statements + ' D1 statements.')
+		assert.deepEqual(checked.body.scenarios.map(({ id: ran, revision, passed, failedChecks }) => [ran, revision, passed, failedChecks]), [['january-software', 1, true, 0], [id, 3, true, 0]])
+		assert.deepEqual(checked.body.scenarios[1].checks, one.checks)
+		assert.deepEqual((await check('/' + id)).body.scenarios.map(({ id: ran }) => ran), [id])
+		assert.equal((await check('/no-such-scenario', 404)).body.error, 'The Books have no scenario no-such-scenario.')
+		assert.equal((await tableCounts()).accounting_scenario_runs, before.accounting_scenario_runs + 3)
+		const recheck = await read('scenarios')
+		assert.deepEqual(recheck.body.scenarios.map(({ lastRun }) => [lastRun.startedBy, lastRun.ranBy, lastRun.passed]), [['browser', 'Outside accountant', true], ['browser', 'Outside accountant', true]])
+		const rechecked = (await read('scenarios/' + id)).body
+		assert.deepEqual([rechecked.resultsOf.startedBy, rechecked.runs[0].startedBy, rechecked.checks], ['browser', 'browser', one.checks])
+		const counted = await tableCounts()
+
+		// The Markdown file has the same checks and results as the page, and writes nothing.
 		const file = await get('/ledger/scenarios.md')
 		assert.match(file.headers.get('content-type'), /^text\/markdown/)
 		const markdown = await file.text()
 		assert.match(markdown, /^# Scenarios of Rulebook Studio\n/)
 		assert.match(markdown, /Checked against the Journal on \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\./)
 		assert.equal(markdown.includes('**2 of 2 scenarios pass.**'), true)
-		const unescape = (text) => text.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('&#39;', "'").replaceAll('&lt;', '<').replaceAll('&gt;', '>')
-		const checksOfPage = (html) => [...html.matchAll(/<tr>(<td.*?)<\/tr>/g)].map((match) =>
-			[...match[1].matchAll(/<td[^>]*>(.*?)<\/td>/g)].map((cell) => unescape(cell[1].replace(/<br><a .*?<\/a>/, '').replaceAll('<br>', '; ').replace(/<[^>]+>/g, ''))))
-		const checksOfFile = (text) => text.split('\n').filter((row) => /^\| (?!Check \||Bank date \||---)/.test(row))
+		const checksOfFile = (text) => text.split('\n').filter((row) => /^\| (?!Check \||Bank date \||---|Revision \||Run \|)/.test(row))
 			.map((row) => row.slice(2, -2).split(' | '))
-		assert.deepEqual(checksOfPage(page), checksOfFile(markdown))
-		assert.deepEqual(checksOfFile(markdown).map((cells) => [cells[0], cells[4]]), [
-			[rule.label, 'Pass'], ['Guaranteed payments of January', 'Pass'], ['Checking agrees with the January statement', 'Pass'],
-			['Expenses from 2026-01-01 through 2026-01-31', 'Pass'],
-		])
-		assert.deepEqual(checksOfFile(markdown)[0].slice(1, 4), ['Statement rule', 'Other side in Guaranteed Payments; At least 2 rows', '4 rows; 0 outside the rule'])
-		assert.deepEqual(checksOfFile(markdown)[2].slice(1, 4), ['Account balance', '2,950.00', '2,950.00'])
+		const checksOfPage = (checks) => checks.scenarios.flatMap(({ checks: rows }) => rows.map((row) =>
+			[row.label, row.kind, row.expected.join('; '), row.actual.join('; '), row.passed ? 'Pass' : 'Fail']))
+		// The file groups the scenarios by their first tag, and the check lists them by ID.
+		const sorted = (rows) => rows.map((row) => row.join('\t')).sort()
+		assert.deepEqual(sorted(checksOfFile(markdown)), sorted(checksOfPage(checked.body)))
 		assert.equal((await (await get('/ledger/scenarios.md?bundled=1')).text()).includes('### Issue, collect, and reverse'), true)
-
-		// One scenario shows its revisions and its recorded runs.
-		const one = await (await get('/ledger/scenarios?scenario=' + id)).text()
-		assert.equal(one.includes('Software cost of January'), false)
-		for (const text of ['1 of 1 scenario passes', '<h2>Revisions</h2>', 'Changed the checks', 'Changed the confirmed on, checks', 'First revision', '<h2>Recorded runs</h2>', 'Period close', 'Statement import', 'Scenario tool', 'Outside accountant']) {
-			assert.equal(one.includes(text), true, text)
+		const oneFile = await (await get('/ledger/scenarios.md?scenario=' + id)).text()
+		for (const text of ['1 of 1 scenario passes', '## Revisions', 'Changed the confirmed on, checks', 'First revision', '## Recorded runs', 'Period close', 'Statement import', 'Outside accountant']) {
+			assert.equal(oneFile.includes(text), true, text)
 		}
-		const missing = await get('/ledger/scenarios?scenario=no-such-scenario')
-		assert.equal(missing.status, 404)
-		const missingPage = await missing.text()
-		assert.match(missingPage, /data-empty-title="Scenario not found"/)
-		assert.match(missingPage, /<p>The Books have no scenario no-such-scenario\.<\/p>/)
+		assert.equal((await get('/ledger/scenarios.md?scenario=no-such-scenario')).status, 404)
 		// A request with another method is refused.
-		assert.equal((await fetch(url + '/ledger/scenarios', { method: 'POST', headers: { Cookie: cookie, Origin: url } })).status, 405)
+		assert.equal((await fetch(url + '/ledger/scenarios.md', { method: 'POST', headers: { Cookie: cookie, Origin: url } })).status, 405)
+		assert.deepEqual(await tableCounts(), counted)
 
-		// A failed rule lists its rows on the page and in the file. The page reads the Books at each request.
+		// A failed rule lists its rows. The list still shows the latest recorded run, and a check shows the failure.
 		const march = await agent.call('import_bank_csv', {
 			...statement([['2026-03-05', 'Transfer to CHK 3495 <March>', '-250.00']]), mode: 'post',
 			rows: [{ rowNumber: 2, offsetAccountId: 'software', acceptScenarioMismatch: [id] }],
 		})
 		assert.deepEqual(march.rows.map(({ status }) => status), ['posted'])
-		const counted = await tableCounts()
-		const failing = await (await get('/ledger/scenarios')).text()
-		for (const text of ['1 of 2 scenarios pass', 'Rows outside the rule', 'Transfer to CHK 3495 &lt;March&gt;', '-250.00', 'Software 250.00', `href="/ledger?entry=${march.rows[0].journalEntryId}&amp;period=all"`]) {
-			assert.equal(failing.includes(text), true, text)
-		}
-		assert.equal(failing.includes('<March>'), false)
+		const imported = await tableCounts()
+		const afterImport = (await read('scenarios')).body.scenarios.find((row) => row.id === id).lastRun
+		assert.deepEqual([afterImport.startedBy, afterImport.passed, afterImport.failedChecks], ['import', false, 1])
+		const failing = (await check('/' + id)).body.scenarios[0]
+		assert.deepEqual([failing.passed, failing.failedChecks], [false, 1])
+		assert.deepEqual(failing.checks[0].violations, {
+			count: 1,
+			rows: [{ entryId: march.rows[0].journalEntryId, sequence: failing.checks[0].violations.rows[0].sequence, bankDate: '2026-03-05', description: 'Transfer to CHK 3495 <March>', amount: '-250.00', otherSide: 'Software 250.00' }],
+		})
 		const failingFile = await (await get('/ledger/scenarios.md')).text()
-		assert.deepEqual(checksOfPage(failing), checksOfFile(failingFile))
 		assert.equal(failingFile.includes('| 2026-03-05 | Transfer to CHK 3495 <March> | -250.00 |'), true)
 
-		// No GET of the page wrote a row in any table.
-		assert.deepEqual(await tableCounts(), counted)
+		// The check recorded its run, and the reads and the Markdown file wrote nothing.
+		assert.deepEqual(await tableCounts(), { ...imported, accounting_scenario_runs: imported.accounting_scenario_runs + 1 })
+		const failedRun = (await read('scenarios')).body.scenarios.find((row) => row.id === id).lastRun
+		assert.deepEqual([failedRun.startedBy, failedRun.passed, failedRun.failedChecks], ['browser', false, 1])
 		// The post of March added its entry, its statement row, the run of the rule, and the document of its CSV.
 		const posted = { journal_entries: 0, journal_lines: 0, bank_import_rows: 0, accounting_scenario_runs: 0, documents: 0, document_links: 0 }
-		assert.deepEqual({ ...counted, ...posted }, { ...before, ...posted })
+		assert.deepEqual({ ...imported, ...posted }, { ...before, ...posted })
 	})
 
 	await t.test('The database keeps each revision and each run of a scenario without the Worker', async () => {
