@@ -12,6 +12,7 @@ import {
 	dayIn,
 	getBalanceSheet,
 	getBooksConfig,
+	getLedgerBalances,
 	getProfitAndLoss,
 	getTrialBalance,
 	LedgerError,
@@ -416,9 +417,14 @@ async function writeTrialBalance(file: FileWriter, report: TrialBalance, scale: 
 	for (const account of report.accounts) {
 		text_ += row(['account', text(account.accountId), text(account.accountName), account.classification, cell(account.debit), cell(account.credit)])
 	}
+	// The profit of the fiscal years before the one of the cutoff. It is not an account of the chart.
+	text_ += row([
+		'retained_earnings', '', `Retained earnings (before ${report.fiscalYearStart})`, 'equity',
+		cell(report.retainedEarnings.debit), cell(report.retainedEarnings.credit),
+	])
 	text_ += row(['total', '', 'Total', '', money(report.totalDebit), money(report.totalCredit)])
 	await file.write(text_)
-	return { rows: report.accounts.length + 1 }
+	return { rows: report.accounts.length + 2 }
 }
 
 /** Revenue shows a credit as positive and expenses a debit, so each section adds up to its total. */
@@ -737,7 +743,10 @@ export async function exportCsv(db: D1Database, input: z.infer<typeof exportCsvS
 	let write: (file: FileWriter) => Promise<{ rows: number }>
 	if (report === 'trial-balance') {
 		const trial = await getTrialBalance(db, { asOf: asOf() })
-		summary = { asOf: trial.asOf, totalDebit: trial.totalDebit, totalCredit: trial.totalCredit }
+		summary = {
+			asOf: trial.asOf, fiscalYearStart: trial.fiscalYearStart, retainedEarnings: trial.retainedEarnings,
+			totalDebit: trial.totalDebit, totalCredit: trial.totalCredit,
+		}
 		write = (file) => writeTrialBalance(file, trial, scale)
 	} else if (report === 'profit-and-loss') {
 		const profit = await getProfitAndLoss(db, { ...range(), basis })
@@ -797,10 +806,12 @@ export async function yearEndPackage(
 	// The basis the owner files on. The cash basis adds its P&L and Balance Sheet, and the other files stay accrual.
 	const basis: Basis = input.basis ?? books.reportBasis ?? 'accrual'
 	const { through, value: reports } = await stable(db, async () => {
-		const [config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet] = await Promise.all([
+		const [config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet] = await Promise.all([
 			getBooksConfig(db),
 			getTrialBalance(db, { asOf: to }),
-			getTrialBalance(db, { asOf: dayBefore(from) }),
+			// The general ledger keeps each account from the first entry, so its checks read the ledger balances.
+			getLedgerBalances(db, { asOf: to }),
+			getLedgerBalances(db, { asOf: dayBefore(from) }),
 			getProfitAndLoss(db, { from, to }),
 			getBalanceSheet(db, { asOf: to }),
 			getReceivablesAging(db, { asOf: to }),
@@ -812,12 +823,12 @@ export async function yearEndPackage(
 		const close = closedThrough && closedThrough >= to
 			? await getCloseStatus(db, {})
 			: await getCloseStatus(db, { periodEnd: to })
-		return { config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close }
+		return { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close }
 	})
 	const count = await lineCount(db, from, to, through)
 	checkSize(count.lines, `Fiscal year ${input.fiscalYear}`)
 	const paid = await contactsPaid(db, { from, to, through, threshold: BigInt(input.threshold) })
-	const { config, trial, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close } = reports
+	const { config, trial, closing, opening, profit, sheet, receivables, payables, cashProfit, cashSheet, close } = reports
 	const today = dayIn(books.timeZone)
 	const yearClosed = Boolean(config.closedThrough && config.closedThrough >= to)
 	const folder = `year-end-${input.fiscalYear}/`
@@ -831,7 +842,7 @@ export async function yearEndPackage(
 		files.push({ name, description, rows, bytes })
 	}
 
-	await add('trial-balance.csv', `Trial balance at the end of ${to}.`, (file) => writeTrialBalance(file, trial, scale))
+	await add('trial-balance.csv', `Trial balance at the end of ${to}: Revenue and Expense accounts for the fiscal year, and the profit of earlier years as retained earnings.`, (file) => writeTrialBalance(file, trial, scale))
 	await add('profit-and-loss.csv', `Profit and loss from ${from} to ${to}.`, (file) => writeProfitAndLoss(file, profit, scale))
 	await add('balance-sheet.csv', `Balance Sheet at the end of ${to}.`, (file) => writeBalanceSheet(file, sheet, scale))
 	if (cashProfit && cashSheet) {
@@ -872,15 +883,28 @@ export async function yearEndPackage(
 	// The package checks its own files against the reports it holds.
 	const signedOf = (account: { debit: string; credit: string }) => BigInt(account.debit) - BigInt(account.credit)
 	const mismatch = (pairs: [string, bigint, bigint][]) => pairs.filter(([, left, right]) => left !== right).map(([id]) => id)
-	const closingDiffers = mismatch(trial.accounts.map((account) => [account.accountId, ledger.closing.get(account.accountId) ?? 0n, signedOf(account)]))
+	const closingDiffers = mismatch(closing.accounts.map((account) => [account.accountId, ledger.closing.get(account.accountId) ?? 0n, signedOf(account)]))
 	const openingDiffers = mismatch(opening.accounts.map((account) => [account.accountId, ledger.opening.get(account.accountId) ?? 0n, signedOf(account)]))
 	const activityDiffers = mismatch(profit.accounts.map((account) => [account.accountId, ledger.activity.get(account.accountId) ?? 0n, BigInt(account.signedAmount)]))
+	// The trial balance holds the P&L of the fiscal year and the retained earnings of the Balance Sheet.
+	const trialDiffers = mismatch([
+		...profit.accounts.map((account): [string, bigint, bigint] => {
+			const row = trial.accounts.find(({ accountId }) => accountId === account.accountId)
+			return [account.accountId, row ? signedOf(row) : 0n, BigInt(account.signedAmount)]
+		}),
+		['retained earnings', -signedOf(trial.retainedEarnings), BigInt(sheet.retainedEarnings)],
+	])
 	const checks: Check[] = [
 		{ check: 'trial_balance_balances', passed: trial.totalDebit === trial.totalCredit, detail: `Debits ${trial.totalDebit}, credits ${trial.totalCredit}.` },
 		{
 			check: 'balance_sheet_balances',
 			passed: BigInt(sheet.assets) === BigInt(sheet.liabilities) + BigInt(sheet.equity),
 			detail: `Assets ${sheet.assets}, liabilities ${sheet.liabilities}, equity ${sheet.equity}.`,
+		},
+		{
+			check: 'trial_balance_matches_reports',
+			passed: !trialDiffers.length,
+			detail: trialDiffers.length ? 'Rows that differ: ' + trialDiffers.join(', ') : 'Each Revenue and Expense row equals the P&L of the fiscal year, and retained earnings equals the Balance Sheet.',
 		},
 		{
 			check: 'profit_and_loss_matches_balance_sheet',
@@ -902,12 +926,12 @@ export async function yearEndPackage(
 		{
 			check: 'general_ledger_opens_at_trial_balance',
 			passed: !openingDiffers.length,
-			detail: openingDiffers.length ? 'Accounts that differ: ' + openingDiffers.join(', ') : `Each opening balance equals the trial balance at the end of ${dayBefore(from)}.`,
+			detail: openingDiffers.length ? 'Accounts that differ: ' + openingDiffers.join(', ') : `Each opening balance equals the balance of the account at the end of ${dayBefore(from)}.`,
 		},
 		{
 			check: 'general_ledger_closes_at_trial_balance',
 			passed: !closingDiffers.length,
-			detail: closingDiffers.length ? 'Accounts that differ: ' + closingDiffers.join(', ') : `Each closing balance equals the trial balance at the end of ${to}.`,
+			detail: closingDiffers.length ? 'Accounts that differ: ' + closingDiffers.join(', ') : `Each closing balance equals the balance of the account at the end of ${to}.`,
 		},
 		{
 			check: 'general_ledger_matches_profit_and_loss',
@@ -943,7 +967,7 @@ export async function yearEndPackage(
 			rule: 'Credits to Asset accounts on entries that name the Contact, at or above the threshold. Card payments, Invoice and Bill postings, and receivable accounts are left out.',
 		},
 		totals: {
-			trialBalance: { debit: trial.totalDebit, credit: trial.totalCredit },
+			trialBalance: { debit: trial.totalDebit, credit: trial.totalCredit, retainedEarnings: sheet.retainedEarnings },
 			profitAndLoss: { revenue: profit.revenue, expenses: profit.expenses, netProfit: profit.netProfit },
 			balanceSheet: {
 				assets: sheet.assets, liabilities: sheet.liabilities, equity: sheet.equity,
@@ -1003,7 +1027,7 @@ function readme(manifest: {
 		status,
 		failed.length
 			? 'CHECKS FAILED: ' + failed.map(({ check, detail }) => `${check} (${detail})`).join('; ')
-			: `Each of the ${manifest.checks.length} checks in manifest.json passed: the general ledger opens and closes at the trial balance, and its lines of the year add up to the P&L.`,
+			: `Each of the ${manifest.checks.length} checks in manifest.json passed: the trial balance holds the P&L of the year and the retained earnings of the Balance Sheet, the general ledger opens and closes at the balance of each account, and its lines of the year add up to the P&L.`,
 		'',
 		'Files',
 		...[...files, { name: 'manifest.json', description: 'The files, the totals, and the checks, in JSON.' }]
@@ -1011,6 +1035,7 @@ function readme(manifest: {
 		'',
 		'Notes',
 		'- CSV amounts are plain decimals. Debit and credit columns hold positive amounts.',
+		'- trial-balance.csv holds each Revenue and Expense account for the fiscal year only. The profit of earlier years is the retained_earnings row. general-ledger.csv keeps each account from the first entry.',
 		'- In the P&L, revenue shows credits as positive and expenses show debits as positive. In the Balance Sheet, assets show debits as positive and liabilities and equity show credits as positive.',
 		`- contacts-paid.csv lists ${manifest.contactsPaid.contacts} Contacts paid ${money(manifest.contactsPaid.threshold)} or more. A payment is a credit to an Asset account on an entry that names the Contact. Card payments are left out, as they are reported on Form 1099-K. Review each Contact before you file.`,
 		manifest.contactsPaid.taxIds === 'included'

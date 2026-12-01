@@ -1273,22 +1273,58 @@ export async function getBalanceSheet(
 
 export const trialBalanceSchema = z.object({ asOf: z.iso.date() });
 
-/** Each account with its balance through `asOf` in the debit or the credit column. The two totals are equal. */
-export async function getTrialBalance(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
+type BalanceRow = { accountId: string; accountName: string; classification: z.infer<typeof classification>; debit: string; credit: string };
+
+/** A signed amount in the debit or the credit column. */
+const columns = (signed: bigint) => ({
+  debit: signed > 0n ? signed.toString() : "0",
+  credit: signed < 0n ? (-signed).toString() : "0",
+});
+
+/**
+ * Each account with its balance from the first entry through `asOf` in the
+ * debit or the credit column. A Revenue or Expense account holds every year.
+ * The general ledger and the checks of the exports read it. A reader gets
+ * the trial balance, which holds one fiscal year.
+ */
+export async function getLedgerBalances(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
   const { currency, accounts } = await reportTotals(db, null, asOf, false);
-  let totalDebit = 0n;
-  let totalCredit = 0n;
-  const rows = accounts.map(({ accountId, accountName, classification, signedAmount }) => {
-    const signed = BigInt(signedAmount);
+  const rows: BalanceRow[] = accounts.map(({ accountId, accountName, classification, signedAmount }) =>
+    ({ accountId, accountName, classification, ...columns(BigInt(signedAmount)) }));
+  return { currency, asOf, accounts: rows };
+}
+
+/**
+ * The trial balance at the end of `asOf`. An Asset, Liability, or Equity
+ * account has its balance from the first entry. A Revenue or Expense account
+ * has its balance of the fiscal year of `asOf`, and the profit of the earlier
+ * fiscal years is `retainedEarnings`, so the trial balance is the one of
+ * Books that post a closing entry at each year end. The two totals are equal.
+ * See docs/decisions/trial-balance.md.
+ */
+export async function getTrialBalance(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
+  const books = await currentBooks(db);
+  const yearStart = fiscalYearStart(asOf, books?.fiscalYearStartMonth ?? 1);
+  const [all, year] = await rangeTotals(db, [
+    { from: null, to: asOf, profitOnly: false },
+    { from: yearStart, to: asOf, profitOnly: true },
+  ]);
+  const ofYear = new Map(year.accounts.map(({ accountId, signedAmount }) => [accountId, BigInt(signedAmount)]));
+  // Signed amounts are debit positive, so a profit of the earlier years is a credit.
+  const retained = all.totals.revenue + all.totals.expense - year.totals.revenue - year.totals.expense;
+  let totalDebit = retained > 0n ? retained : 0n;
+  let totalCredit = retained < 0n ? -retained : 0n;
+  const rows: BalanceRow[] = all.accounts.map(({ accountId, accountName, classification, signedAmount }) => {
+    const signed = isProfit(classification) ? ofYear.get(accountId) ?? 0n : BigInt(signedAmount);
     if (signed > 0n) totalDebit += signed;
     else totalCredit -= signed;
-    return {
-      accountId, accountName, classification,
-      debit: signed > 0n ? signed.toString() : "0",
-      credit: signed < 0n ? (-signed).toString() : "0",
-    };
+    return { accountId, accountName, classification, ...columns(signed) };
   });
-  return { currency, asOf, accounts: rows, totalDebit: totalDebit.toString(), totalCredit: totalCredit.toString() };
+  return {
+    currency: all.currency, asOf, fiscalYearStart: yearStart, accounts: rows,
+    retainedEarnings: columns(retained),
+    totalDebit: totalDebit.toString(), totalCredit: totalCredit.toString(),
+  };
 }
 
 export const accountLedgerSchema = z.object({

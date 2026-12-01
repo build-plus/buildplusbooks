@@ -175,10 +175,11 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		table(['Report', 'As of', 'Current', '1 to 30 days', '31 to 60 days', '61 to 90 days', 'Over 90 days', 'Total'],
 			settlement.aging.map((report, index) => agingRow(index ? 'After the due date' : 'Before the due date')(report))),
 		'## Trial balance and account ledger',
-		'The trial balance at ' + statements.trial.asOf + ' lists each account with a balance. The debit total equals the credit total.',
+		'The trial balance at ' + statements.trial.asOf + ' lists each account with a balance. Revenue and Expense accounts show the fiscal year from ' + statements.trial.fiscalYearStart + ', and the profit of the earlier years is retained earnings. The debit total equals the credit total.',
 		table(['Ledger Account', 'Class', 'Debit', 'Credit'], [
 			...statements.trial.accounts.filter(({ debit, credit }) => debit !== '0' || credit !== '0')
 				.map(({ accountName, classification, debit, credit }) => [accountName, classification, side(debit), side(credit)]),
+			['Retained earnings', 'equity', side(statements.trial.retainedEarnings.debit), side(statements.trial.retainedEarnings.credit)],
 			['**Total**', '', '**' + dollars(statements.trial.totalDebit) + '**', '**' + dollars(statements.trial.totalCredit) + '**'],
 		]),
 		'The account ledger of ' + statements.ledger.account.name + ' from ' + statements.ledger.from + ' through ' + statements.ledger.to + ' starts at ' + dollars(statements.ledger.openingBalance) + ' and shows the balance after each line.',

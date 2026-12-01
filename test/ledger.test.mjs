@@ -787,8 +787,10 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		assert.deepEqual(
 			trial.accounts.filter(({ debit, credit }) => debit !== '0' || credit !== '0').map(({ accountId, debit, credit }) => [accountId, debit, credit]).sort(),
 			[['bad-debt', '5500', '0'], ['capital', '0', '10000'], ['cash', '65100', '0'], ['payables', '0', '1500'],
-				['sales', '0', '67000'], ['sales-tax', '0', '800'], ['supplies', '8700', '0']],
+				['sales', '0', '65000'], ['sales-tax', '0', '800'], ['supplies', '8700', '0']],
 		)
+		// Revenue and Expense rows hold the fiscal year. The profit of the year before is retained earnings.
+		assert.deepEqual([trial.fiscalYearStart, trial.retainedEarnings], ['2026-01-01', { debit: '0', credit: '2000' }])
 		const sheet = await viewer.call('get_balance_sheet', { asOf: '2026-02-28' })
 		assert.deepEqual([sheet.assets, sheet.liabilities, sheet.retainedEarnings, sheet.currentYearEarnings, sheet.equity],
 			['65100', '2300', '2000', '50800', '62800'])
@@ -804,9 +806,11 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const ledger = await viewer.call('get_account_ledger', range)
 		assert.equal(ledger.closingBalance, '0')
 		// Each closing balance of an account ledger is the balance of the trial balance.
-		for (const { accountId, debit, credit } of trial.accounts) {
-			const { closingBalance } = await viewer.call('get_account_ledger', { accountId, to: '2026-02-28', limit: 500 })
-			assert.equal(BigInt(closingBalance), BigInt(debit) - BigInt(credit), accountId)
+		// A Revenue or Expense account has the lines of the fiscal year.
+		for (const { accountId, classification, debit, credit } of trial.accounts) {
+			const from = ['revenue', 'expense'].includes(classification) ? trial.fiscalYearStart : undefined
+			const { openingBalance, closingBalance } = await viewer.call('get_account_ledger', { accountId, from, to: '2026-02-28', limit: 500 })
+			assert.equal(BigInt(closingBalance) - (from ? BigInt(openingBalance) : 0n), BigInt(debit) - BigInt(credit), accountId)
 		}
 		statements = { trial, ledger }
 	})

@@ -534,7 +534,11 @@ The close record keeps the result of each check, the Balance Sheet totals at
 the period end, and the profit of the period. `reopen_period` reopens the
 latest close and needs a reason. The record stays, and the next close writes a
 new one. The Balance Sheet reports cumulative profit in Equity, so a close
-posts no closing entry. See the [period close decision](./decisions/period-close.md).
+posts no closing entry. The trial balance shows each Revenue and Expense
+account for the fiscal year of its date and the profit of the earlier years as
+`retainedEarnings`, as Books with a closing entry do. See the
+[period close decision](./decisions/period-close.md) and the
+[trial balance decision](./decisions/trial-balance.md).
 
 ## Export the Books
 
@@ -553,7 +557,7 @@ basis.
 | --- | --- | --- |
 | `journal` | `from`, `to` | One row for each Journal Line: entry number and ID, posting and event date, memo, Contact, line number, account, debit, credit, a `coding_<dimension>` column for each dimension, source, and the grant that posted it |
 | `general-ledger` | `from`, `to` | For each account: an `opening` row with the balance before `from`, a `line` row for each line with the balance after it, and a `closing` row with the debits, credits, and balance at `to`. Balances are debit positive |
-| `trial-balance` | `asOf` | Each account in the debit or credit column, and the totals |
+| `trial-balance` | `asOf` | Each account in the debit or credit column, a `retained_earnings` row, and the totals. Revenue and Expense accounts hold the fiscal year of `asOf`, and the `retained_earnings` row holds the profit of the earlier fiscal years |
 | `profit-and-loss` | `from`, `to` | Each Revenue and Expense account, the totals, and the net profit. Revenue shows credits as positive and expenses show debits as positive, so each section adds up to its total |
 | `balance-sheet` | `asOf` | Assets, liabilities, and equity with retained earnings and the earnings of the fiscal year. Assets show debits as positive, liabilities and equity show credits as positive |
 | `receivables-aging`, `payables-aging` | `asOf`, today by default | Each open Invoice or Bill with its balance in the column of its bucket, the totals, the unapplied credit of each customer, the control account balance, and the part that no document explains |
@@ -576,7 +580,7 @@ July, `2026` is 2025-07-01 to 2026-06-30. The zip holds one folder,
 | --- | --- |
 | `trial-balance.csv`, `profit-and-loss.csv`, `balance-sheet.csv` | The reports of the year and at its last day, on the accrual basis |
 | `cash-basis-profit-and-loss.csv`, `cash-basis-balance-sheet.csv` | On the cash basis only: the P&L and the Balance Sheet on the cash basis |
-| `general-ledger.csv` | Each account through the year, as in the CSV export |
+| `general-ledger.csv` | Each account through the year, as in the CSV export. It keeps each account from the first entry, so a Revenue account opens with the revenue of the earlier years |
 | `receivables-aging.csv`, `payables-aging.csv` | The open documents at the last day |
 | `contacts-paid.csv` | Each Contact paid `threshold` or more in the year, for 1099 review |
 | `close-status.json` | The closed-through date and each close record. For a year that is not closed, the checks that a close would run |
@@ -607,9 +611,10 @@ file has no tax ID column, not even the last four characters. Keep a package
 with tax IDs as private as a tax return.
 
 The package checks its own files: the trial balance and the Balance Sheet
-balance, the net profit of the P&L is the current year earnings of the Balance
-Sheet, the general ledger opens and closes at the trial balances, its lines of
-the year add up to the P&L, and each entry balances. On the cash basis it
+balance, the trial balance holds the P&L of the year and the retained earnings
+of the Balance Sheet, the net profit of the P&L is the current year earnings
+of the Balance Sheet, the general ledger opens and closes at the balance of
+each account, its lines of the year add up to the P&L, and each entry balances. On the cash basis it
 checks the cash-basis Balance Sheet and P&L the same way. `manifest.json` lists
 each check and its result. The tool returns the same manifest without the
 download. Close the year before you send the package. A package of a year

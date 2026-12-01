@@ -412,7 +412,7 @@ Entry 23. 2026-02-28. Write-off of Invoice INV-05. Contact New Customer Name. Po
 
 ## Trial balance and account ledger
 
-The trial balance at 2026-02-28 lists each account with a balance. The debit total equals the credit total.
+The trial balance at 2026-02-28 lists each account with a balance. Revenue and Expense accounts show the fiscal year from 2026-01-01, and the profit of the earlier years is retained earnings. The debit total equals the credit total.
 
 | Ledger Account | Class | Debit | Credit |
 | --- | --- | --- | --- |
@@ -420,9 +420,10 @@ The trial balance at 2026-02-28 lists each account with a balance. The debit tot
 | Checking | asset | 651.00 |  |
 | Contributed Capital | equity |  | 100.00 |
 | Office Expense | expense | 87.00 |  |
-| Service Revenue | revenue |  | 670.00 |
+| Service Revenue | revenue |  | 650.00 |
 | Supplier Balances | liability |  | 15.00 |
 | Tax Payable | liability |  | 8.00 |
+| Retained earnings | equity |  | 20.00 |
 | **Total** |  | **793.00** | **793.00** |
 
 The account ledger of Customer Balances from 2026-02-09 through 2026-02-28 starts at 0.00 and shows the balance after each line.

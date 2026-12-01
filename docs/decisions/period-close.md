@@ -12,7 +12,10 @@ open period and keeps its original date as the event date.
 
 A close posts no closing entry. The Balance Sheet computes cumulative profit
 from the Revenue and Expense lines and reports it in Equity once. The
-Revenue and Expense accounts keep their history for each P&L range.
+Revenue and Expense accounts keep their history for each P&L range. The
+trial balance shows them for one fiscal year, with the profit of the earlier
+years as retained earnings.
+[Trial balance by fiscal year](./trial-balance.md)
 
 A period closes after it ends in the time zone of the Books. The Worker makes
 that comparison. The database trigger has no time zone data, so it refuses

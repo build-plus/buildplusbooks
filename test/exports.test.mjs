@@ -99,8 +99,33 @@ function checkTrialBalance(rows, report) {
 		assert.equal(minor(accounts[index].debit), BigInt(account.debit), account.accountId)
 		assert.equal(minor(accounts[index].credit), BigInt(account.credit), account.accountId)
 	}
+	const retained = rows.find(({ row_type }) => row_type === 'retained_earnings')
+	assert.deepEqual([minor(retained.debit), minor(retained.credit)],
+		[BigInt(report.retainedEarnings.debit), BigInt(report.retainedEarnings.credit)])
 	const total = rows.find(({ row_type }) => row_type === 'total')
 	assert.deepEqual([minor(total.debit), minor(total.credit)], [BigInt(report.totalDebit), BigInt(report.totalCredit)])
+	// The rows add up to the totals.
+	const listed = [...accounts, retained]
+	assert.equal(listed.reduce((sum, { debit }) => sum + minor(debit), 0n), minor(total.debit))
+	assert.equal(listed.reduce((sum, { credit }) => sum + minor(credit), 0n), minor(total.credit))
+}
+
+const isProfit = ({ classification }) => classification === 'revenue' || classification === 'expense'
+
+/**
+ * Compares the balance of each account from the first entry with the trial
+ * balance: an Asset, Liability, or Equity row is that balance, and the
+ * Revenue and Expense balances before the fiscal year add up to retained earnings.
+ */
+function checkLedgerBalances(balanceOf, openingOf, trial) {
+	let earlier = 0n
+	for (const account of trial.accounts) {
+		if (isProfit(account)) {
+			earlier += openingOf(account.accountId)
+			assert.equal(balanceOf(account.accountId) - openingOf(account.accountId), signedOf(account), account.accountId)
+		} else assert.equal(balanceOf(account.accountId), signedOf(account), account.accountId)
+	}
+	assert.equal(earlier, signedOf(trial.retainedEarnings), 'retained earnings')
 }
 
 function checkProfitAndLoss(rows, report) {
@@ -269,7 +294,11 @@ test('Each export matches the live reports, and the year-end package follows the
 	await t.test('The Journal CSV has one row for each line and adds up to the trial balance', async () => {
 		const { result, rows } = await csv({ report: 'journal', from: '2025-01-01', to: yearEnd })
 		const balances = journalBalances(rows)
-		for (const account of live.trial.accounts) assert.equal(balances.get(account.accountId) ?? 0n, signedOf(account), account.accountId)
+		const before = journalBalances(rows.filter(({ posting_date }) => posting_date < live.trial.fiscalYearStart))
+		// The year before has a profit, so the trial balance of 2026 has retained earnings.
+		assert.equal(live.trial.fiscalYearStart, '2026-01-01')
+		assert.ok(BigInt(live.trial.retainedEarnings.credit) > 0n)
+		checkLedgerBalances((id) => balances.get(id) ?? 0n, (id) => before.get(id) ?? 0n, live.trial)
 		const journal = await viewer.call('list_journal_entries', { limit: 100 })
 		assert.equal(new Set(rows.map(({ entry_number }) => entry_number)).size, journal.entries.length)
 		assert.equal(result.summary.entries, journal.entries.length)
@@ -293,8 +322,12 @@ test('Each export matches the live reports, and the year-end package follows the
 			const opening = rows.find((row) => row.row_type === 'opening' && row.account_id === account.accountId)
 			const closing = rows.find((row) => row.row_type === 'closing' && row.account_id === account.accountId)
 			const before = live.opening.accounts.find(({ accountId }) => accountId === account.accountId)
-			assert.equal(minor(opening.balance), signedOf(before), account.accountId)
-			assert.equal(minor(closing.balance), signedOf(account), account.accountId)
+			// The general ledger keeps each account from the first entry. The trial balance holds a Revenue or Expense account for one fiscal year.
+			if (isProfit(account)) assert.equal(minor(closing.balance) - minor(opening.balance), signedOf(account), account.accountId)
+			else {
+				assert.equal(minor(opening.balance), signedOf(before), account.accountId)
+				assert.equal(minor(closing.balance), signedOf(account), account.accountId)
+			}
 			const lines = rows.filter((row) => row.row_type === 'line' && row.account_id === account.accountId)
 			assert.equal(lines.at(-1)?.balance ?? opening.balance, closing.balance)
 		}
@@ -349,10 +382,8 @@ test('Each export matches the live reports, and the year-end package follows the
 		checkAging(parseCsv(file('receivables-aging.csv')), live.receivables, 'invoice')
 		checkAging(parseCsv(file('payables-aging.csv')), live.payables, 'bill')
 		const ledger = parseCsv(file('general-ledger.csv'))
-		for (const account of live.trial.accounts) {
-			const closing = ledger.find((row) => row.row_type === 'closing' && row.account_id === account.accountId)
-			assert.equal(minor(closing.balance), signedOf(account), account.accountId)
-		}
+		const ledgerBalance = (type) => (id) => minor(ledger.find((row) => row.row_type === type && row.account_id === id).balance)
+		checkLedgerBalances(ledgerBalance('closing'), ledgerBalance('opening'), live.trial)
 
 		const manifest = JSON.parse(file('manifest.json'))
 		assert.deepEqual(manifest.checks.filter(({ passed }) => !passed), [])
@@ -527,7 +558,7 @@ test('A ledger of 50,000 lines exports in one request', { timeout: 600_000 }, as
 	const journalSeconds = (performance.now() - started) / 1000
 	assert.equal(rows.length, entries * 4)
 	const balances = journalBalances(rows)
-	for (const account of trial.accounts) assert.equal(balances.get(account.accountId) ?? 0n, signedOf(account), account.accountId)
+	checkLedgerBalances((id) => balances.get(id) ?? 0n, () => 0n, trial)
 
 	const packageStarted = performance.now()
 	const response = await fetch(url + '/exports/year-end?fiscalYear=2026&threshold=100', { headers: { Authorization: 'Bearer ' + agentToken } })

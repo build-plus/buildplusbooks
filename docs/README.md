@@ -22,6 +22,7 @@ Books. Agents load the
 - [One Worker and D1 database per set of Books](./decisions/one-database-per-books.md)
 - [Separate marketing site](./decisions/separate-marketing-site.md)
 - [Period close](./decisions/period-close.md)
+- [Trial balance by fiscal year](./decisions/trial-balance.md)
 - [Bank reconciliation](./decisions/bank-reconciliation.md)
 - [Access and attribution](./decisions/access-and-attribution.md)
 - [Document balances from the Journal](./decisions/document-balances.md)
