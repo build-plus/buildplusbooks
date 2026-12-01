@@ -7,8 +7,8 @@ Books. Agents load the
 ## Current behavior
 
 - [Guide](./guide.md) gives the settings, roles, tools, Invoices and Bills,
-  bank CSV import, period close, exports and the year-end package, backups,
-  custom scenarios, and verification.
+  bank CSV import, period close, exports and the year-end package, stored
+  documents, backups, custom scenarios, and verification.
 - [Accounting scenarios](./accounting-scenarios.md) shows the Journal Entries,
   reports, period closes, access grants, Bills, Invoice settlements, a custom
   scenario with a statement rule, and database refusals from a test that runs
@@ -32,6 +32,7 @@ Books. Agents load the
 - [Cash-basis reports from the accrual Journal](./decisions/cash-basis-reports.md)
 - [Sections of the statements and the statement of cash flows](./decisions/financial-statements.md)
 - [Exports and the year-end package](./decisions/exports.md)
+- [Document storage in R2](./decisions/document-storage.md)
 
 Each decision records one accepted choice and its reasons. If the choice
 changes, write a new decision and mark the old one as superseded.

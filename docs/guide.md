@@ -184,8 +184,11 @@ copy.
   `get_receivables_aging({asOf})`, `get_payables_aging({asOf})`. The P&L
   also groups by a dimension or by Contact and compares periods. The
   Balance Sheet compares dates. See [Reports](#reports).
-- Exports: `export_csv`, `export_year_end_package`. See
-  [Export the Books](#export-the-books).
+- Exports: `export_csv`, `export_year_end_package`, `list_stored_exports`,
+  `get_stored_export`. See [Export the Books](#export-the-books).
+- Documents: `list_documents`, `get_document`, `create_upload`, `get_upload`,
+  `list_uploads`, `link_document`, `verify_documents`, `hold_document`,
+  `purge_document`. See [Documents](#documents).
 - Scenarios: `upsert_accounting_scenario`, `list_accounting_scenarios`, and
   `run_accounting_scenarios` for one scenario or all of them. See [Custom accounting scenarios](#custom-accounting-scenarios).
 - Bank: `import_bank_csv` previews, posts, matches, or corrects selected statement rows, and
@@ -391,6 +394,12 @@ file, the output lists `chunks`, each with its `fingerprint`, `firstRow`, and
 `lastRow`, in place of `fingerprint`. If rows that stay together do not fit in
 one part, the CLI stops. Download a shorter period. Without the CLI, send
 files within the limits.
+
+With [document storage](#documents), a post keeps the CSV text that it read
+as a document linked to the fingerprint of the file, and the result gives
+its ID in `document`. For a file that went in parts, the CLI also uploads the
+whole file once and links it to the fingerprint of each part. A preview
+stores nothing.
 
 ```json
 {
@@ -602,6 +611,13 @@ custom scenario pass it. `get_close_status({periodEnd})` runs the checks and wri
 failed check stops the close unless the request sets `acceptFailedChecks` and
 gives its reason in `note`. No close accepts a Journal that does not balance.
 
+With [document storage](#documents), the close also compares the stored
+files of the records of the period with the bucket (`documents_verified`).
+It is a review check, marked `review: true`: a missing or changed file is in
+`documentIds` of the check and in the close record, and it does not stop the
+close. `checksPass` covers the checks that stop a close, and
+`reviewChecksPass` the review checks.
+
 With `dualControl: true` in the Books settings, the close also checks that
 each manual entry of the period has a review (`manual_entries_reviewed`): an
 accountant or an owner who did not post the entry records it with
@@ -729,6 +745,31 @@ It checks that a zip is complete. `GET /exports/csv/<report>` and
 `Authorization: Bearer <token>`. A person uses **Exports** in the browser
 Ledger.
 
+### Stored exports
+
+With [document storage](#documents), an export is stored when the Books
+cannot change under it: its last date is on or before the closed-through
+date. The first download builds the export, streams it to its reader, and
+keeps it in the bucket as a document. Each later download of the same export
+reads the bucket and no Journal, so it gives the same bytes. An export of an
+open period streams live each time and is not stored.
+
+- A download while the export builds gets `202` with the rows written so
+  far, not a second build. The CLI waits and tries again.
+- `export_csv` and `export_year_end_package` return `download.stored`: the
+  status, and a signed `downloadUrl` once the export is stored.
+  `list_stored_exports` and `get_stored_export` show each stored export and
+  each build with `rowsWritten`.
+- A reopen does not delete. The stored export stays with its close, and a
+  download after the next close builds a new one. So the Books can show the
+  package that a preparer got in March and the one after a late correction.
+- The package with tax IDs is never stored: a stored copy would hold in
+  clear text what D1 keeps encrypted. An owner or an accountant gets a new
+  build each time. The package without tax IDs is stored.
+- The stored copy is the export as it was first built under its close. A
+  change that a closed period allows, such as a new name of an account or a
+  coding change with `postedCoding: any_period`, is not in it.
+
 ### Large ledgers
 
 An export streams: the Worker reads 5,000 lines at a time and writes them to
@@ -748,6 +789,128 @@ D1 queries per request, so only small exports finish there.
 [Workers limits](https://developers.cloudflare.com/workers/platform/limits/)
 [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
 
+## Documents
+
+The Books keep the files that the records came from and the files that went
+out: the statement CSV of each import, the PDF of a statement, a receipt, a
+source file such as the Bill of a supplier, and each export of a closed
+period. The bytes are in an R2 bucket in the Cloudflare account of the owner,
+at the key `sha256/<hash>`. D1 holds the record of each file: its hash and
+size, who stored it, what it supports, and how long to keep it. The bucket
+has no public address.
+[Document storage decision](./decisions/document-storage.md)
+
+`get_books_config` shows `documents.stored`. A Worker with no `DOCUMENTS`
+bucket stores no file: imports, reconciliations, and exports work as before,
+and each document tool says that storage is off. `npm run deploy:book` makes
+the bucket `ledger-<slug>-documents` and adds it to `.books/<slug>.json`. R2
+has a free tier, and Cloudflare may ask for a payment method to turn it on.
+When R2 is off for the account, the command says so and deploys with no
+bucket. Run it again after you turn R2 on.
+
+### What is stored
+
+| File | Stored by | Linked to |
+| --- | --- | --- |
+| The CSV text of an `import_bank_csv` post | The Worker, in the same call | The fingerprint of the file |
+| The `statementFile` of a `reconcile_account` that completes | The Worker | The reconciliation |
+| A whole statement CSV that the CLI sent in parts | `npm run import:bank` | The fingerprint of each part |
+| A statement PDF, a receipt, a source file | An upload | The record that the upload or `link_document` names, or nothing yet |
+| An export of a closed period | The Worker, at its first download | The stored export |
+
+The same file stored twice is one document. A preview of an import stores
+nothing. `get_journal_entry`, `get_invoice`, `get_bill`, `reconcile_account`,
+and `list_reconciliations` list the documents of their record in `documents`.
+A Journal Entry also lists the documents of its statement rows and of their
+statement files.
+
+### Upload a file
+
+A file does not pass through a tool call. `create_upload` (bookkeeper) takes
+the kind, the file name, the content type, the size, and the SHA-256 of the
+file, and optionally one record to link. It returns a URL of the Worker that
+takes that one file once in the next 15 minutes:
+
+```sh
+npm run upload -- receipt.jpg --kind receipt
+npm run upload -- receipt.pdf --kind receipt --link journal_entry:<entry ID>
+npm run upload -- march.pdf --kind statement_pdf --link statement_balance:12
+npm run upload -- bill.pdf --kind source --link bill:<Bill ID>
+```
+
+The CLI asks for the URL and sends the file. An agent without the checkout
+sends it with `curl -T <file> "<uploadUrl>"`. The Worker checks the
+signature, the size, the first bytes of the file against its content type,
+and the SHA-256, and then records the document as the grant that asked. A
+file is at most 25 MB. The kinds are `statement_csv` (CSV), `statement_pdf`
+(PDF), and `receipt` and `source` (JPEG, PNG, HEIC, WebP, or PDF).
+
+`get_upload` shows how far an upload has come: `waiting`, `receiving` with
+`bytesReceived`, `stored` with the document, `failed` with the reason, or
+`expired`. After `failed` or `expired`, ask for a new URL. `list_uploads`
+lists the uploads of the last day. Upload rows are not records of the Books,
+and the Worker removes them after 30 days.
+
+A receipt with no link waits. `list_documents` with `unlinked: true` is the
+inbox, and **Documents** in the browser Ledger shows it as **Receipts to
+match**. `link_document` links a document to a Journal Entry, an Invoice, a
+Bill, a statement row, a statement balance, a reconciliation, or the
+fingerprint of a statement file. A link is permanent, and a document can have
+many. The Books do not read the amount or the supplier from a receipt.
+
+### Read and download
+
+`list_documents` (viewer) filters by kind, by record, by the dates stored, or
+by `unlinked`. `get_document` (viewer) returns the record, the links, the
+holds, and a signed `downloadUrl` that lasts 5 minutes. Each call gives a new
+URL. The URL works with no token, so `curl` and a browser can open it, and it
+works for anyone who holds it until it expires. Do not write a download URL
+into a note or a record.
+
+A download is always an attachment with a length, and it answers a `Range`
+request, so a download that ended early goes on. The browser Ledger asks for
+a URL when a person chooses **Download**. A session of the view token gets no
+download: a statement shows account numbers, and a shared link should not.
+
+### Retention, hold, and purge
+
+Each document has `retainUntil`: the end of the fiscal year in which it was
+stored, plus `documentRetentionYears` of the Books settings, 7 by default. A
+change of the setting applies to the documents stored after it.
+
+- `hold_document` (owner) sets or lifts a legal hold, with a reason. Each
+  hold and lift is kept.
+- `purge_document` (owner) removes the bytes from the bucket and marks the
+  record, with a reason. The record and its hash stay, so the Books still
+  show that the file existed. A purge is refused before `retainUntil`, under
+  a hold, and for a document of a record in an open period. Use it for a
+  request to erase personal data that the law no longer requires.
+- The Worker deletes a document from the bucket in no other case.
+
+### Verify the bucket
+
+A person with the Cloudflare account can delete or replace an object. The
+Books cannot stop that, and they show it. `verify_documents` (accountant)
+compares each document with its object: the size, and the SHA-256 that R2
+checked when the Worker stored it. It lists a missing object, a changed one,
+a purged document whose object remains, and an object with no document. With
+`documentId` it also reads the bytes of one document and computes their hash.
+
+A close runs the same check for the documents of the records of its period,
+as the review check `documents_verified`. A review check is in the close
+record and does not stop the close.
+
+To make R2 itself refuse a delete or an overwrite, add a bucket lock for the
+prefix of the documents:
+
+```sh
+npx wrangler r2 bucket lock add ledger-my-books-documents documents sha256/ --retention-days 2557
+```
+
+A locked object also refuses `purge_document` until its age passes, so set
+the days to the retention of the Books or less.
+[R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/)
+
 ## Back up and restore
 
 The backup of the Books is a D1 export: one SQL file with the schema, the
@@ -756,6 +919,12 @@ triggers, and each row.
 ```sh
 npm run backup -- --book my-books
 ```
+
+Add `--documents` to also copy each stored file from the R2 bucket to
+`backups/my-books-documents/`, as one file for each document named by its
+SHA-256. The command skips the files that the folder has and checks each new
+file against its hash. A backup without the files is still a whole set of
+records, with the hashes of the files it lacks.
 
 The command writes `backups/my-books-<time>.sql`. Git ignores that directory.
 The file holds the accounting records, the contact details, and the hashes of
@@ -920,7 +1089,7 @@ are later work.
 
 Open `<worker-url>/ledger` and sign in with the view token or the token of a
 grant. The sidebar has the Ledger, the Invoices, the Payables, the Contacts,
-the Exports, the Settings, and a link to the
+the Documents, the Exports, the Settings, and a link to the
 [scenarios page](#the-scenarios-page), and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
 
@@ -958,7 +1127,19 @@ The next rows read as you scroll.
 choose, and the year-end package of a fiscal year. Enter the amount for the
 list of Contacts paid. Signed in with an accountant or owner grant, the
 package holds full tax IDs. With the view token or another role, it does not.
-See [Export the Books](#export-the-books).
+With document storage, the page also lists the stored exports, each with its
+download, and shows a bar while one builds. See
+[Export the Books](#export-the-books).
+
+**Documents** uploads receipts, statement PDFs, and source files, with a bar
+for each file. It takes several files at once, and a photo from the camera
+of a phone. The page lists the uploads of each person and agent that are on
+their way or failed, the files that wait for a link as **Receipts to match**,
+and each stored document. A bookkeeper, an accountant, or an owner, signed in
+with the token of their access, uploads and links. Each grant downloads. The
+view token sees the lists and downloads nothing. The details of a Journal
+Entry, an Invoice, and a Bill show their documents. See
+[Documents](#documents).
 
 **Settings** shows the settings of the Books. An accountant or an owner,
 signed in with the token of their access, changes the coding of posted
@@ -968,9 +1149,12 @@ with their grant. With the view token or another role, the page only shows
 the settings.
 
 The browser app is in `web/`. It reads JSON from `/ledger/api`, which needs a
-browser session, and downloads exports from `/ledger/api/exports`. Its one write is `POST /ledger/api/settings`, which takes
+browser session, and downloads exports from `/ledger/api/exports`. It writes a setting with `POST /ledger/api/settings`, which takes
 only `postedCoding`, a JSON body, an `Origin` of the Worker, and a session of
-a grant with the role accountant or owner. The page CSP allows scripts
+a grant with the role accountant or owner. The Documents page asks for an
+upload, a download URL, or a link with a POST under `/ledger/api/uploads`
+and `/ledger/api/documents`, with the same `Origin` and a session of a
+grant. The file of an upload goes to the signed URL, not to these routes. The page CSP allows scripts
 from the Worker only, and connections to the Worker and to the GitHub API for
 the version notice.
 
