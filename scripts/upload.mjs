@@ -38,6 +38,15 @@ export async function uploadDocument(client, { bytes, kind, fileName, contentTyp
 		if (!response.ok) throw new Error(body.error ?? 'The upload failed with status ' + response.status + '.')
 		document = body.document
 	}
-	for (const link of rest) document = await call(client, 'link_document', { documentId: document.id, link })
+	for (const link of rest) {
+		try {
+			document = await call(client, 'link_document', { documentId: document.id, link })
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error)
+			throw new Error(
+				`The file was already stored as document ${document.id}, but linking ${link.type}:${link.id} failed: ${detail} Retry the remaining link(s) with link_document using documentId ${document.id}.`,
+			)
+		}
+	}
 	return document
 }

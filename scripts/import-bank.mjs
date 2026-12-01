@@ -46,23 +46,39 @@ async function run() {
 		const results = []
 		// The custom scenarios with a statement rule for a posted row, each with its latest result.
 		const scenarioRuns = new Map()
-		for (const { part, rows: group } of calls) {
-			const response = await client.callTool({
-				name: 'import_bank_csv',
-				arguments: {
-					mode: group ? 'post' : 'preview',
-					csv: part.csv,
-					accountId: options.accountId,
-					mapping: options.mapping,
-					rows: group,
-				},
-			})
-			if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
-			const result = response.structuredContent?.result
-			currency = result.currency
-			fingerprint = result.fingerprint
-			for (const run of result.scenarioRuns ?? []) scenarioRuns.set(run.id, run)
-			results.push(...split ? result.rows.map((row) => ({ ...row, rowNumber: part.rowNumbers[row.rowNumber - 2] })) : result.rows)
+		for (let batchIndex = 0; batchIndex < calls.length; batchIndex++) {
+			const { part, rows: group } = calls[batchIndex]
+			try {
+				const response = await client.callTool({
+					name: 'import_bank_csv',
+					arguments: {
+						mode: group ? 'post' : 'preview',
+						csv: part.csv,
+						accountId: options.accountId,
+						mapping: options.mapping,
+						rows: group,
+					},
+				})
+				if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
+				const result = response.structuredContent?.result
+				currency = result.currency
+				fingerprint = result.fingerprint
+				for (const run of result.scenarioRuns ?? []) scenarioRuns.set(run.id, run)
+				results.push(...split ? result.rows.map((row) => ({ ...row, rowNumber: part.rowNumbers[row.rowNumber - 2] })) : result.rows)
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error)
+				if (!isPreview && results.length > 0) {
+					const committed = results.filter((row) => !['needs_review', 'already_posted'].includes(row.status))
+					const rowNums = committed.map((row) => row.rowNumber)
+					const previewNums = rowNums.length <= 20 ? rowNums.join(', ') : `${rowNums.slice(0, 20).join(', ')} (+${rowNums.length - 20} more)`
+					throw new Error(
+						`Batch ${batchIndex + 1} of ${calls.length} failed: ${detail}\n`
+						+ `Already committed before this failure: ${committed.length} row(s)${rowNums.length ? ` (CSV rows: ${previewNums})` : ''}.\n`
+						+ `Re-running this command is safe: committed rows are skipped as already_posted.`,
+					)
+				}
+				throw error
+			}
 		}
 		rows.unshift(...results)
 		const counts = Object.create(null)

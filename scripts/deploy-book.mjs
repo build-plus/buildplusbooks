@@ -224,8 +224,15 @@ function main() {
 	try {
 		const output = join(directory, 'wrangler.ndjson')
 		const secrets = secretPath ? ['--secrets-file', secretPath] : []
-		requireSuccess(runWrangler(['deploy', '--no-experimental-provision', ...configArgs, ...secrets],
-			{ ...env, WRANGLER_OUTPUT_FILE_PATH: output }), 'Deploying the Worker')
+		const deployed = runWrangler(['deploy', '--no-experimental-provision', ...configArgs, ...secrets],
+			{ ...env, WRANGLER_OUTPUT_FILE_PATH: output })
+		if (deployed.status !== 0) {
+			throw new Error(
+				`Deploying the Worker failed after remote D1 migrations for ${dbName} were already applied. `
+				+ `Re-run this deploy:book command to finish deploying the Worker (already-applied migrations will be skipped), `
+				+ `or inspect Cloudflare logs if the deploy error persists.`,
+			)
+		}
 		console.log(`Books configuration ${relative(root, path)}`)
 		console.log(config.r2_buckets ? `Documents bucket ${bucketName}` : 'No documents bucket: the Books store no file.')
 		showWorkerUrls(output, name)

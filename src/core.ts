@@ -423,6 +423,15 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
   const statements: D1PreparedStatement[] = [];
 
   if (config.accounts?.length) {
+    const existingAccounts = new Map(current.accounts.map((account) => [account.id, account]));
+    for (const account of config.accounts) {
+      const effectiveFrom = account.reconcileFrom !== undefined
+        ? account.reconcileFrom
+        : existingAccounts.get(account.id)?.reconcileFrom ?? null;
+      if (account.reconcileOpeningBalance !== undefined && !effectiveFrom) {
+        throw new LedgerError(`Give reconcileFrom with reconcileOpeningBalance on account ${account.id}.`, 400);
+      }
+    }
     statements.push(db.prepare(`
       INSERT INTO accounts (
         id, name, normal_balance, classification, description, reconcile, reconcile_from, reconcile_opening_balance,

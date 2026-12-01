@@ -849,3 +849,45 @@ test('A pre-issued upload URL refuses a file whose SHA-256 was purged before upl
 	assert.equal(state.status, 'failed')
 	assert.equal(state.documentId, null)
 })
+
+test('Purged stored exports report status purged and upload CLI reports stored document ID on secondary link failure', { timeout: 180_000 }, async (t) => {
+	const { url, storage, owner, post, database } = await books(t)
+	const entry = await post('2025-01-15', [line('cash', '10000'), line('sales', '-10000')], { memo: 'Jan sale' })
+	await owner.call('close_period', { periodEnd: '2025-01-31', acceptFailedChecks: true, note: 'Test close' })
+
+	// Trigger a stored CSV export for the closed period, then purge its backing document.
+	const initial = await owner.call('export_csv', { report: 'trial-balance', asOf: '2025-01-31' })
+	assert.equal(initial.download.stored.status, 'not_built')
+	const downloaded = await fetch(initial.download.url, { headers: { Authorization: 'Bearer ' + agentToken } })
+	assert.equal(downloaded.status, 200)
+	await downloaded.text()
+	const stored = await owner.call('export_csv', { report: 'trial-balance', asOf: '2025-01-31' })
+	assert.equal(stored.download.stored.status, 'stored')
+	const docId = stored.download.stored.documentId
+	await database((db) => {
+		db.prepare('DROP TRIGGER document_keep_update').run()
+		db.prepare("UPDATE documents SET retain_until = '2020-01-01' WHERE id = ?").run(docId)
+	})
+	await owner.call('purge_document', { documentId: docId, reason: 'Retention ended' })
+	const afterPurge = await owner.call('export_csv', { report: 'trial-balance', asOf: '2025-01-31' })
+	assert.equal(afterPurge.download.stored.status, 'purged')
+	assert.equal(afterPurge.download.stored.documentId, docId)
+	assert.equal(afterPurge.download.stored.retryAfterSeconds, undefined)
+	assert.match(afterPurge.download.stored.note, /purged/i)
+
+	// Secondary link failure in upload CLI reports the already-stored document ID and link_document guidance.
+	const { spawnSync } = await import('node:child_process')
+	const { writeFile } = await import('node:fs/promises')
+	const { join } = await import('node:path')
+	const receiptPath = join(storage, 'multi-link.jpg')
+	await writeFile(receiptPath, fileOf('image/jpeg', 2048, 13))
+	const cli = spawnSync(process.execPath, [
+		'scripts/upload-document.mjs', receiptPath, '--kind', 'receipt',
+		'--link', `journal_entry:${entry.id}`, '--link', 'bill:nonexistent-bill',
+	], {
+		encoding: 'utf8',
+		env: { ...process.env, LEDGER_URL: url, LEDGER_AGENT_TOKEN: agentToken },
+	})
+	assert.equal(cli.status, 1)
+	assert.match(cli.stderr, /already stored as document doc_.*link_document/)
+})

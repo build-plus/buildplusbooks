@@ -1049,8 +1049,11 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 		)
 	}
 	if (report.warnings.length && !input.acceptWarnings) {
+		const counts = new Map<string, number>()
+		for (const { code } of report.warnings) counts.set(code, (counts.get(code) ?? 0) + 1)
+		const summary = [...counts.entries()].map(([code, n]) => n > 1 ? `${code} (${n})` : code).join(', ')
 		throw new LedgerError(
-			`Review these warnings before the reconciliation completes: ${report.warnings.map(({ code }) => code).join(', ')}. Resolve them, or complete with acceptWarnings.`,
+			`Review these warnings before the reconciliation completes: ${summary}. Resolve them, or complete with acceptWarnings.`,
 			409,
 		)
 	}

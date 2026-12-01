@@ -1279,3 +1279,21 @@ test('D1 statement counts stay within Workers Free limits on 5-row bank import a
 	t.diagnostic(`5-row import_bank_csv post: ${importStatements} D1 statements; cash-basis export_year_end_package: ${exportStatements} D1 statements`)
 	assert.ok(exportStatements <= 45, `cash-basis export_year_end_package used ${exportStatements} D1 statements (expected <= 45)`)
 })
+
+test('configure_books rejects reconcileOpeningBalance without reconcileFrom and reconcile_account deduplicates repeated warning codes', async (t) => {
+	const { owner, post } = await books(t)
+	await owner.refused('configure_books', {
+		accounts: [account('cash', 'Checking', 'asset', 'debit', { reconcile: true, reconcileOpeningBalance: '10000' })],
+	}, /Give reconcileFrom with reconcileOpeningBalance/)
+
+	// Create 3 unlinked entries of the same amount on the same day -> 3 possible_duplicate warnings.
+	await post('2026-01-10', [line('cash', '2500'), line('sales', '-2500')], { memo: 'Deposit 1' })
+	await post('2026-01-10', [line('cash', '2500'), line('sales', '-2500')], { memo: 'Deposit 2' })
+	await post('2026-01-10', [line('cash', '2500'), line('sales', '-2500')], { memo: 'Deposit 3' })
+	await owner.call('record_statement_balance', {
+		accountId: 'cash', statementDate: '2026-01-31', closingBalance: '0',
+	})
+	await owner.refused('reconcile_account', {
+		accountId: 'cash', through: '2026-01-31', complete: true,
+	}, /possible_duplicate \(3\)/)
+})

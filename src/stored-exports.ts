@@ -302,7 +302,19 @@ export async function storedExportOf(db: D1Database, bucket: R2Bucket | undefine
 	if (!stored) {
 		return { status: 'not_built' as const, note: 'The period of this export is closed. The first download stores the file, and each later download reads the stored copy.' }
 	}
-	if (stored.status !== 'stored' || !stored.document || stored.document.purged) return buildingStatus(stored)
+	if (stored.status === 'stored' && stored.document?.purged) {
+		return {
+			status: 'purged' as const,
+			exportId: stored.id,
+			documentId: stored.document.id,
+			sha256: stored.document.sha256,
+			size: stored.document.size,
+			storedAt: stored.finishedAt,
+			close: stored.close,
+			note: `The stored copy of this export (${stored.document.id}) was purged. Its record and hash remain, and downloads rebuild from the Journal.`,
+		}
+	}
+	if (stored.status !== 'stored' || !stored.document) return buildingStatus(stored)
 	const { url, expiresAt } = await downloadUrl(db, origin, stored.document.id)
 	return {
 		status: 'stored' as const, exportId: stored.id, documentId: stored.document.id, sha256: stored.document.sha256, size: stored.document.size,
