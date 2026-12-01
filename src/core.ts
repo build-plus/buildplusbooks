@@ -1055,111 +1055,167 @@ function documentLinesStatement(db: D1Database, dimensions: string[], codingAt: 
 /** What a report adds up each account by: nothing, the value of a dimension, or the Contact of the entry. */
 export type Grouping = { kind: "none" } | { kind: "dimension"; dimensionId: string } | { kind: "contact" };
 
+/** The lines that one sum reads: from `from` (or the first entry) through `to`, of the revenue and expense accounts or of every account. */
+export type SumRange = { from: string | null; to: string; profitOnly: boolean };
+
+type SumRow = { rangeId: number; accountId: string; groupKey: string | null; high: string; low: string };
+type ChartRow = TotalRow | (Omit<TotalRow, "accountId"> & { accountId: null });
+
+const isProfit = (classification: string) => classification === "revenue" || classification === "expense";
+
+/** The accounts of `rows` that a range reports, with the two accounts of the cash basis in name order. */
+function rangeChart(rows: ChartRow[], range: SumRange, cash: boolean, currency: string) {
+  const chart = rows.filter((row): row is TotalRow => row.accountId !== null && (!range.profitOnly || isProfit(row.classification)));
+  if (cash) {
+    for (const account of Object.values(unappliedAccounts)) {
+      const name = account.accountName.toLowerCase();
+      const at = chart.findIndex((row) => row.accountName.toLowerCase() > name);
+      chart.splice(at === -1 ? chart.length : at, 0, { ...account, currency });
+    }
+  }
+  return chart;
+}
+
 /**
  * The accounts of the chart in report order, and the signed sum of the lines
- * of each account in the dates and scope, by group. A group key is a coding
- * value or a Contact ID, and null for no value or no Contact. Both reads run
- * in one batch, so they see the same Journal.
+ * of each account in the dates and scope of each range, by group. A group
+ * key is a coding value or a Contact ID, and null for no value or no
+ * Contact. The reads of every range run in one batch of two statements, or
+ * three on the cash basis, so a report of many dates runs as many queries as
+ * a report of one date, and each range sees the same Journal.
  */
-export async function accountSums(
+export async function rangeSums(
   db: D1Database,
-  input: { from: string | null; to: string; profitOnly: boolean; scope?: LineScope; grouping?: Grouping; basis?: Basis },
+  input: { ranges: SumRange[]; scope?: LineScope; grouping?: Grouping; basis?: Basis },
 ) {
+  const { ranges } = input;
   const scope = input.scope ?? {};
   const grouping = input.grouping ?? { kind: "none" };
+  const profitOnly = ranges.every((range) => range.profitOnly);
   const params = new SqlParams();
   const groupKey = grouping.kind === "dimension" ? codingAtSql(params, grouping.dimensionId, scope.codingAt ?? null)
     : grouping.kind === "contact" ? "entry.contact_id" : "NULL";
-  const fromRef = params.add(input.from);
-  const conditions = `entry.posted = 1 AND entry.posting_date <= ${params.add(input.to)}
+  // The lines of the day query cover every range. The join to the ranges picks the days of each one.
+  const froms = ranges.map(({ from }) => from);
+  const fromRef = params.add(froms.includes(null) ? null : (froms as string[]).reduce((a, b) => a < b ? a : b));
+  const conditions = `entry.posted = 1
+    AND entry.posting_date <= ${params.add(ranges.map(({ to }) => to).reduce((a, b) => a > b ? a : b))}
     AND (${fromRef} IS NULL OR entry.posting_date >= ${fromRef})
-    AND (${params.add(Number(input.profitOnly))} = 0 OR account.classification IN ('revenue', 'expense'))`;
+    AND (${params.add(Number(profitOnly))} = 0 OR account.classification IN ('revenue', 'expense'))`;
   const where = conditions + lineScopeSql(params, scope);
+  const rangesRef = params.add(JSON.stringify(ranges.map(({ from, to, profitOnly }) => [from, to, Number(profitOnly)])));
   // The cash basis reads the dimensions of the filter and of the grouping on each document line.
   const dimensions = [...new Set([
     ...Object.keys(scope.coding ?? {}),
     ...(grouping.kind === "dimension" ? [grouping.dimensionId] : []),
   ])];
   const cash = input.basis === "cash" ? documentLinesStatement(db, dimensions, scope.codingAt ?? null) : [];
-  const [chart, sums, documentLines] = await db.batch<TotalRow | { accountId: string; groupKey: string | null; high: string; low: string } | DocumentEntryLine>([
+  const [chart, sums, documentLines] = await db.batch<ChartRow | SumRow | DocumentEntryLine>([
     db.prepare(`
       SELECT account.id AS accountId, account.name AS accountName, account.normal_balance AS normalBalance,
         account.classification, books.currency
       FROM books LEFT JOIN accounts AS account ON (? = 0 OR account.classification IN ('revenue', 'expense'))
       WHERE books.id = 1 ORDER BY account.name COLLATE NOCASE, account.id
-    `).bind(Number(input.profitOnly)),
+    `).bind(Number(profitOnly)),
+    // The sum of each account, group, and day, then the sum of the days of each range.
     db.prepare(`
-      SELECT line.account_id AS accountId, ${groupKey} AS groupKey,
-        CAST(SUM(line.amount / ${totalBase}) AS TEXT) AS high, CAST(SUM(line.amount % ${totalBase}) AS TEXT) AS low
-      FROM journal_lines AS line
-      JOIN journal_entries AS entry ON entry.id = line.entry_id
-      JOIN accounts AS account ON account.id = line.account_id
-      WHERE ${where}
-      GROUP BY line.account_id, groupKey
+      WITH span (id, from_date, to_date, profit_only) AS (
+        SELECT key, value ->> '$[0]', value ->> '$[1]', value ->> '$[2]' FROM json_each(${rangesRef})
+      ),
+      daily AS (
+        SELECT line.account_id AS accountId, ${groupKey} AS groupKey, entry.posting_date AS postingDate,
+          account.classification IN ('revenue', 'expense') AS profit,
+          SUM(line.amount / ${totalBase}) AS high, SUM(line.amount % ${totalBase}) AS low
+        FROM journal_lines AS line
+        JOIN journal_entries AS entry ON entry.id = line.entry_id
+        JOIN accounts AS account ON account.id = line.account_id
+        WHERE ${where}
+        GROUP BY line.account_id, groupKey, entry.posting_date
+      )
+      SELECT span.id AS rangeId, daily.accountId, daily.groupKey,
+        CAST(SUM(daily.high) AS TEXT) AS high, CAST(SUM(daily.low) AS TEXT) AS low
+      FROM span JOIN daily ON daily.postingDate <= span.to_date
+        AND (span.from_date IS NULL OR daily.postingDate >= span.from_date)
+        AND (span.profit_only = 0 OR daily.profit = 1)
+      GROUP BY span.id, daily.accountId, daily.groupKey
     `).bind(...params.values),
     ...cash,
   ]);
-  const rows = chart.results as (TotalRow | (Omit<TotalRow, "accountId"> & { accountId: null }))[];
+  const rows = chart.results as ChartRow[];
   const first = rows[0];
   if (!first) throw new LedgerError("Configure the Books before running reports.", 409);
-  if (documentLines) {
-    // The cash basis reports unapplied payments on two accounts of its own, in name order with the chart.
-    for (const account of Object.values(unappliedAccounts)) {
-      const name = account.accountName.toLowerCase();
-      const at = rows.findIndex((row) => row.accountId !== null && row.accountName.toLowerCase() > name);
-      rows.splice(at === -1 ? rows.length : at, 0, { ...account, currency: first.currency });
-    }
-  }
-  const groups = new Map<string, Map<string | null, bigint>>();
-  const addTo = (accountId: string, key: string | null, amount: bigint) => {
-    if (!groups.has(accountId)) groups.set(accountId, new Map());
-    const group = groups.get(accountId)!;
+  // The cash basis reports unapplied payments on two accounts of its own, in name order with the chart.
+  const charts = ranges.map((range) => rangeChart(rows, range, Boolean(documentLines), first.currency));
+  const groups = ranges.map(() => new Map<string, Map<string | null, bigint>>());
+  const addTo = (index: number, accountId: string, key: string | null, amount: bigint) => {
+    if (!groups[index].has(accountId)) groups[index].set(accountId, new Map());
+    const group = groups[index].get(accountId)!;
     group.set(key, (group.get(key) ?? 0n) + amount);
   };
-  for (const row of sums.results as { accountId: string; groupKey: string | null; high: string; low: string }[]) {
-    addTo(row.accountId, row.groupKey, BigInt(row.high) * BigInt(totalBase) + BigInt(row.low));
+  for (const row of sums.results as SumRow[]) {
+    addTo(row.rangeId, row.accountId, row.groupKey, BigInt(row.high) * BigInt(totalBase) + BigInt(row.low));
   }
   if (documentLines) {
     // The posted lines are the accrual basis. The cash adjustments in the same dates and scope turn them into the cash basis.
-    const reported = new Set(rows.map(({ accountId }) => accountId));
+    const reported = charts.map((accounts) => new Set(accounts.map(({ accountId }) => accountId)));
     const filters = Object.entries(scope.coding ?? {}).map(([dimension, values]) => ({
       index: dimensions.indexOf(dimension),
       values: new Set(values.map((value) => value ?? "")),
     }));
     const groupIndex = grouping.kind === "dimension" ? dimensions.indexOf(grouping.dimensionId) : -1;
     for (const line of cashAdjustments(documentLines.results as DocumentEntryLine[])) {
-      if (line.postingDate > input.to || (input.from !== null && line.postingDate < input.from)) continue;
-      if (!reported.has(line.accountId)) continue;
       if (!filters.every(({ index, values }) => values.has(line.coding[index] ?? ""))) continue;
       if (scope.contactId !== undefined && line.contactId !== scope.contactId) continue;
       const key = grouping.kind === "dimension" ? line.coding[groupIndex] ?? null
         : grouping.kind === "contact" ? line.contactId : null;
-      addTo(line.accountId, key, line.amount);
+      for (const [index, range] of ranges.entries()) {
+        if (line.postingDate > range.to || (range.from !== null && line.postingDate < range.from)) continue;
+        if (!reported[index].has(line.accountId)) continue;
+        addTo(index, line.accountId, key, line.amount);
+      }
     }
   }
-  const accounts = rows.flatMap(({ currency: _currency, ...account }) => account.accountId === null ? [] : [{
-    ...account,
-    groups: groups.get(account.accountId) ?? new Map<string | null, bigint>(),
-  }]);
-  return { currency: first.currency, accounts };
+  return {
+    currency: first.currency,
+    ranges: charts.map((accounts, index) => accounts.map(({ currency: _currency, ...account }) => ({
+      ...account,
+      groups: groups[index].get(account.accountId) ?? new Map<string | null, bigint>(),
+    }))),
+  };
+}
+
+/** The sums of one range: rangeSums with one range. */
+export async function accountSums(
+  db: D1Database,
+  input: { from: string | null; to: string; profitOnly: boolean; scope?: LineScope; grouping?: Grouping; basis?: Basis },
+) {
+  const { currency, ranges: [accounts] } = await rangeSums(db, { ...input, ranges: [input] });
+  return { currency, accounts };
+}
+
+/** The balance of each account and the total of each class, for each range, in one batch. */
+export async function rangeTotals(db: D1Database, ranges: SumRange[], scope: LineScope = {}, basis: Basis = "accrual") {
+  const { currency, ranges: sums } = await rangeSums(db, { ranges, scope, basis });
+  return sums.map((range) => {
+    const accounts = range.map(({ groups, ...account }) => {
+      const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n);
+      return {
+        ...account,
+        signedAmount: signed.toString(),
+        amount: (account.normalBalance === "debit" ? signed : -signed).toString(),
+      };
+    });
+    const totals = { asset: 0n, liability: 0n, equity: 0n, revenue: 0n, expense: 0n };
+    for (const account of accounts) totals[account.classification] += BigInt(account.signedAmount);
+    return { currency, accounts, totals };
+  });
 }
 
 export async function reportTotals(
   db: D1Database, from: string | null, to: string, profitOnly: boolean, scope: LineScope = {}, basis: Basis = "accrual",
 ) {
-  const { currency, accounts: sums } = await accountSums(db, { from, to, profitOnly, scope, basis });
-  const accounts = sums.map(({ groups, ...account }) => {
-    const signed = [...groups.values()].reduce((sum, amount) => sum + amount, 0n);
-    return {
-      ...account,
-      signedAmount: signed.toString(),
-      amount: (account.normalBalance === "debit" ? signed : -signed).toString(),
-    };
-  });
-  const totals = { asset: 0n, liability: 0n, equity: 0n, revenue: 0n, expense: 0n };
-  for (const account of accounts) totals[account.classification] += BigInt(account.signedAmount);
-
-  return { currency, accounts, totals };
+  const [totals] = await rangeTotals(db, [{ from, to, profitOnly }], scope, basis);
+  return totals;
 }
 
 export async function getProfitAndLoss(
@@ -1175,30 +1231,44 @@ export async function getProfitAndLoss(
   };
 }
 
+/**
+ * The Balance Sheet of each date, from one read of the Books and one batch:
+ * two sums for each date, every account through the date and the profit of
+ * its fiscal year.
+ */
+export async function getBalanceSheets(db: D1Database, dates: string[], basis: Basis = "accrual") {
+  const books = await currentBooks(db);
+  // Profit before the fiscal year of the cutoff is retained earnings.
+  const yearStarts = dates.map((asOf) => fiscalYearStart(asOf, books?.fiscalYearStartMonth ?? 1));
+  const sums = await rangeTotals(db, dates.flatMap((asOf, index) => [
+    { from: null, to: asOf, profitOnly: false },
+    { from: yearStarts[index], to: asOf, profitOnly: true },
+  ]), {}, basis);
+  return dates.map((asOf, index) => {
+    const { currency, accounts, totals } = sums[2 * index];
+    const year = sums[2 * index + 1];
+    const earnings = -totals.revenue - totals.expense;
+    const currentYearEarnings = -year.totals.revenue - year.totals.expense;
+    return {
+      currency, basis, asOf,
+      accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
+      assets: totals.asset.toString(),
+      liabilities: (-totals.liability).toString(),
+      postedEquity: (-totals.equity).toString(),
+      fiscalYearStart: yearStarts[index],
+      retainedEarnings: (earnings - currentYearEarnings).toString(),
+      currentYearEarnings: currentYearEarnings.toString(),
+      earnings: earnings.toString(),
+      equity: (-totals.equity + earnings).toString(),
+    };
+  });
+}
+
 export async function getBalanceSheet(
   db: D1Database, { asOf, basis = "accrual" }: z.infer<typeof balanceSheetSchema> & { basis?: Basis },
 ) {
-  const [{ currency, accounts, totals }, books] = await Promise.all([
-    reportTotals(db, null, asOf, false, {}, basis),
-    currentBooks(db),
-  ]);
-  // Profit before the fiscal year of the cutoff is retained earnings.
-  const yearStart = fiscalYearStart(asOf, books?.fiscalYearStartMonth ?? 1);
-  const year = await reportTotals(db, yearStart, asOf, true, {}, basis);
-  const earnings = -totals.revenue - totals.expense;
-  const currentYearEarnings = -year.totals.revenue - year.totals.expense;
-  return {
-    currency, basis, asOf,
-    accounts: accounts.filter((account) => account.classification !== "revenue" && account.classification !== "expense"),
-    assets: totals.asset.toString(),
-    liabilities: (-totals.liability).toString(),
-    postedEquity: (-totals.equity).toString(),
-    fiscalYearStart: yearStart,
-    retainedEarnings: (earnings - currentYearEarnings).toString(),
-    currentYearEarnings: currentYearEarnings.toString(),
-    earnings: earnings.toString(),
-    equity: (-totals.equity + earnings).toString(),
-  };
+  const [sheet] = await getBalanceSheets(db, [asOf], basis);
+  return sheet;
 }
 
 export const trialBalanceSchema = z.object({ asOf: z.iso.date() });

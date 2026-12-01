@@ -221,6 +221,11 @@ Each date column is the Balance Sheet of that date, with its own retained
 earnings and earnings of the fiscal year. The difference of `equity` between
 two dates is the profit between them when no Equity account posts.
 
+A report reads every period or date of `compareWith` in one batch, so 12
+columns run as many D1 queries as one column. A Balance Sheet runs 3 queries
+(4 on the cash basis) for any number of dates. The D1 Free plan allows 50
+queries in each request.
+
 The test of the reports checks that each view ties out: the columns and rows
 add up to the ordinary P&L of the same dates and filter, each period column is
 the P&L of its period, each date column agrees with the Balance Sheet and the
