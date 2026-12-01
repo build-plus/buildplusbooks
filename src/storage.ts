@@ -249,7 +249,7 @@ export const getDocumentSchema = z.strictObject({ documentId: identifier })
 /** A document with its links and a new download URL. A purged document has no URL. */
 export async function getDocument(db: D1Database, bucket: R2Bucket | undefined, origin: string, documentId: string) {
 	requireBucket(bucket)
-	const document = await readDocumentById(db, documentId)
+	const document = { ...await readDocumentById(db, documentId), holds: await holdsOf(db, documentId) }
 	if (document.purged) return { ...document, download: null }
 	const { url, expiresAt } = await downloadUrl(db, origin, document.id)
 	return {
@@ -454,4 +454,199 @@ export async function linkDocument(db: D1Database, bucket: R2Bucket | undefined,
 	const document = await readDocumentById(db, input.documentId)
 	await linkStatement(db, document.id, await resolveLink(db, input.link)).run()
 	return readDocumentById(db, document.id)
+}
+
+// --- Hold and purge ------------------------------------------------------------------
+
+/** The date of the record of a link: a document of a record in an open period is not purged. */
+export const linkDate = (link: string) => `CASE ${link}.entity_type
+	WHEN 'journal_entry' THEN (SELECT posting_date FROM journal_entries WHERE id = ${link}.entity_id)
+	WHEN 'invoice' THEN (SELECT issue_date FROM invoices WHERE id = ${link}.entity_id)
+	WHEN 'bill' THEN (SELECT bill_date FROM bills WHERE id = ${link}.entity_id)
+	WHEN 'statement_balance' THEN (SELECT statement_date FROM bank_statement_balances WHERE id = CAST(${link}.entity_id AS INTEGER))
+	WHEN 'reconciliation' THEN (SELECT through_date FROM bank_reconciliations WHERE id = ${link}.entity_id)
+	WHEN 'statement_row' THEN (SELECT bank_date FROM bank_import_rows WHERE source_key = ${link}.entity_id)
+	WHEN 'statement_file' THEN (SELECT MAX(bank_date) FROM bank_import_rows WHERE file_fingerprint = ${link}.entity_id)
+	WHEN 'export' THEN (SELECT last_date FROM stored_exports WHERE id = ${link}.entity_id)
+END`
+
+const reason = z.string().trim().min(1).max(2000)
+
+export const holdDocumentSchema = z.strictObject({
+	documentId: identifier,
+	hold: z.boolean().describe('true sets a legal hold, and false lifts it.'),
+	reason,
+})
+
+type HoldRow = { hold: number; reason: string; setAt: string; setBy: string | null }
+
+/** Each time a hold of a document was set or lifted, first one first. */
+async function holdsOf(db: D1Database, documentId: string) {
+	const { results } = await db.prepare(`
+		SELECT hold, reason, set_at AS setAt, (SELECT name FROM access_grants WHERE id = set_by) AS setBy
+		FROM document_holds WHERE document_id = ? ORDER BY id
+	`).bind(documentId).all<HoldRow>()
+	return results.map(({ hold, ...row }) => ({ hold: Boolean(hold), ...row }))
+}
+
+/** Sets or lifts the legal hold of a document, with the reason. No purge removes a document on hold. */
+export async function holdDocument(db: D1Database, bucket: R2Bucket | undefined, input: z.infer<typeof holdDocumentSchema>) {
+	requireBucket(bucket)
+	const document = await readDocumentById(db, input.documentId)
+	if (document.purged) throw new LedgerError('This document is purged. A hold keeps a document that the Books still have.', 409)
+	if (document.hold !== input.hold) {
+		await db.prepare('INSERT INTO document_holds (document_id, hold, reason, set_at, set_by) VALUES (?, ?, ?, ?, ?)')
+			.bind(document.id, Number(input.hold), input.reason, new Date().toISOString(), currentActor().id).run()
+	}
+	return { ...await readDocumentById(db, document.id), holds: await holdsOf(db, document.id) }
+}
+
+export const purgeDocumentSchema = z.strictObject({ documentId: identifier, reason })
+
+/**
+ * Removes the bytes of a document from the bucket and marks its row, with
+ * the reason. The row and the hash stay, so the Books still show that the
+ * file existed. A purge is refused before the retention date, under a hold,
+ * and for a document of a record in an open period. The Worker deletes a
+ * document from the bucket in no other case.
+ */
+export async function purgeDocument(db: D1Database, bucket: R2Bucket | undefined, input: z.infer<typeof purgeDocumentSchema>) {
+	const store = requireBucket(bucket)
+	const document = await readDocumentById(db, input.documentId)
+	if (!document.purged) {
+		if (document.hold) throw new LedgerError('This document is on a legal hold. Lift the hold with hold_document before a purge.', 409)
+		const { today } = await retention(db)
+		const retained = new LedgerError(`The Books keep this document until ${document.retainUntil}. A purge is possible after that date.`, 409)
+		if (today <= document.retainUntil) throw retained
+		const { results: open } = await db.prepare(`
+			SELECT link.entity_type AS type, link.entity_id AS id, ${linkDate('link')} AS day FROM document_links AS link
+			WHERE link.document_id = ?1 AND ${linkDate('link')} > COALESCE((SELECT MAX(period_end) FROM period_closes WHERE reopened_at IS NULL), '')
+		`).bind(document.id).all<{ type: string; id: string; day: string }>()
+		if (open.length) {
+			throw new LedgerError(`This document supports a record in an open period: ${open.slice(0, 5).map(({ type, id, day }) => `${type} ${id} (${day})`).join(', ')}. Close the period first.`, 409)
+		}
+		try {
+			await db.prepare('UPDATE documents SET purged_at = ?, purged_by = ?, purge_reason = ? WHERE id = ? AND purged_at IS NULL')
+				.bind(new Date().toISOString(), currentActor().id, input.reason, document.id).run()
+		} catch (error) {
+			const message = error instanceof Error ? error.message : ''
+			if (message.includes('document_retained')) throw retained
+			if (message.includes('document_on_hold')) throw new LedgerError('This document is on a legal hold.', 409)
+			if (message.includes('document_actor_invalid')) throw new LedgerError('Only an owner purges a document.', 403)
+			throw error
+		}
+	}
+	// A purge that marked the row and lost the bucket removes the bytes when it runs again.
+	await store.delete(objectKey(document.sha256))
+	return { ...await readDocumentById(db, document.id), holds: await holdsOf(db, document.id) }
+}
+
+// --- Verify --------------------------------------------------------------------------
+
+type BucketObject = { size: number; sha256: string | null }
+
+/** Each object of the bucket by its key, with its size and the SHA-256 that R2 checked when it was stored. */
+async function bucketObjects(bucket: R2Bucket) {
+	const objects = new Map<string, BucketObject>()
+	let cursor: string | undefined
+	do {
+		const page = await bucket.list({ cursor, limit: 1000 })
+		for (const object of page.objects) {
+			objects.set(object.key, { size: object.size, sha256: object.checksums.sha256 ? hex(object.checksums.sha256) : null })
+		}
+		cursor = page.truncated ? page.cursor : undefined
+	} while (cursor)
+	return objects
+}
+
+type Finding = { documentId: string; sha256: string; fileName: string; problem: 'missing' | 'changed' | 'purged_object_remains'; detail: string }
+
+/** What is wrong between a document row and the object at its key, or null. */
+function findingOf(document: { id: string; sha256: string; size: number; fileName: string; purged: number }, object: BucketObject | undefined): Finding | null {
+	const base = { documentId: document.id, sha256: document.sha256, fileName: document.fileName }
+	if (document.purged) {
+		return object ? { ...base, problem: 'purged_object_remains', detail: 'The document is purged, and the bucket still has its object. Run purge_document again.' } : null
+	}
+	if (!object) return { ...base, problem: 'missing', detail: 'The bucket has no object for this document.' }
+	if (object.size !== document.size) {
+		return { ...base, problem: 'changed', detail: `The object has ${object.size} bytes, and the document has ${document.size}.` }
+	}
+	// The Worker stores each object with its SHA-256, and R2 checks it. An object without it came from elsewhere.
+	if (object.sha256 !== document.sha256) {
+		return { ...base, problem: 'changed', detail: object.sha256 ? `The object has the SHA-256 ${object.sha256}.` : 'The object has no SHA-256 from the Worker: something else wrote it.' }
+	}
+	return null
+}
+
+type VerifyRow = { id: string; sha256: string; size: number; fileName: string; purged: number }
+
+/**
+ * Compares the documents linked to records dated in a period with the
+ * bucket, for the review check of a close. The result lists each document
+ * whose object is missing or changed.
+ */
+export async function verifyPeriodDocuments(db: D1Database, bucket: R2Bucket, periodStart: string | null, periodEnd: string) {
+	const { results } = await db.prepare(`
+		SELECT DISTINCT doc.id, doc.sha256, doc.size, doc.file_name AS fileName, 0 AS purged
+		FROM documents AS doc JOIN document_links AS link ON link.document_id = doc.id
+		WHERE doc.purged_at IS NULL AND ${linkDate('link')} <= ?1 AND (?2 IS NULL OR ${linkDate('link')} >= ?2)
+		ORDER BY doc.id
+	`).bind(periodEnd, periodStart).all<VerifyRow>()
+	if (!results.length) return { documents: 0, findings: [] as Finding[] }
+	const objects = await bucketObjects(bucket)
+	return {
+		documents: results.length,
+		findings: results.flatMap((document) => findingOf(document, objects.get(objectKey(document.sha256))) ?? []),
+	}
+}
+
+export const verifyDocumentsSchema = z.strictObject({
+	documentId: identifier.optional()
+		.describe('Also read the bytes of this one document from the bucket and compute their SHA-256.'),
+})
+
+/**
+ * Compares each document with the object in the bucket. A person with the
+ * Cloudflare account can delete or replace an object: the Books cannot stop
+ * that, and this shows it. It lists a missing object, a changed one, an
+ * object that a purge left, and an object with no document.
+ */
+export async function verifyDocuments(db: D1Database, bucket: R2Bucket | undefined, input: z.infer<typeof verifyDocumentsSchema> = {}) {
+	const store = requireBucket(bucket)
+	const [{ results }, objects] = await Promise.all([
+		db.prepare('SELECT id, sha256, size, file_name AS fileName, purged_at IS NOT NULL AS purged FROM documents ORDER BY stored_at, id').all<VerifyRow>(),
+		bucketObjects(store),
+	])
+	const findings = results.flatMap((document) => findingOf(document, objects.get(objectKey(document.sha256))) ?? [])
+	const known = new Set(results.map(({ sha256 }) => objectKey(sha256)))
+	const unrecorded = [...objects].filter(([key]) => !known.has(key)).map(([key, { size }]) => ({ key, size }))
+	let read
+	if (input.documentId) {
+		const document = results.find(({ id }) => id === input.documentId)
+		if (!document) throw new LedgerError('This document does not exist.', 404)
+		const object = document.purged ? null : await store.get(objectKey(document.sha256))
+		if (object) {
+			const digest = new crypto.DigestStream('SHA-256')
+			await object.body.pipeTo(digest)
+			const actual = hex(await digest.digest)
+			read = { documentId: document.id, sha256: document.sha256, bytesSha256: actual, matches: actual === document.sha256 }
+			if (!read.matches && !findings.some(({ documentId }) => documentId === document.id)) {
+				findings.push({ documentId: document.id, sha256: document.sha256, fileName: document.fileName, problem: 'changed', detail: `The bytes of the object have the SHA-256 ${actual}.` })
+			}
+		} else read = { documentId: document.id, sha256: document.sha256, bytesSha256: null, matches: false }
+	}
+	return {
+		verified: !findings.length && !unrecorded.length,
+		checkedAt: new Date().toISOString(),
+		documents: results.filter(({ purged }) => !purged).length,
+		purgedDocuments: results.filter(({ purged }) => purged).length,
+		objects: objects.size,
+		/** Each document whose object is missing or changed, and each purged document whose object remains, at most 200. */
+		findings: findings.slice(0, 200),
+		findingCount: findings.length,
+		/** The objects that no document names, at most 200: a file whose record failed, or a part of a build that ended early. */
+		objectsWithNoDocument: unrecorded.slice(0, 200),
+		objectsWithNoDocumentCount: unrecorded.length,
+		...(read ? { read } : {}),
+	}
 }

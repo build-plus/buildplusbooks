@@ -3,6 +3,7 @@ import { currentActor, hasRole } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError, manualEntrySql, reportTotals } from './core'
 import { unreconciledAccounts } from './reconcile'
 import { checkAccountingScenarios, recordRuns } from './scenarios'
+import { verifyPeriodDocuments } from './storage'
 
 /**
  * The close of a period of the Books. A close locks the Journal through its
@@ -25,8 +26,10 @@ export const reopenPeriodSchema = z.object({ periodEnd: date, reason: text })
 const checkSchema = z.object({
 	check: z.enum([
 		'journal_balances', 'draft_invoices', 'draft_bills', 'receivables_match_invoices', 'payables_match_bills',
-		'bank_accounts_reconciled', 'manual_entries_reviewed', 'scenarios_pass',
+		'bank_accounts_reconciled', 'manual_entries_reviewed', 'scenarios_pass', 'documents_verified',
 	]),
+	/** A review check: a failure is in the record of the close and does not stop it. */
+	review: z.boolean().optional(),
 	passed: z.boolean(),
 	/** The number of items that wait. */
 	count: z.number().int(),
@@ -38,6 +41,8 @@ const checkSchema = z.object({
 	entryIds: z.array(z.string()).optional(),
 	/** The custom scenarios that fail the check. */
 	scenarioIds: z.array(z.string()).optional(),
+	/** The documents that fail the check, at most 100. */
+	documentIds: z.array(z.string()).optional(),
 })
 const snapshotSchema = z.object({
 	currency: z.string(),
@@ -95,7 +100,7 @@ function nextDay(day: string) {
  * the day after the closed-through date. The snapshot holds the Balance Sheet
  * totals at the period end and the profit of the period.
  */
-async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: string | null) {
+async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: string | null, bucket?: R2Bucket) {
 	const periodStart = closedThrough ? nextDay(closedThrough) : null
 	// Read the entry count first. The close writes only when the count is the same.
 	const counts = await db.prepare(`
@@ -190,6 +195,15 @@ async function reviewPeriod(db: D1Database, periodEnd: string, closedThrough: st
 		check: 'scenarios_pass', passed: failedScenarios.length === 0, count: failedScenarios.length, amount: '0',
 		scenarioIds: failedScenarios,
 	})
+	if (bucket) {
+		// The stored files of the records of the period are still in the bucket as they were stored.
+		// A person with the Cloudflare account can remove one: the close shows it and does not stop.
+		const { findings } = await verifyPeriodDocuments(db, bucket, periodStart, periodEnd)
+		checks.push({
+			check: 'documents_verified', review: true, passed: findings.length === 0, count: findings.length, amount: '0',
+			documentIds: findings.slice(0, 100).map(({ documentId }) => documentId),
+		})
+	}
 	const snapshot: z.infer<typeof snapshotSchema> = {
 		currency: sheet.currency,
 		periodStart,
@@ -220,8 +234,9 @@ function notEnded(periodEnd: string, timeZone: string) {
 /**
  * The closed-through date and the close records, latest first. With a
  * `periodEnd`, it also runs the checks of that close and writes nothing.
+ * With a bucket, the checks include the review check of the stored documents.
  */
-export async function getCloseStatus(db: D1Database, input: z.infer<typeof closeStatusSchema> = {}) {
+export async function getCloseStatus(db: D1Database, input: z.infer<typeof closeStatusSchema> = {}, bucket?: R2Bucket) {
 	const [closedThrough, { results }] = await Promise.all([
 		getClosedThrough(db),
 		db.prepare(closeSelect + ' ORDER BY closed_at DESC, id DESC LIMIT 100').all<CloseRow>(),
@@ -236,13 +251,15 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
 		throw new LedgerError(`The Books are already closed through ${closedThrough}.`, 409)
 	}
 	// The state of the bank accounts is for the close insert, not for the reader.
-	const { unreconciledAccounts: _state, dualControl: _dual, scenarioRuns: _runs, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough)
+	const { unreconciledAccounts: _state, dualControl: _dual, scenarioRuns: _runs, ...review } = await reviewPeriod(db, input.periodEnd, closedThrough, bucket)
 	return {
 		...status,
 		review: {
 			...review,
 			hasEnded: input.periodEnd < (await today(db)).day,
-			checksPass: review.checks.every(({ passed }) => passed),
+			// A review check that fails does not stop a close.
+			checksPass: review.checks.every(({ passed, review: reviewOnly }) => passed || reviewOnly),
+			reviewChecksPass: review.checks.every(({ passed, review: reviewOnly }) => passed || !reviewOnly),
 		},
 	}
 }
@@ -255,7 +272,7 @@ export async function getCloseStatus(db: D1Database, input: z.infer<typeof close
  * record of the close. A second call for the closed-through date returns its
  * record.
  */
-export async function closePeriod(db: D1Database, input: z.infer<typeof closePeriodSchema>) {
+export async function closePeriod(db: D1Database, input: z.infer<typeof closePeriodSchema>, bucket?: R2Bucket) {
 	const { periodEnd } = input
 	const active = (id: string | null) => db.prepare(
 		closeSelect + ' WHERE reopened_at IS NULL AND (id = ?1 OR (?1 IS NULL AND period_end = ?2))',
@@ -269,8 +286,8 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 	const { day, timeZone } = await today(db)
 	if (periodEnd >= day) throw notEnded(periodEnd, timeZone)
 
-	const { checks, snapshot, scenarioRuns, unreconciledAccounts: reconciliationState, dualControl } = await reviewPeriod(db, periodEnd, closedThrough)
-	const failed = checks.filter(({ passed }) => !passed).map(({ check }) => check)
+	const { checks, snapshot, scenarioRuns, unreconciledAccounts: reconciliationState, dualControl } = await reviewPeriod(db, periodEnd, closedThrough, bucket)
+	const failed = checks.filter(({ passed, review }) => !passed && !review).map(({ check }) => check)
 	if (failed.length && !input.acceptFailedChecks) {
 		throw new LedgerError(
 			`The period cannot close. These checks failed: ${failed.join(', ')}. Read them with get_close_status. Resolve them or close with acceptFailedChecks.`,

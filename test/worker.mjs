@@ -149,3 +149,15 @@ export async function connect(t, url, token) {
 		},
 	}
 }
+
+/** Changes the local R2 bucket behind the Worker, as a person with the Cloudflare account could change a real one. */
+export async function tamperBucket(storage, use) {
+	const directory = join(storage, 'v3', 'r2', 'miniflare-R2BucketObject')
+	const [name] = (await readdir(directory)).filter((file) => file.endsWith('.sqlite') && file !== 'metadata.sqlite')
+	const db = new DatabaseSync(join(directory, name), { timeout: 5000 })
+	try {
+		return use(db)
+	} finally {
+		db.close()
+	}
+}

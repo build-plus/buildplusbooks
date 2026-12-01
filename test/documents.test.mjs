@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { agentToken, bucketFiles, connect, databaseFile, startWorker } from './worker.mjs'
+import { agentToken, bucketFiles, connect, databaseFile, startWorker, tamperBucket } from './worker.mjs'
 
 // Document storage: the files that the Books keep in the R2 bucket of the
 // Worker, and the signed URLs that upload and download them. Each test runs
@@ -603,4 +603,140 @@ test('A large export goes to the bucket in parts and ends at the key of its hash
 	// A small file is one put.
 	const small = await (await fetch(`${url}/collect?size=1000`)).json()
 	assert.deepEqual([small.size, small.storedSize, small.temporary, small.checksum], [1000, 1000, false, small.sha256])
+})
+
+// --- Retention, hold, purge, and verify ---------------------------------------------
+
+/** Stores a file through an upload and returns its document. */
+async function store(client, bytes, more = {}) {
+	const asked = await client.call('create_upload', ask(bytes, more))
+	const response = await put(asked.uploadUrl, bytes)
+	assert.equal(response.status, 201)
+	return (await response.json()).document
+}
+
+test('A purge waits for the retention date, a lifted hold, and a closed period', { timeout: 180_000 }, async (t) => {
+	const { owner, grant, post, database } = await books(t)
+	const accountant = await grant('accountant')
+	const year = Number(new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric' }).format(new Date()))
+	const first = await store(owner, fileOf('image/jpeg', 3000, 1))
+	assert.equal(first.retainUntil, `${year + 7}-12-31`)
+	// The setting changes what later documents get, not earlier ones.
+	await accountant.refused('configure_books', { documentRetentionYears: 101 }, /documentRetentionYears|100/)
+	assert.equal((await accountant.call('configure_books', { documentRetentionYears: 10 })).books.documentRetentionYears, 10)
+	assert.equal((await owner.call('get_books_config')).documents.retentionYears, 10)
+	const second = await store(owner, fileOf('image/jpeg', 3000, 2))
+	assert.equal(second.retainUntil, `${year + 10}-12-31`)
+	assert.equal((await owner.call('get_document', { documentId: first.id })).retainUntil, `${year + 7}-12-31`)
+	const change = (await owner.call('list_changes', { entityType: 'books' })).changes[0]
+	assert.deepEqual([change.before.documentRetentionYears, change.after.documentRetentionYears], [7, 10])
+
+	// A purge needs an owner, and is refused before the retention date.
+	await accountant.refused('purge_document', { documentId: first.id, reason: 'Too early' }, /needs the role owner/)
+	await accountant.refused('hold_document', { documentId: first.id, hold: true, reason: 'Audit' }, /needs the role owner/)
+	await owner.refused('purge_document', { documentId: first.id, reason: 'Too early' }, new RegExp(`keep this document until ${year + 7}-12-31`))
+	// The retention date of the first document passes. Only a change behind the Worker moves it: the test drops the guard to do so.
+	await database((db) => {
+		const { sql } = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'document_keep_update'").get()
+		db.exec('DROP TRIGGER document_keep_update')
+		db.prepare("UPDATE documents SET retain_until = '2025-12-31' WHERE id = ?").run(first.id)
+		db.exec(sql)
+	})
+	// Under a hold, no purge.
+	const held = await owner.call('hold_document', { documentId: first.id, hold: true, reason: 'A dispute with the supplier' })
+	assert.deepEqual([held.hold, held.holds.map(({ hold, reason, setBy }) => [hold, reason, setBy])],
+		[true, [[true, 'A dispute with the supplier', 'Owner token of the deployment']]])
+	await owner.refused('purge_document', { documentId: first.id, reason: 'Erase' }, /legal hold/)
+	await database((db) => {
+		assert.throws(() => db.prepare("UPDATE documents SET purged_at = '2026-06-01T00:00:00.000Z', purged_by = 'root', purge_reason = 'x' WHERE id = ?").run(first.id), /document_on_hold/)
+		assert.throws(() => db.prepare('UPDATE documents SET hold = 0 WHERE id = ?').run(first.id), /document_fixed/)
+		assert.throws(() => db.prepare('DELETE FROM document_holds').run(), /document_hold_fixed/)
+	})
+	const lifted = await owner.call('hold_document', { documentId: first.id, hold: false, reason: 'The dispute ended' })
+	assert.deepEqual([lifted.hold, lifted.holds.length], [false, 2])
+	// A lift of a hold that is not on records nothing.
+	assert.equal((await owner.call('hold_document', { documentId: first.id, hold: false, reason: 'Again' })).holds.length, 2)
+
+	// A document of a record in an open period stays.
+	const entry = await post('2025-11-05', [line('supplies', '4200'), line('cash', '-4200')], { memo: 'Paper' })
+	await owner.call('link_document', { documentId: first.id, link: { type: 'journal_entry', id: entry.id } })
+	await owner.refused('purge_document', { documentId: first.id, reason: 'Erase' }, /open period: journal_entry .* \(2025-11-05\)/)
+	await owner.call('close_period', { periodEnd: '2025-12-31' })
+
+	const before = await owner.call('get_document', { documentId: first.id })
+	assert.equal((await fetch(before.download.downloadUrl)).status, 200)
+	const purged = await owner.call('purge_document', { documentId: first.id, reason: 'The supplier asked to erase it' })
+	assert.deepEqual([purged.sha256, purged.purged.reason, purged.purged.by], [first.sha256, 'The supplier asked to erase it', 'Owner token of the deployment'])
+	// After a purge the download is 410, and the row has its hash and no URL.
+	const gone = await fetch(before.download.downloadUrl)
+	assert.equal(gone.status, 410)
+	assert.match((await gone.json()).error, /purged/)
+	const after = await owner.call('get_document', { documentId: first.id })
+	assert.deepEqual([after.sha256, after.download, after.links.length], [first.sha256, null, 1])
+	assert.equal((await owner.call('list_documents')).documents.find(({ id }) => id === first.id).purged.reason, 'The supplier asked to erase it')
+	// A second purge changes nothing, a purged document takes no hold, and the Books do not store the file again.
+	assert.equal((await owner.call('purge_document', { documentId: first.id, reason: 'Again' })).purged.reason, 'The supplier asked to erase it')
+	await owner.refused('hold_document', { documentId: first.id, hold: true, reason: 'Late' }, /purged/)
+	await owner.refused('create_upload', ask(fileOf('image/jpeg', 3000, 1)), /purged the document/)
+	await database((db) => {
+		assert.throws(() => db.prepare("UPDATE documents SET purge_reason = 'other' WHERE id = ?").run(first.id), /document_purged/)
+	})
+	const verify = await accountant.call('verify_documents')
+	assert.deepEqual([verify.verified, verify.documents, verify.purgedDocuments, verify.objects], [true, 1, 1, 1])
+})
+
+test('verify_documents and the close show a file that was deleted or changed behind the Worker', { timeout: 180_000 }, async (t) => {
+	const { storage, owner, grant, post } = await books(t)
+	const [bookkeeper, accountant] = [await grant('bookkeeper'), await grant('accountant')]
+	const entries = []
+	const documents = []
+	for (const fill of [1, 2, 3]) {
+		const entry = await post('2026-03-0' + fill, [line('supplies', String(fill * 1000)), line('cash', String(-fill * 1000))], { memo: 'Receipt ' + fill })
+		entries.push(entry)
+		documents.push(await store(owner, fileOf('image/jpeg', 3000, fill), { link: { type: 'journal_entry', id: entry.id } }))
+	}
+	// A receipt of April is outside the period of the close.
+	const april = await post('2026-04-02', [line('supplies', '500'), line('cash', '-500')], { memo: 'April receipt' })
+	const later = await store(owner, fileOf('image/jpeg', 3000, 4), { link: { type: 'journal_entry', id: april.id } })
+	await bookkeeper.refused('verify_documents', {}, /needs the role accountant/)
+	const clean = await accountant.call('verify_documents', { documentId: documents[0].id })
+	assert.deepEqual([clean.verified, clean.documents, clean.objects, clean.findings, clean.objectsWithNoDocument], [true, 4, 4, [], []])
+	assert.deepEqual(clean.read, { documentId: documents[0].id, sha256: documents[0].sha256, bytesSha256: documents[0].sha256, matches: true })
+	const status = await owner.call('get_close_status', { periodEnd: '2026-03-31' })
+	assert.deepEqual(status.review.checks.find(({ check }) => check === 'documents_verified'),
+		{ check: 'documents_verified', review: true, passed: true, count: 0, amount: '0', documentIds: [] })
+
+	// Behind the Worker: one object is deleted, one is replaced, one of April is deleted, and one object has no document.
+	await tamperBucket(storage, (db) => {
+		db.prepare('DELETE FROM _mf_objects WHERE key = ?').run('sha256/' + documents[0].sha256)
+		db.prepare('DELETE FROM _mf_objects WHERE key = ?').run('sha256/' + later.sha256)
+		const replaced = db.prepare('SELECT * FROM _mf_objects WHERE key = ?').get('sha256/' + documents[1].sha256)
+		db.prepare('UPDATE _mf_objects SET checksums = ? WHERE key = ?').run(replaced.checksums.replace(documents[1].sha256, '0'.repeat(64)), replaced.key)
+		const copy = db.prepare('SELECT * FROM _mf_objects WHERE key = ?').get('sha256/' + documents[2].sha256)
+		db.prepare(`
+			INSERT INTO _mf_objects (key, blob_id, version, size, etag, uploaded, checksums, http_metadata, custom_metadata)
+			VALUES ('stray/file', ?, 'stray', ?, ?, ?, ?, ?, ?)
+		`).run(copy.blob_id, copy.size, copy.etag, copy.uploaded, copy.checksums, copy.http_metadata, copy.custom_metadata)
+	})
+	const verify = await accountant.call('verify_documents')
+	assert.equal(verify.verified, false)
+	assert.deepEqual(verify.findings.map(({ documentId, problem }) => [documentId, problem]).sort(), [
+		[documents[0].id, 'missing'], [documents[1].id, 'changed'], [later.id, 'missing'],
+	].sort())
+	assert.match(verify.findings.find(({ problem }) => problem === 'changed').detail, /SHA-256 0{64}/)
+	assert.deepEqual(verify.objectsWithNoDocument, [{ key: 'stray/file', size: 3000 }])
+	// The download of a document whose file is gone says so.
+	const lost = await owner.call('get_document', { documentId: documents[0].id })
+	const response = await fetch(lost.download.downloadUrl)
+	assert.equal(response.status, 404)
+	assert.match((await response.json()).error, /missing from the bucket/)
+
+	// The close runs the check for the documents of its period. It is a review check: it does not stop the close.
+	const review = (await owner.call('get_close_status', { periodEnd: '2026-03-31' })).review
+	const check = review.checks.find(({ check: name }) => name === 'documents_verified')
+	assert.deepEqual([check.review, check.passed, check.count, [...check.documentIds].sort()], [true, false, 2, [documents[0].id, documents[1].id].sort()])
+	assert.deepEqual([review.checksPass, review.reviewChecksPass], [true, false])
+	const close = await owner.call('close_period', { periodEnd: '2026-03-31' })
+	assert.equal(close.checks.find(({ check: name }) => name === 'documents_verified').count, 2)
+	assert.equal((await owner.call('get_close_status')).closes[0].checks.find(({ check: name }) => name === 'documents_verified').passed, false)
 })
