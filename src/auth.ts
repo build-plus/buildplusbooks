@@ -70,10 +70,14 @@ export function isAuthPath(pathname: string) {
 }
 
 /** The sign-in page, or the setup page while no person signs in to the Books. */
-export async function loginPage(url: URL, env: AuthEnv, next?: string | null) {
+export async function loginPage(url: URL, env: AuthEnv, next?: string | null, { passkeyOnly = false }: { passkeyOnly?: boolean } = {}) {
 	if (!await hasPeople(env.DB)) return redirect('/ledger/setup')
 	const target = ledgerPage(next, url)
-	return html(renderLogin({ next: target === '/ledger' ? undefined : target, codes: Boolean(await mailSender(env, url)) }), 200, {}, { script: true })
+	return html(renderLogin({
+		next: target === '/ledger' ? undefined : target,
+		codes: !passkeyOnly && Boolean(await mailSender(env, url)),
+		passkeyOnly,
+	}), 200, {}, { script: true })
 }
 
 const waitMessage = (wait: number) => {
@@ -183,7 +187,7 @@ export async function serveAuth(request: Request, url: URL, env: AuthEnv, ctx: E
 			: jsonError('Set the owner token on this Worker.', 503)
 	}
 	if (request.method === 'GET') {
-		if (path === '/ledger/login') return loginPage(url, env, url.searchParams.get('next'))
+		if (path === '/ledger/login') return loginPage(url, env, url.searchParams.get('next'), { passkeyOnly: url.searchParams.get('passkey') === '1' })
 		if (path === '/ledger/setup') return html(renderSetup({ recovery: await hasOwnerAccount(db) }))
 		if (path === '/ledger/enroll') return html(renderEnroll())
 		if (path.startsWith('/ledger/invite/')) {

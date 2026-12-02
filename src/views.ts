@@ -68,16 +68,16 @@ const noScript = '<noscript><p class="error">A passkey needs JavaScript. Turn it
  * The sign-in page: a passkey, and a code by email when the Books send
  * email. `next` is the page of the Ledger to open after sign-in.
  */
-export function renderLogin({ error, next, codes = false }: { error?: string; next?: string; codes?: boolean } = {}) {
-	return renderDocument({ title: 'Sign in', styles: loginCss, body: `
+export function renderLogin({ error, next, codes = false, passkeyOnly = false }: { error?: string; next?: string; codes?: boolean; passkeyOnly?: boolean } = {}) {
+	return renderDocument({ title: passkeyOnly ? 'Confirm with your passkey' : 'Sign in', styles: loginCss, body: `
 	<main data-auth="login"${next ? ` data-next="${escapeHtml(next)}"` : ''}>
 		${mark}
-		<h1>Sign in</h1>
-		<p>Sign in to these Books with your passkey.</p>
+		<h1>${passkeyOnly ? 'Confirm with your passkey' : 'Sign in'}</h1>
+		<p>${passkeyOnly ? 'Confirm with your passkey to approve this connection.' : 'Sign in to these Books with your passkey.'}</p>
 		${alert(error)}
 		${noScript}
-		<button id="passkey" type="button">Sign in with a passkey</button>
-		${codes ? `<p class="or">or</p>
+		<button id="passkey" type="button">${passkeyOnly ? 'Continue with a passkey' : 'Sign in with a passkey'}</button>
+		${codes && !passkeyOnly ? `<p class="or">or</p>
 		<form id="code-form">
 			<label for="email">Email</label>
 			<input id="email" name="email" type="email" autocomplete="username webauthn" required>
@@ -171,7 +171,7 @@ export function renderInvite({ code, name, role, returning, emailTo = null }: {
 	${script}` })
 }
 
-/** A page with one message, such as an invite link that no longer opens. */
+/** The consent page where a signed-in person approves or denies an MCP client connection. */
 export function renderMcpConsent({ clientName, callback, personName, role, booksName, request, csrf }: {
 	clientName: string; callback: URL; personName: string; role: string; booksName: string | undefined; request: string; csrf: string
 }) {
@@ -191,6 +191,7 @@ export function renderMcpConsent({ clientName, callback, personName, role, books
 	</main>` })
 }
 
+/** A page with one message, such as an invite link that no longer opens. */
 export function renderNotice({ title, text }: { title: string; text: string }) {
 	return renderDocument({ title, styles: loginCss, body: `
 	<main>

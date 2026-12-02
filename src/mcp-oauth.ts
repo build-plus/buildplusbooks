@@ -1,10 +1,10 @@
-import type { Actor } from './actor'
+import { type Actor, hasRole } from './actor'
 import { currentBooks, LedgerError } from './core'
 import { boundedText, html, json, jsonError, mcpConsentPath, redirect } from './http'
 import {
 	authenticateOAuthClient, oauthClientAuthMethods, oauthRedirectAllowed, readOAuthClient, registerOAuthClient,
 } from './mcp-oauth-client'
-import { clientKey, equal, hmac, randomSecret, readSession, sameOrigin, sha256 } from './session'
+import { clientKey, equal, hasRecentPasskey, hmac, isNewSession, randomSecret, readSession, sameOrigin, sha256 } from './session'
 import { renderMcpConsent, renderNotice } from './views'
 
 const resourceMetadata = '/.well-known/oauth-protected-resource'
@@ -152,8 +152,34 @@ async function authorize(request: Request, url: URL, db: D1Database, ownerToken:
 				AND (SELECT COUNT(*) FROM mcp_oauth_requests WHERE request_key = ?7 AND created_at > ?10) < ?11
 		`).bind(id, client.id, callback, resource, challenge, state, requestKey, now, now + requestSeconds, now - requestSeconds, requestLimit),
 	])
-	if (!kept?.meta.changes) return notice('Start the connection again in a few minutes.', 429)
+	if (!kept?.meta.changes) {
+		if (!await oauthEnabled(db)) return notice('MCP OAuth is unavailable on these Books.', 404)
+		return notice('Start the connection again in a few minutes.', 429)
+	}
 	return redirect(mcpConsentPath + '?request=' + id)
+}
+
+async function consentAuthGate(
+	db: D1Database,
+	session: NonNullable<Awaited<ReturnType<typeof readSession>>>,
+	id: string,
+	post: boolean,
+) {
+	if (hasRecentPasskey(session)) return null
+	const hasPasskey = Boolean(await db.prepare('SELECT 1 FROM passkeys WHERE person_id = ?1 AND removed_at IS NULL LIMIT 1')
+		.bind(session.personId).first())
+	if (hasPasskey) {
+		if (post) return notice('Confirm with your passkey to approve this client.', 403)
+		return redirect('/ledger/login?' + new URLSearchParams({ next: mcpConsentPath + '?request=' + id, passkey: '1' }))
+	}
+	if (hasRole(session.actor, 'owner')) {
+		return notice('Approving an MCP client with the owner role needs a passkey. Add a passkey under Settings > Sign-in, sign in with it, and try again.', 403)
+	}
+	if (!isNewSession(session)) {
+		if (post) return notice('Sign in again to approve this client.', 403)
+		return redirect('/ledger/login?' + new URLSearchParams({ next: mcpConsentPath + '?request=' + id }))
+	}
+	return null
 }
 
 async function consent(request: Request, url: URL, db: D1Database) {
@@ -179,11 +205,13 @@ async function consent(request: Request, url: URL, db: D1Database) {
 	}
 	const csrf = await hmac(session.tokenHash, 'mcp-consent:' + id)
 	if (!post) {
+		const gate = await consentAuthGate(db, session, id, false)
+		if (gate) return gate
 		const callback = new URL(pending.redirectUri)
 		return html(renderMcpConsent({
 			clientName: pending.clientName, callback, personName: session.personName, role: session.actor.role,
 			booksName: (await currentBooks(db))?.name, request: id, csrf,
-		}), 200, {}, { formRedirect: callback })
+		}), 200, noReferrer, { externalFormRedirect: true })
 	}
 	if (!equal(form?.get('csrf') ?? '', csrf)) return notice('Reload the approval page and try again.', 403)
 	const open = `id = ?1 AND resource = ?2 AND expires_at > ?3 AND code_hash IS NULL AND ${enabledSql}`
@@ -192,6 +220,8 @@ async function consent(request: Request, url: URL, db: D1Database) {
 		return closed.meta.changes ? oauthRedirect(pending.redirectUri, url.origin, pending.state, { error: 'access_denied' }) : expired()
 	}
 	if (form?.get('decision') !== 'allow') return notice('Choose whether to allow the connection.')
+	const gate = await consentAuthGate(db, session, id, true)
+	if (gate) return gate
 	const code = randomSecret()
 	const approved = await db.prepare(`
 		UPDATE mcp_oauth_requests SET grant_id = ?4, code_hash = ?5, expires_at = ?6, state = NULL
@@ -288,8 +318,11 @@ async function exchange(request: Request, url: URL, db: D1Database, revoke: bool
 }
 
 export async function serveMcpOAuth(request: Request, url: URL, db: D1Database, ownerToken: string | undefined) {
-	if (!ownerToken || !supportsOAuth(url) || !await oauthEnabled(db)) return jsonError('MCP OAuth is unavailable.', 404)
 	const path = url.pathname
+	const browserRoute = path === authorizePath || path === mcpConsentPath
+	if (!ownerToken || !supportsOAuth(url) || !await oauthEnabled(db)) {
+		return browserRoute ? notice('MCP OAuth is unavailable on these Books.', 404) : jsonError('MCP OAuth is unavailable.', 404)
+	}
 	const allow = path === registerPath || path === tokenPath || path === revokePath ? 'POST' : path === mcpConsentPath ? 'GET, POST' : 'GET'
 	if (!allow.split(', ').includes(request.method)) return jsonError('Method not allowed.', 405, { Allow: allow })
 	if (path === resourceMetadata || path === resourceMetadata + '/mcp') {

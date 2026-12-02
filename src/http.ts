@@ -9,8 +9,15 @@ export const securityHeaders = {
 }
 
 /** A page that the Worker renders itself. The sign-in script can request pages from this origin. */
-export function html(content: string, status = 200, headers: Record<string, string> = {}, { script = false, formRedirect }: { script?: boolean; formRedirect?: URL } = {}) {
-	const formAction = formRedirect ? "'self' " + formRedirect.origin : "'self'"
+export function html(
+	content: string,
+	status = 200,
+	headers: Record<string, string> = {},
+	{ script = false, externalFormRedirect = false }: { script?: boolean; externalFormRedirect?: boolean } = {},
+) {
+	// Omit form-action when a server-rendered form redirects to a third-party callback:
+	// Chromium checks form-action across redirect hops and rejects IPv6 literals like [::1].
+	const formAction = externalFormRedirect ? '' : "form-action 'self'; "
 	return new Response(content, {
 		status,
 		headers: {
@@ -18,7 +25,7 @@ export function html(content: string, status = 200, headers: Record<string, stri
 			...headers,
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Security-Policy': "default-src 'none'; " + (script ? "script-src 'self'; connect-src 'self'; " : '')
-				+ `style-src 'unsafe-inline'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
+				+ `style-src 'unsafe-inline'; ${formAction}base-uri 'none'; frame-ancestors 'none'`,
 		},
 	})
 }
