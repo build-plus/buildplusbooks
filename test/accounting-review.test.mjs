@@ -1297,3 +1297,152 @@ test('configure_books rejects reconcileOpeningBalance without reconcileFrom and 
 		accountId: 'cash', through: '2026-01-31', complete: true,
 	}, /possible_duplicate \(3\)/)
 })
+
+test('Rulebook check keys, severities, inactive checks, legacy close records, and item acknowledgments', async (t) => {
+	const { url, storage, owner, post } = await books(t, { dualControl: true })
+	const acc1Grant = await owner.call('grant_access', { name: 'Accountant One', kind: 'person', role: 'accountant' })
+	const acc2Grant = await owner.call('grant_access', { name: 'Accountant Two', kind: 'person', role: 'accountant' })
+	const acc1 = await connect(t, url, acc1Grant.token)
+	const acc2 = await connect(t, url, acc2Grant.token)
+
+	// Duplicate keys within a scenario are refused.
+	await owner.refused('upsert_accounting_scenario', {
+		id: 'dup-keys', expectedRevision: 0, title: 'Duplicate keys',
+		checks: [
+			{ key: 'same', kind: 'account_balance', accountId: 'cash', asOf: '2026-01-31', expected: '0' },
+			{ key: 'same', kind: 'account_balance', accountId: 'sales', asOf: '2026-01-31', expected: '0' },
+		],
+	}, /Duplicate check key/)
+
+	// Import a row as acc1 that violates a review-severity statement_rule, plus an inactive check and an info check.
+	const csv = 'Date,Description,Amount\n2026-01-15,Cloud Host,-400.00\n'
+	const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	const imported = await acc1.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv, mapping,
+		rows: [{ rowNumber: 2, offsetAccountId: 'materials' }],
+	})
+	assert.equal(imported.rows[0].status, 'posted')
+	const rowEntryId = imported.rows[0].journalEntryId
+	await acc2.call('record_statement_balance', { accountId: 'cash', statementDate: '2026-01-31', periodStart: '2026-01-01', openingBalance: '0', closingBalance: '-40000' })
+	await acc2.call('reconcile_account', { accountId: 'cash', through: '2026-01-31', complete: true })
+
+	await owner.call('upsert_accounting_scenario', {
+		id: 'close-controls', expectedRevision: 0, title: 'Close controls',
+		rule: 'Cloud charges normally go to rent.', confirmedBy: 'Owner', confirmedOn: '2026-01-31',
+		checks: [
+			{
+				key: 'cloud-coding', severity: 'review', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['cloud'] }, allowedAccountIds: ['rent'],
+			},
+			{
+				key: 'disabled-check', severity: 'blocking', active: false, kind: 'account_balance',
+				accountId: 'cash', asOf: '2026-01-31', expected: '999999',
+			},
+			{
+				key: 'info-note', severity: 'info', kind: 'account_balance',
+				accountId: 'cash', asOf: '2026-01-31', expected: '0',
+			},
+		],
+	})
+
+	// Preview close: blocking passes (disabled check skipped), review fails with 1 item, info fails without blocking.
+	const beforeAck = (await owner.call('get_close_status', { periodEnd: '2026-01-31' })).review
+	assert.equal(beforeAck.checksPass, true)
+	assert.equal(beforeAck.acknowledgedChecksPass, false)
+	assert.equal(beforeAck.infoChecksPass, false)
+	assert.equal(beforeAck.reviewChecksPass, beforeAck.infoChecksPass)
+	const reviewCheck = beforeAck.checks.find(({ check }) => check === 'review_items')
+	assert.equal(reviewCheck.severity, 'review')
+	assert.equal(reviewCheck.passed, false)
+	assert.equal(reviewCheck.count, 1)
+	assert.equal(reviewCheck.items.length, 1)
+	const itemKey = reviewCheck.items[0].key
+	assert.match(itemKey, /^close-controls\/cloud-coding\/row:/)
+	assert.equal(reviewCheck.items[0].acknowledged, false)
+	assert.equal(reviewCheck.items[0].stale, false)
+
+	// acceptFailedChecks NEVER bypasses review_items, even for an owner.
+	await owner.refused('close_period', {
+		periodEnd: '2026-01-31', acceptFailedChecks: true, note: 'Trying to skip review items',
+	}, /review items need a current acknowledgment/)
+
+	// Unknown item key is refused, and note < 10 chars is refused.
+	await acc2.refused('acknowledge_close_items', {
+		periodEnd: '2026-01-31', items: [{ key: 'close-controls/cloud-coding/row:nonexistent', note: 'This key does not exist in review.' }],
+	}, /not current review items/)
+	await acc2.refused('acknowledge_close_items', {
+		periodEnd: '2026-01-31', items: [{ key: itemKey, note: 'Too short' }],
+	}, /at least 10 characters/)
+
+	// Dual control: acc1 posted the entry, so acc1 cannot acknowledge its review item; acc2 can.
+	await acc1.refused('acknowledge_close_items', {
+		periodEnd: '2026-01-31', items: [{ key: itemKey, note: 'One-off hardware setup booked to office supplies.' }],
+	}, /dual control.*cannot acknowledge/i)
+	const acked = await acc2.call('acknowledge_close_items', {
+		periodEnd: '2026-01-31', items: [{ key: itemKey, note: 'One-off hardware setup booked to office supplies.' }],
+	})
+	assert.deepEqual(acked.remainingUnacknowledged, [])
+
+	// Now review_items passes and close succeeds (even with failing info check).
+	const afterAck = (await owner.call('get_close_status', { periodEnd: '2026-01-31' })).review
+	assert.equal(afterAck.checksPass, true)
+	assert.equal(afterAck.acknowledgedChecksPass, true)
+	assert.equal(afterAck.infoChecksPass, false)
+	const closed = await acc2.call('close_period', { periodEnd: '2026-01-31' })
+	const closedReview = closed.checks.find(({ check }) => check === 'review_items')
+	assert.equal(closedReview.passed, true)
+	assert.equal(closedReview.items[0].acknowledgment.note, 'One-off hardware setup booked to office supplies.')
+
+	// Reopen preserves acknowledgments: re-closing immediately reuses the matching fingerprint.
+	await owner.call('reopen_period', { periodEnd: '2026-01-31', reason: 'Inspecting partial reclass' })
+	const reopenedStatus = (await owner.call('get_close_status', { periodEnd: '2026-01-31' })).review
+	assert.equal(reopenedStatus.acknowledgedChecksPass, true)
+
+	// A partial reclass changes the item's counterparts -> fingerprint changes -> acknowledgment becomes stale!
+	const partial = await post('2026-01-20', [line('rent', '10000'), line('materials', '-10000')], {
+		memo: 'Partial reclass to rent', source: { type: 'reclass', id: rowEntryId },
+	})
+	await acc2.call('review_journal_entries', { entryIds: [partial.id], note: 'Reviewed partial reclass' })
+	const staleStatus = (await owner.call('get_close_status', { periodEnd: '2026-01-31' })).review
+	assert.equal(staleStatus.acknowledgedChecksPass, false)
+	const staleItem = staleStatus.checks.find(({ check }) => check === 'review_items').items[0]
+	assert.equal(staleItem.acknowledged, false)
+	assert.equal(staleItem.stale, true)
+	await owner.refused('close_period', { periodEnd: '2026-01-31' }, /review items need a current acknowledgment/)
+
+	// Re-acknowledging replaces the stale acknowledgment and allows close.
+	await acc2.call('acknowledge_close_items', {
+		periodEnd: '2026-01-31', items: [{ key: itemKey, note: 'Remaining 300 USD confirmed as office supplies after partial reclass.' }],
+	})
+	const reclosed = await acc2.call('close_period', { periodEnd: '2026-01-31' })
+	assert.equal(reclosed.checks.find(({ check }) => check === 'review_items').passed, true)
+
+	// Direct SQLite checks: close_acknowledgments refuses UPDATE and DELETE; legacy close records normalize severity.
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		assert.throws(() => db.prepare("UPDATE close_acknowledgments SET note = 'edited note text'").run(), /close_acknowledgment_fixed/)
+		assert.throws(() => db.prepare('DELETE FROM close_acknowledgments').run(), /close_acknowledgment_fixed/)
+		// Insert a legacy close record shape (no severity, review: true on documents_verified) into a closed period row via trigger-free check:
+		// Test via a reopened legacy record inserted before 2026-01-31 (we'll insert for 2025-12-31 using SQLite? No, period_close_insert blocks <= closedThrough;
+		// instead verify directly on a fresh period_end 2025-11-30 before any close, or verify trigger blocks unacknowledged review check!).
+		assert.throws(() => db.prepare(`
+			INSERT INTO period_closes (id, period_end, closed_at, closed_by, note, checks, snapshot)
+			VALUES ('bad-review-close', '2026-02-28', '2026-03-01T00:00:00.000Z', 'root', NULL,
+				'[{"check":"review_items","severity":"review","passed":false,"count":1,"amount":"0"}]',
+				'{"currency":"USD","periodStart":"2026-02-01","periodEnd":"2026-02-28","entryCount":0,"periodEntryCount":0,"assets":"0","liabilities":"0","equity":"0","revenue":"0","expenses":"0","netProfit":"0"}')
+		`).run(), /close_review_items_unacknowledged/)
+		// Insert a legacy-format close record (no severity field, review: true on documents_verified) for 2026-02-28 and confirm get_close_status normalizes it.
+		db.prepare(`
+			INSERT INTO period_closes (id, period_end, closed_at, closed_by, note, checks, snapshot)
+			VALUES ('legacy-close', '2026-02-28', '2026-03-01T00:00:00.000Z', 'root', NULL,
+				'[{"check":"journal_balances","passed":true,"count":0,"amount":"0"},{"check":"documents_verified","review":true,"passed":false,"count":1,"amount":"0","documentIds":["doc_1"]}]',
+				'{"currency":"USD","periodStart":"2026-02-01","periodEnd":"2026-02-28","entryCount":0,"periodEntryCount":0,"assets":"0","liabilities":"0","equity":"0","revenue":"0","expenses":"0","netProfit":"0"}')
+		`).run()
+	} finally {
+		db.close()
+	}
+	const afterLegacy = await owner.call('get_close_status')
+	const legacy = afterLegacy.closes.find(({ id }) => id === 'legacy-close')
+	assert.equal(legacy.checks.find(({ check }) => check === 'journal_balances').severity, 'blocking')
+	assert.equal(legacy.checks.find(({ check }) => check === 'documents_verified').severity, 'info')
+})

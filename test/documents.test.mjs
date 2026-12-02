@@ -724,7 +724,7 @@ test('verify_documents and the close show a file that was deleted or changed beh
 	assert.deepEqual(clean.read, { documentId: documents[0].id, sha256: documents[0].sha256, bytesSha256: documents[0].sha256, matches: true })
 	const status = await owner.call('get_close_status', { periodEnd: '2026-03-31' })
 	assert.deepEqual(status.review.checks.find(({ check }) => check === 'documents_verified'),
-		{ check: 'documents_verified', review: true, passed: true, count: 0, amount: '0', documentIds: [] })
+		{ check: 'documents_verified', severity: 'info', passed: true, count: 0, amount: '0', documentIds: [] })
 
 	// Behind the Worker: one object is deleted, one is replaced, one of April is deleted, and one object has no document.
 	await tamperBucket(storage, (db) => {
@@ -751,11 +751,11 @@ test('verify_documents and the close show a file that was deleted or changed beh
 	assert.equal(response.status, 404)
 	assert.match((await response.json()).error, /missing from the bucket/)
 
-	// The close runs the check for the documents of its period. It is a review check: it does not stop the close.
+	// The close runs the check for the documents of its period. It has severity info: it does not stop the close.
 	const review = (await owner.call('get_close_status', { periodEnd: '2026-03-31' })).review
 	const check = review.checks.find(({ check: name }) => name === 'documents_verified')
-	assert.deepEqual([check.review, check.passed, check.count, [...check.documentIds].sort()], [true, false, 2, [documents[0].id, documents[1].id].sort()])
-	assert.deepEqual([review.checksPass, review.reviewChecksPass], [true, false])
+	assert.deepEqual([check.severity, check.passed, check.count, [...check.documentIds].sort()], ['info', false, 2, [documents[0].id, documents[1].id].sort()])
+	assert.deepEqual([review.checksPass, review.acknowledgedChecksPass, review.infoChecksPass, review.reviewChecksPass], [true, true, false, false])
 	const close = await owner.call('close_period', { periodEnd: '2026-03-31' })
 	assert.equal(close.checks.find(({ check: name }) => name === 'documents_verified').count, 2)
 	assert.equal((await owner.call('get_close_status')).closes[0].checks.find(({ check: name }) => name === 'documents_verified').passed, false)

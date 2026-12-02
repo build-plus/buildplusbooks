@@ -344,14 +344,17 @@ async function scenarioRulebook(t) {
 
 	await t.test('A failed scenario stops a close, and an accepted close records it', async () => {
 		const review = (await agent.call('get_close_status', { periodEnd: '2026-01-31' })).review
-		assert.deepEqual(review.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		const scenariosCheck = review.checks.find(({ check }) => check === 'scenarios_pass')
+		assert.deepEqual([scenariosCheck.severity, scenariosCheck.passed, scenariosCheck.count, scenariosCheck.amount, scenariosCheck.scenarioIds, scenariosCheck.ruleKeys], ['blocking', false, 1, '0', [id], [id + '/#0']])
+		assert.equal(scenariosCheck.items.length, 1)
 		assert.equal(review.checksPass, false)
 		await refuse(agent, 'Close January while a scenario fails', 'close_period', { periodEnd: '2026-01-31' }, /These checks failed: scenarios_pass/)
 		const count = async () => (await database((db) => db.prepare("SELECT COUNT(*) AS runs FROM accounting_scenario_runs WHERE started_by = 'close'").get())).runs
 		// A close that is refused, and a review of a close, record no run.
 		assert.equal(await count(), 0)
 		const closed = await agent.call('close_period', { periodEnd: '2026-01-31', acceptFailedChecks: true, note: 'The owner moves the February transfer next week' })
-		assert.deepEqual(closed.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: false, count: 1, amount: '0', scenarioIds: [id] })
+		const closedScenarios = closed.checks.find(({ check }) => check === 'scenarios_pass')
+		assert.deepEqual([closedScenarios.severity, closedScenarios.passed, closedScenarios.count, closedScenarios.amount, closedScenarios.scenarioIds, closedScenarios.ruleKeys], ['blocking', false, 1, '0', [id], [id + '/#0']])
 		// Each scenario keeps the run of the close.
 		assert.deepEqual(await database((db) => db.prepare(`
 			SELECT scenario_id AS scenario, revision, ran_by AS ranBy, passed, ran_at = (SELECT closed_at FROM period_closes) AS atClose
@@ -371,7 +374,7 @@ async function scenarioRulebook(t) {
 		assert.equal(moved.sequence > 0, true)
 		await run('After the reclass of the later transfer', [true, true, true])
 		const february = await agent.call('close_period', { periodEnd: '2026-02-28' })
-		assert.deepEqual(february.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', passed: true, count: 0, amount: '0', scenarioIds: [] })
+		assert.deepEqual(february.checks.find(({ check }) => check === 'scenarios_pass'), { check: 'scenarios_pass', severity: 'blocking', passed: true, count: 0, amount: '0', scenarioIds: [] })
 		assert.equal(await count(), 4)
 	})
 
@@ -985,7 +988,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const review = (await call('get_close_status', { periodEnd: '2026-01-31' })).review
 		assert.equal(review.checksPass, false)
 		assert.deepEqual(review.checks.find(({ check }) => check === 'draft_invoices'), {
-			check: 'draft_invoices', passed: false, count: 1, amount: '0',
+			check: 'draft_invoices', severity: 'blocking', passed: false, count: 1, amount: '0',
+			items: [{ key: `draft_invoices/invoice:${draft.id}`, detail: 'Draft invoice dated in period' }],
 		})
 		await refuse('Close January with a draft Invoice dated January 25', 'close_period', { periodEnd: '2026-01-31' }, /draft_invoices/)
 		await call('save_invoice', {
