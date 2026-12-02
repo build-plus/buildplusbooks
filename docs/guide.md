@@ -178,14 +178,21 @@ copy.
 
 Copy your Books endpoint from **Settings** > **MCP** and follow the setup
 steps for your client. Sign in to the Books and check the client name and
-callback address before you approve the connection. Each client acts under
-your current grant and records writes under your name. Use **Settings** >
-**Access** to manage grants and invites.
+callback address before you approve the connection. Approving a client needs a
+passkey check within the last 10 minutes for accounts with a passkey and for
+owners (or a fresh sign-in within 10 minutes for a non-owner who signs in with
+email codes only). Each client acts under your current grant and records writes
+under your name. Under dual control, entries posted through your OAuth client
+count as posted by your grant and need a different grant to review or
+reconcile; create a separate agent grant with `grant_access` when you want
+distinct agent attribution. Use **Settings** > **Access** to manage grants and
+invites.
 
 An OAuth connection lasts up to 30 days. To end it sooner, choose
-**Disconnect** in **Settings** > **MCP**. Revoking or changing a person’s
-grant also ends its connections. An owner can turn off OAuth for the entire
-deployment, which disconnects all clients. Connecting again needs a new
+**Disconnect** in **Settings** > **MCP**, or **Sign out everywhere** in
+**Settings** > **Sign-in**. Revoking or changing a person’s grant also ends its
+connections. An owner can turn off OAuth for the entire deployment (recorded in
+the change log), which disconnects all clients. Connecting again needs a new
 approval. The deployment continues to accept bearer tokens for scripts.
 
 OAuth uses the existing Worker and D1 database. Update an existing deployment

@@ -69,6 +69,7 @@ export async function actorOfOAuthToken(db: D1Database, url: URL, token: string)
 
 export async function readMcpOAuthSettings(db: D1Database, url: URL, grantId: string) {
 	const endpoint = mcpEndpoint(url)
+	const supported = supportsOAuth(url)
 	const [enabled, connections] = await Promise.all([
 		oauthEnabled(db),
 		db.prepare(`
@@ -80,7 +81,8 @@ export async function readMcpOAuthSettings(db: D1Database, url: URL, grantId: st
 	])
 	return {
 		endpoint,
-		enabled: supportsOAuth(url) && enabled,
+		supported,
+		enabled: supported && enabled,
 		connections: connections.results.map(({ createdAt, expiresAt, ...connection }) => ({
 			...connection, createdAt: timestamp(createdAt), expiresAt: timestamp(expiresAt),
 		})),

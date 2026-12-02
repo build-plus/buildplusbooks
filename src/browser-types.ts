@@ -429,6 +429,8 @@ export type InviteResult = { grant: AccessGrant | null; invite: { link: string; 
 /** This deployment's MCP endpoint and the signed-in person's OAuth connections. */
 export type McpSettingsView = {
 	endpoint: string
+	/** True when this deployment URL supports OAuth (HTTPS or loopback HTTP). */
+	supported: boolean
 	enabled: boolean
 	connections: { id: string; clientName: string; createdAt: string; expiresAt: string }[]
 }

@@ -83,8 +83,8 @@ that changes the schema, run `npm run backup -- --book my-books`.
 
 | Client | Connect over OAuth |
 | --- | --- |
-| Codex | Run `codex mcp add books --url <worker-url>/mcp`, then `codex mcp login books` if Codex has yet to prompt you. |
-| Claude Code | Run `claude mcp add --transport http books <worker-url>/mcp`, then connect through `/mcp` in Claude Code. |
+| Codex | Run `codex mcp add build-plus-books --url <worker-url>/mcp`, then `codex mcp login build-plus-books` if Codex has yet to prompt you. |
+| Claude Code | Run `claude mcp add --transport http build-plus-books <worker-url>/mcp`, then connect through `/mcp` in Claude Code. |
 | Claude Desktop | Add a custom connector under **Customize** > **Connectors**. Use the public HTTPS endpoint and choose **Register automatically** under **OAuth client**. |
 
 See [MCP connections](./docs/guide.md#mcp-connections) for roles, expiry, and

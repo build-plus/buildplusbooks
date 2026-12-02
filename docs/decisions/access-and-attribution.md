@@ -32,9 +32,13 @@ a lower role, and a grant or revoke by a grant that is not an owner.
 [Schema and triggers](../../migrations/0001_schema.sql)
 [Accounting scenarios](../accounting-scenarios.md#give-access-by-role)
 
-A person and the agent of that person have separate grants, so an entry
-shows which one posted it. The grant does not link an agent to its person.
-The name carries that link.
+A person and an unattended agent of that person have separate grants when
+created with `grant_access`, so an entry shows which one posted it. The grant
+does not link an agent to its person. The name carries that link. An
+interactive MCP client connected over OAuth acts directly under the approving
+person's grant (without access-management tools), so writes record under that
+person's grant; under dual control, use a separate `grant_access` agent grant
+when a person needs to review or reconcile what their agent posted.
 
 ## Control accounts
 
@@ -103,7 +107,11 @@ roles, and upgrade steps would add a second role model next to the grants.
   mailbox of an owner alone cannot give or take access.
 - **A change of access needs a passkey check** in the last 10 minutes: an
   invite, a revoke, a change of a role, a change to a passkey or an email
-  address, and a change of how the Books send email.
+  address, a change of how the Books send email, toggling MCP OAuth, and
+  approving an MCP OAuth connection for any owner or any person with a
+  passkey (an email-code-only non-owner needs a fresh sign-in within 10
+  minutes). **Sign out everywhere** ends both browser sessions and active MCP
+  OAuth connections of the person's grant.
 - **A role change is one step for a person and two records for the Books.**
   `change_role` and the Access page revoke the grant and make the new one in
   one batch, so the role of a grant stays fixed and no person is left with
