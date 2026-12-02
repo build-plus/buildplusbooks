@@ -71,8 +71,10 @@ const checkNames = {
 	receivables_match_invoices: 'the receivable lines with no Invoice net to zero',
 	payables_match_bills: 'the payable lines with no Bill net to zero',
 	bank_accounts_reconciled: 'each account marked to reconcile has a current reconciliation through the period end',
-	scenarios_pass: 'each custom scenario of the Books passes',
-	documents_verified: 'the stored files of the records of the period are in the bucket as they were stored (a review check, which does not stop a close)',
+	scenarios_pass: 'each blocking custom scenario check passes',
+	review_items: 'each item of a failing review scenario check has a current acknowledgment',
+	scenario_info: 'each info scenario check (does not stop a close)',
+	documents_verified: 'the stored files of the records of the period are in the bucket as they were stored (an info check, which does not stop a close)',
 }
 
 const scenarioCheckKinds = {
@@ -126,7 +128,7 @@ const side = (amount) => amount === '0' ? '' : dollars(amount)
 
 const code = (text) => '`' + text.replaceAll('|', '\\|') + '`'
 
-export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation, rulebook, payroll }) {
+export async function checkScenarioDocument({ sales, csv, profitReports, balanceSheets, invoice, references, close, guards, voided, access, bills, settlement, statements, bank, reconciliation, rulebook, payroll, automatedClose }) {
 	const ruleScenario = rulebook.runs[0].result.scenario
 	const rulebookReferences = new Map(rulebook.references)
 	const failedAtClose = rulebook.close.checks.find(({ check }) => check === 'scenarios_pass')
@@ -283,6 +285,24 @@ export async function checkScenarioDocument({ sales, csv, profitReports, balance
 		'Each save of a scenario keeps its revision, and each recorded run stays. The database refuses a change to either without the Worker, and a reclass that names no posted entry.',
 		table(['Attempt', 'Statement', 'Response of the database'], rulebook.guards.map(([action, sql, response]) => [action, code(sql), response])),
 		'The **Scenarios** page of the browser at `/ledger/scenarios` lists each custom scenario with the result of its latest recorded run, and shows its rule, its checks, its revisions, and its runs at the right. It checks the scenarios against the Journal only when the reader asks, and records each of those runs with the grant of the reader. The Markdown file at `/ledger/scenarios.md` checks each scenario at the time of the request, lists the rows that break a statement rule, and adds this document with `?bundled=1`.',
+		'## Code bank rows by tier and close with a flux acknowledgment',
+		'A `statement_rule` check with `code` makes the scenario rulebook suggest and post matching rows on import, while review-severity checks such as `flux` flag period variances that require per-item accountant acknowledgments before a close.',
+		'After closing January with three Blue Bottle Coffee rows to `supplies`, one Staples row to `supplies`, and 500.00 in `meals`, the Books hold two scenarios: `' + automatedClose.codingScenario.id + '` (a coding rule sending `figma inc` outflows to `software` at priority 10) and `' + automatedClose.reviewScenario.id + '` (a `review` severity `flux` check flagging `meals` when it moves by at least 200.00 and 50%).',
+		table(['Row', 'Description', 'Amount', 'Tier', 'Suggested lines / rule', 'Post status'],
+			automatedClose.previewRows.map((row, index) => [
+				row.rowNumber,
+				row.description,
+				dollars(row.amount),
+				code(row.suggestion.tier),
+				row.suggestion.rule
+					? code(row.suggestion.rule) + ' -> ' + row.suggestion.lines.map((l) => `${l.accountId} ${dollars(l.amount)}`).join(', ')
+					: row.suggestion.lines
+						? row.suggestion.lines.map((l) => `${l.accountId} ${dollars(l.amount)}`).join(', ')
+						: row.suggestion.tier === 'match' ? 'Match existing entry' : 'Manual review',
+				automatedClose.postedRows[index].status,
+			])),
+		'In February, `meals` rises from ' + dollars(automatedClose.fluxItem.prior) + ' to ' + dollars(automatedClose.fluxItem.current) + ' (' + automatedClose.fluxItem.detail + '). `get_close_status` flags ' + code(automatedClose.fluxItem.key) + ' under `review_items`. Attempting to close with `acceptFailedChecks: true` is refused: "' + automatedClose.refusal + '"',
+		'After acknowledging ' + code(automatedClose.fluxItem.key) + ' with the note "' + automatedClose.note + '", February closes on ' + automatedClose.closed.periodEnd + ' with `review_items` passing and the acknowledgment copied into the close record.',
 		'## Back up the database',
 		'The backup of the Books is a D1 export: one SQL file with the schema, the triggers, and each row. The test exports the database of the Worker, loads the file in an empty SQLite database, and compares the Journal, the Invoices, the Bills, the close records, the access records, and the statement rows. The triggers of the restored database refuse a change to a posted line.',
 		'## Change a posted record without the Worker',

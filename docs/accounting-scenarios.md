@@ -148,7 +148,7 @@ Entry 8. 2026-02-04. Bank CSV row 3. Posted by Owner token of the deployment.
 
 ## Close a period
 
-A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end, each custom scenario of the Books passes, the stored files of the records of the period are in the bucket as they were stored (a review check, which does not stop a close). The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
+A close locks the Journal through its period end. The Worker runs these checks before a close: the Journal balances, no draft Invoice has a date in the period, no draft Bill has a date in the period, the receivable lines with no Invoice net to zero, the payable lines with no Bill net to zero, each account marked to reconcile has a current reconciliation through the period end, each blocking custom scenario check passes, the stored files of the records of the period are in the bucket as they were stored (an info check, which does not stop a close). The close record keeps the result of each check and the totals at the period end. The reports above come from before the first close.
 
 December closes first. A draft Invoice dated January 25 holds the January close. January closes after the draft moves to February. Then the closed period refuses each action below.
 
@@ -741,6 +741,24 @@ Each save of a scenario keeps its revision, and each recorded run stays. The dat
 | Post a reclass that names no posted entry | `INSERT INTO journal_entries (id, posting_date, idempotency_key, request_hash, recorded_at, posted_by, source_type, source_id) VALUES ('direct-reclass', '2026-03-10', 'direct-reclass', 'direct', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'root', 'reclass', 'missing-entry'); INSERT INTO journal_lines (id, entry_id, line_number, account_id, amount, source_type, source_id) VALUES ('direct-reclass-a', 'direct-reclass', 1, 'supplies', 100, 'reclass', 'missing-entry'), ('direct-reclass-b', 'direct-reclass', 2, 'software', -100, 'reclass', 'missing-entry'); UPDATE journal_entries SET posted = 1, sequence = (SELECT MAX(sequence) + 1 FROM journal_entries) WHERE id = 'direct-reclass'` | reclass_target_invalid |
 
 The **Scenarios** page of the browser at `/ledger/scenarios` lists each custom scenario with the result of its latest recorded run, and shows its rule, its checks, its revisions, and its runs at the right. It checks the scenarios against the Journal only when the reader asks, and records each of those runs with the grant of the reader. The Markdown file at `/ledger/scenarios.md` checks each scenario at the time of the request, lists the rows that break a statement rule, and adds this document with `?bundled=1`.
+
+## Code bank rows by tier and close with a flux acknowledgment
+
+A `statement_rule` check with `code` makes the scenario rulebook suggest and post matching rows on import, while review-severity checks such as `flux` flag period variances that require per-item accountant acknowledgments before a close.
+
+After closing January with three Blue Bottle Coffee rows to `supplies`, one Staples row to `supplies`, and 500.00 in `meals`, the Books hold two scenarios: `coding-policy` (a coding rule sending `figma inc` outflows to `software` at priority 10) and `month-end-review` (a `review` severity `flux` check flagging `meals` when it moves by at least 200.00 and 50%).
+
+| Row | Description | Amount | Tier | Suggested lines / rule | Post status |
+| --- | --- | --- | --- | --- | --- |
+| 2 | Client Wire Deposit | 1000.00 | `match` | Match existing entry | matched |
+| 3 | FIGMA INC #8841 | -15.00 | `rule` | `coding-policy/figma` -> software 15.00 | posted |
+| 4 | SQ *BLUE BOTTLE COFFEE #4 | -12.00 | `history_high` | supplies 12.00 | posted |
+| 5 | STAPLES OFFICE #402 | -35.00 | `history_medium` | supplies 35.00 | posted |
+| 6 | OFFSITE CATERING CO | -840.00 | `needs_review` | Manual review | posted |
+
+In February, `meals` rises from 500.00 to 840.00 (+68.0%). `get_close_status` flags `month-end-review/meals-flux/account:meals` under `review_items`. Attempting to close with `acceptFailedChecks: true` is refused: "The period cannot close. These review items need a current acknowledgment: month-end-review/meals-flux/account:meals. Acknowledge each item with acknowledge_close_items."
+
+After acknowledging `month-end-review/meals-flux/account:meals` with the note "Team offsite dinner in February increased meals by 340.00 over January.", February closes on 2026-02-28 with `review_items` passing and the acknowledgment copied into the close record.
 
 ## Back up the database
 

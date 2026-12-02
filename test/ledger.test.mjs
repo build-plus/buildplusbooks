@@ -500,10 +500,10 @@ async function scenarioRulebook(t) {
 		assert.match(markdown, /^# Scenarios of Rulebook Studio\n/)
 		assert.match(markdown, /Checked against the Journal on \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\./)
 		assert.equal(markdown.includes('**2 of 2 scenarios pass.**'), true)
-		const checksOfFile = (text) => text.split('\n').filter((row) => /^\| (?!Check \||Bank date \||---|Revision \||Run \|)/.test(row))
+		const checksOfFile = (text) => text.split('\n').filter((row) => /^\| (?!Check \||Bank date \||Item key \||---|Revision \||Run \|)/.test(row))
 			.map((row) => row.slice(2, -2).split(' | '))
 		const checksOfPage = (checks) => checks.scenarios.flatMap(({ checks: rows }) => rows.map((row) =>
-			[row.label, row.kind, row.expected.join('; '), row.actual.join('; '), row.passed ? 'Pass' : 'Fail']))
+			[row.label, row.kind, row.severity, [...row.expected, ...(row.code ?? [])].join('; '), row.actual.join('; '), row.passed ? 'Pass' : 'Fail']))
 		// The file groups the scenarios by their first tag, and the check lists them by ID.
 		const sorted = (rows) => rows.map((row) => row.join('\t')).sort()
 		assert.deepEqual(sorted(checksOfFile(markdown)), sorted(checksOfPage(checked.body)))
@@ -659,7 +659,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 	const reconciliation = { runs: [], refusals: [], guards: [], entries: [], references: [] }
 	const close = { refusals: [] }
 	const guards = []
-	let rulebook, payroll
+	let rulebook, payroll, automatedClose
 
 	await t.test('Only the agent token opens the tools', async () => {
 		assert.equal((await fetch(url + '/mcp', { method: 'POST' })).status, 401)
@@ -2336,7 +2336,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const bankCheck = async () => (await call('get_close_status', { periodEnd: '2026-04-30' })).review.checks
 			.find(({ check }) => check === 'bank_accounts_reconciled')
 		assert.deepEqual(await bankCheck(), {
-			check: 'bank_accounts_reconciled', passed: false, count: 1, amount: '0', accountIds: ['operating'],
+			check: 'bank_accounts_reconciled', severity: 'blocking', passed: false, count: 1, amount: '0', accountIds: ['operating'],
+			items: [{ key: 'bank_accounts_reconciled/account:operating', accountId: 'operating', amount: '0' }],
 		})
 
 		// The bookkeeping agent enters two deposits and a check by hand.
@@ -2452,7 +2453,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		reconciliation.completed = done
 		// A second request returns the same reconciliation.
 		assert.equal((await reconcile(clerk, { complete: true })).reconciliation.id, done.reconciliation.id)
-		assert.deepEqual(await bankCheck(), { check: 'bank_accounts_reconciled', passed: true, count: 0, amount: '0', accountIds: [] })
+		assert.deepEqual(await bankCheck(), { check: 'bank_accounts_reconciled', severity: 'blocking', passed: true, count: 0, amount: '0', accountIds: [] })
 
 		// Mistake: after the reconciliation, the agent enters the April fee again by hand.
 		const handFee = await book('2026-04-30', 'Monthly fee entered by hand', [line('operating', '-500'), line('supplies', '500', coding)])
@@ -2467,7 +2468,8 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		await refuse(accountant, 'Close April while the reconciliation is stale', 'close_period', { periodEnd: '2026-04-30' }, /bank_accounts_reconciled/)
 		const accepted = await accountant.call('close_period', { periodEnd: '2026-04-30', acceptFailedChecks: true, note: 'Close with the stale reconciliation' })
 		assert.deepEqual(accepted.checks.find(({ check }) => check === 'bank_accounts_reconciled'), {
-			check: 'bank_accounts_reconciled', passed: false, count: 1, amount: '128500', accountIds: ['operating'],
+			check: 'bank_accounts_reconciled', severity: 'blocking', passed: false, count: 1, amount: '128500', accountIds: ['operating'],
+			items: [{ key: 'bank_accounts_reconciled/account:operating', accountId: 'operating', amount: '128500' }],
 		})
 		const reopen = { accountId: 'operating', through: '2026-04-30', reason: 'Remove the fee entered by hand and reconcile again' }
 		await refuse(accountant, 'Reopen the reconciliation while April is closed', 'reopen_reconciliation', reopen, /closed through 2026-04-30/)
@@ -2839,6 +2841,125 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		}
 	})
 
+	await t.test('Automated close: coding rules, import tiers, flux review, and item acknowledgment', async (step) => {
+		const { url } = await startWorker(step)
+		const { call, refused } = await connectWorker(step, url, agentToken)
+		await call('configure_books', {
+			name: 'Automated Close Books', currency: 'USD', timeZone: 'UTC',
+			accounts: [
+				account('checking', 'Checking', 'asset', 'debit', { section: 'cash' }),
+				account('capital', 'Contributed Capital', 'equity', 'credit'),
+				account('sales', 'Sales', 'revenue', 'credit', { section: 'operating' }),
+				account('software', 'Software', 'expense', 'debit', { section: 'operating' }),
+				account('supplies', 'Office Supplies', 'expense', 'debit', { section: 'operating' }),
+				account('meals', 'Meals', 'expense', 'debit', { section: 'operating' }),
+			],
+		})
+		const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+		await call('post_journal_entry', {
+			postingDate: '2026-01-01', idempotencyKey: 'ac-capital', memo: 'Fund checking',
+			lines: [line('checking', '500000'), line('capital', '-500000')],
+		})
+		// January statement history: 3 agreeing coffee rows (history_high), 1 office row (history_medium), and 500.00 of meals.
+		const janCsv = [
+			'Date,Description,Amount',
+			'2026-01-05,SQ *BLUE BOTTLE COFFEE #1,-10.00',
+			'2026-01-12,SQ *BLUE BOTTLE COFFEE #2,-10.00',
+			'2026-01-19,SQ *BLUE BOTTLE COFFEE #3,-10.00',
+			'2026-01-22,STAPLES OFFICE #401,-40.00',
+			'2026-01-25,TEAM LUNCH BISTRO,-500.00',
+		].join('\n')
+		await call('import_bank_csv', {
+			mode: 'post', accountId: 'checking', csv: janCsv, mapping,
+			rows: [
+				{ rowNumber: 2, offsetAccountId: 'supplies' },
+				{ rowNumber: 3, offsetAccountId: 'supplies' },
+				{ rowNumber: 4, offsetAccountId: 'supplies' },
+				{ rowNumber: 5, offsetAccountId: 'supplies' },
+				{ rowNumber: 6, offsetAccountId: 'meals' },
+			],
+		})
+		await call('close_period', { periodEnd: '2026-01-31', note: 'January baseline closed' })
+
+		// Save a coding check for Figma and a review-severity flux check for Meals.
+		const codingScenario = await call('upsert_accounting_scenario', {
+			id: 'coding-policy', expectedRevision: 0, title: 'Software coding rules',
+			rule: 'Figma charges post to Software automatically.',
+			confirmedBy: 'Owner', confirmedOn: '2026-01-31', tags: ['coding'],
+			checks: [{
+				key: 'figma', kind: 'statement_rule', accountId: 'checking', label: 'Figma subscriptions',
+				match: { payeeKeys: ['figma inc'], direction: 'out' },
+				code: { offsetAccountId: 'software', priority: 10, autoPost: true },
+			}],
+		})
+		const reviewScenario = await call('upsert_accounting_scenario', {
+			id: 'month-end-review', expectedRevision: 0, title: 'Month-end review',
+			rule: 'Flag Meals when period activity changes by at least 200.00 and 50%.',
+			confirmedBy: 'Owner', confirmedOn: '2026-01-31', tags: ['close'],
+			checks: [{
+				key: 'meals-flux', severity: 'review', kind: 'flux', label: 'Meals period-over-period flux',
+				scope: { accountIds: ['meals'] }, amount: '20000', percent: 50,
+			}],
+		})
+
+		// Post an unmatched manual deposit so February's CSV exercises every tier: match, rule, history_high, history_medium, needs_review.
+		const manualDeposit = await call('post_journal_entry', {
+			postingDate: '2026-02-01', idempotencyKey: 'ac-deposit', memo: 'Client wire deposit',
+			lines: [line('checking', '100000'), line('sales', '-100000')],
+		})
+		const febCsv = [
+			'Date,Description,Amount',
+			'2026-02-01,Client Wire Deposit,1000.00',
+			'2026-02-03,FIGMA INC #8841,-15.00',
+			'2026-02-06,SQ *BLUE BOTTLE COFFEE #4,-12.00',
+			'2026-02-10,STAPLES OFFICE #402,-35.00',
+			'2026-02-14,OFFSITE CATERING CO,-840.00',
+		].join('\n')
+		const preview = await call('import_bank_csv', { mode: 'preview', accountId: 'checking', csv: febCsv, mapping })
+		assert.deepEqual(preview.rows.map((row) => row.suggestion.tier), ['match', 'rule', 'history_high', 'history_medium', 'needs_review'])
+
+		const matchCandidate = preview.rows[0].candidates.find(({ kind, journalEntryId }) => kind === 'match' && journalEntryId === manualDeposit.id)
+		const posted = await call('import_bank_csv', {
+			mode: 'post', accountId: 'checking', csv: febCsv, mapping,
+			rows: [
+				{ rowNumber: 2, matchJournalLineId: matchCandidate.journalLineId },
+				{ rowNumber: 3, acceptSuggestion: 'rule' },
+				{ rowNumber: 4, acceptSuggestion: 'history_high' },
+				{ rowNumber: 5, acceptSuggestion: 'history_medium' },
+				{ rowNumber: 6, offsetAccountId: 'meals' },
+			],
+		})
+		assert.deepEqual(posted.rows.map((row) => row.status), ['matched', 'posted', 'posted', 'posted', 'posted'])
+
+		// Close preview flags meals-flux (+68.0%). acceptFailedChecks does not bypass review items.
+		const reviewBefore = (await call('get_close_status', { periodEnd: '2026-02-28' })).review
+		const fluxItem = reviewBefore.checks.find(({ check }) => check === 'review_items').items[0]
+		assert.equal(fluxItem.key, 'month-end-review/meals-flux/account:meals')
+		assert.equal(fluxItem.detail, '+68.0%')
+		const refusal = await refused('close_period', {
+			periodEnd: '2026-02-28', acceptFailedChecks: true, note: 'Attempt to skip review item',
+		}, /review items need a current acknowledgment/)
+
+		// Acknowledge the flux item with an explanation and close February.
+		const note = 'Team offsite dinner in February increased meals by 340.00 over January.'
+		await call('acknowledge_close_items', { periodEnd: '2026-02-28', items: [{ key: fluxItem.key, note }] })
+		const closed = await call('close_period', { periodEnd: '2026-02-28' })
+		const closedReview = closed.checks.find(({ check }) => check === 'review_items')
+		assert.equal(closedReview.passed, true)
+		assert.equal(closedReview.items[0].acknowledgment.note, note)
+
+		automatedClose = {
+			codingScenario,
+			reviewScenario,
+			previewRows: preview.rows,
+			postedRows: posted.rows,
+			fluxItem,
+			refusal,
+			note,
+			closed,
+		}
+	})
+
 	await t.test('The scenario documents match the Journal and reports of the Worker', async () => {
 		const config = await call('get_books_config')
 		const journal = await call('list_journal_entries', { limit: 100 })
@@ -2882,7 +3003,7 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		])
 		await checkScenarioDocument({
 			sales, invoice: issued, profitReports, balanceSheets, references, close, guards, voided, access, bills, settlement, statements, bank,
-			reconciliation, rulebook, payroll,
+			reconciliation, rulebook, payroll, automatedClose,
 			csv: {
 				payments,
 				first: { label: 'First export', rows: matched.rows },
@@ -3144,11 +3265,19 @@ test('A statement rule finds each reclass by the source index with no planner st
 	}
 	const source = await readFile(new URL('../src/scenarios.ts', import.meta.url), 'utf8')
 	const start = source.indexOf('async function readStatementRule')
-	const sql = source.slice(source.indexOf('db.prepare(`', start) + 'db.prepare(`'.length, source.indexOf('`).bind(', start))
-		.replace('${violationLimit}', '50')
+	const ctePos = source.indexOf('WITH RECURSIVE matched', start)
+	const prepStart = source.lastIndexOf('db.prepare(`', ctePos)
+	const sql = source.slice(prepStart + 'db.prepare(`'.length, source.indexOf('`).bind(', ctePos))
+		.replace('${matchedFilterSql}', `row.account_id IN (SELECT value FROM json_each(?1))
+				AND EXISTS (SELECT 1 FROM json_each(?3) AS part WHERE instr(lower(row.description), lower(part.value)) > 0)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
+					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)`)
+		.replace('${MAX_CHECK_ITEMS}', '500')
 	assert.match(sql, /WITH RECURSIVE matched/)
 	const plan = database.prepare('EXPLAIN QUERY PLAN ' + sql)
-		.all('cash', null, null, JSON.stringify(['Transfer']), JSON.stringify(['savings']))
+		.all(JSON.stringify(['cash']), JSON.stringify(['savings']), JSON.stringify(['Transfer']))
 		.map(({ detail }) => detail)
 	const reclassSteps = plan.filter((detail) => /^SEARCH reclass /.test(detail))
 	assert.ok(reclassSteps.includes('SEARCH reclass USING INDEX journal_entry_source (source_type=? AND source_id=?)'), plan.join('\n'))
