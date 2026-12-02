@@ -331,7 +331,7 @@ export function Sheet<Row>({
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col">
-			<div ref={scroller} className="scroll-thin relative min-h-0 flex-1 overflow-auto overscroll-contain">
+			<div ref={scroller} className="scroll-thin relative min-h-0 flex-1 overflow-auto">
 				<div
 					ref={grid}
 					role="grid"

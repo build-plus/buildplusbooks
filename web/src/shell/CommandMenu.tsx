@@ -208,7 +208,7 @@ function Menu({ onDone }: { onDone: () => void }) {
 				/>
 				<Dialog.Close className="sr-only">Close the search</Dialog.Close>
 			</div>
-			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain [scroll-padding-block:0.5rem]">
+			<div className="scroll-thin min-h-0 flex-1 overflow-y-auto [scroll-padding-block:0.5rem]">
 				<Autocomplete.Status className="sr-only">
 					{searching ? 'Searching the Books…' : q ? `${groups.reduce((count, group) => count + group.items.length, 0)} results` : ''}
 				</Autocomplete.Status>

@@ -85,6 +85,12 @@
 	::after {
 		border-color: var(--books-color-border);
 	}
+	/* The app is a fixed shell, not a document: nothing rubber-bands at a
+	   scroll edge, and a scroller at its edge never drags its parent or the
+	   page along. Set on every element because the property is not inherited. */
+	* {
+		overscroll-behavior: none;
+	}
 	:focus-visible {
 		outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring);
 		outline-offset: var(--books-focus-offset);
