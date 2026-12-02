@@ -141,7 +141,7 @@ with a passkey, and works as their grant.
 | `viewer` | Read the Journal, the documents, and the reports. Open the browser Ledger. |
 | `bookkeeper` | Also post and reverse entries, save Contacts, work with Invoices and Bills, record payments and credits, and import bank CSVs. |
 | `accountant` | Also change the Books settings and chart, close and reopen periods, write off Invoices, review entries, and post a manual entry with the source `invoice`, `bill`, or `customer_credit` or with a line on the receivable, payable, or customer credit account of the Books. |
-| `owner` | Also grant and revoke access, read the access records, and turn `dualControl` on and off. |
+| `owner` | Also grant and revoke access, read the access records, and turn `dualControl` and `productFeedback` on and off. |
 
 `grant_access` returns the token of the new grant once. The Worker keeps its
 hash. Use it for an agent, and for a person who works through a tool with a
@@ -1296,7 +1296,17 @@ and the routes of the Documents page: a POST under `/ledger/api/uploads` and
 write takes a JSON body and runs as the grant of the session. The file of an
 upload goes to the signed URL, not to these routes. The page CSP allows scripts
 from the Worker only, and connections to the Worker, to the GitHub API for
-the version notice, and to `buildplusbooks.com` for feedback.
+the version notice. It allows a connection to `buildplusbooks.com` only
+while product feedback is on.
+
+Product feedback is off by default. While it is off, the Books send nothing
+to Build Plus Books: the app shows no Feedback dialog, the page CSP names no
+inbox, and the agent skill sends no feedback about these Books. An owner
+turns it on under **Settings** > **Books**, or with `productFeedback: true`
+in `configure_books`, and the change log records the change. With it on, a
+person can send a bug report or a feature request from the sidebar. The
+inbox receives the type, the title, and the description that the person
+wrote, and no record of the Books.
 
 ## Sign in to the browser
 

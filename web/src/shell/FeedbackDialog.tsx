@@ -137,7 +137,9 @@ export function FeedbackDialog({ children }: { children: ReactNode }) {
 										/>
 									</label>
 								</fieldset>
-								<p id="feedback-example-hint" className="text-muted-foreground mt-1.5 text-xs">Use fictional examples for bookkeeping details.</p>
+								<p id="feedback-example-hint" className="text-muted-foreground mt-1.5 text-xs">
+									Build Plus Books receives the type, the title, and the description, and nothing else from these Books. Use fictional examples for bookkeeping details.
+								</p>
 								{submission.isError ? <p role="alert" className="text-destructive mt-3 text-detail">{submission.error.message}</p> : null}
 								<div className="mt-4 flex items-center justify-end gap-2">
 									<Dialog.Close type="button" className={`${secondaryButton} h-9`}>{submission.isPending ? 'Close' : 'Cancel'}</Dialog.Close>

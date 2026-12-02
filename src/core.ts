@@ -146,6 +146,8 @@ export const configureBooksSchema = z.object({
   postedCoding: postedCoding.optional(),
   dualControl: z.boolean().optional()
     .describe("Dual control, off by default. With it on, a close checks that each manual entry of the period has a review by a grant that did not post it, a reconciliation completes by a grant that posted no line of the account in its period, and a close over a failed check needs an owner. Only an owner changes it."),
+  productFeedback: z.boolean().optional()
+    .describe("Product feedback, off by default. With it off, the browser app shows no Feedback dialog, its page allows no connection to buildplusbooks.com, and an agent sends no feedback about these Books. With it on, a person can send a bug report or a feature request that they wrote to the Build Plus Books inbox. Only an owner changes it."),
   documentRetentionYears: z.number().int().min(0).max(100).optional()
     .describe("How many years the Books keep a stored document after the fiscal year in which it was stored, 7 by default. A change applies to the documents stored after it. purge_document is refused before that date."),
   reportBasis: reportBasis.optional()
@@ -229,6 +231,7 @@ const booksSchema = z.object({
   postedCoding,
   reportBasis,
   dualControl: z.boolean(),
+  productFeedback: z.boolean(),
   documentRetentionYears: z.number().int(),
 });
 export type Books = z.infer<typeof booksSchema>;
@@ -251,6 +254,7 @@ const booksJson = `
     'timeZone', time_zone, 'fiscalYearStartMonth', fiscal_year_start_month, 'business', json(business),
     'postedCoding', posted_coding, 'reportBasis', report_basis,
     'dualControl', json(CASE WHEN dual_control = 1 THEN 'true' ELSE 'false' END),
+    'productFeedback', json(CASE WHEN product_feedback = 1 THEN 'true' ELSE 'false' END),
     'documentRetentionYears', document_retention_years
   ) FROM books WHERE id = 1
 `;
@@ -502,17 +506,22 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
     postedCoding: setting(config.postedCoding, existing?.postedCoding, "open_periods"),
     reportBasis: setting(config.reportBasis, existing?.reportBasis, null),
     dualControl: setting(config.dualControl, existing?.dualControl, false),
+    productFeedback: setting(config.productFeedback, existing?.productFeedback, false),
     documentRetentionYears: setting(config.documentRetentionYears, existing?.documentRetentionYears, 7),
   };
   // Dual control limits what an accountant does alone, so an accountant does not turn it on or off.
   if (books.dualControl !== (existing?.dualControl ?? false) && !hasRole(currentActor(), "owner")) {
     throw new LedgerError("Only an owner changes the dualControl setting.", 403);
   }
+  // Feedback leaves the Books for buildplusbooks.com, so the owner decides it.
+  if (books.productFeedback !== (existing?.productFeedback ?? false) && !hasRole(currentActor(), "owner")) {
+    throw new LedgerError("Only an owner changes the productFeedback setting.", 403);
+  }
   statements.push(db.prepare(`
     INSERT INTO books (id, name, currency, currency_scale, receivable_account_id, tax_payable_account_id,
       payable_account_id, customer_credit_account_id, time_zone, fiscal_year_start_month, business, posted_coding,
-      report_basis, dual_control, document_retention_years)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      report_basis, dual_control, document_retention_years, product_feedback)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name, currency = excluded.currency, currency_scale = excluded.currency_scale,
       receivable_account_id = excluded.receivable_account_id,
@@ -521,12 +530,13 @@ export async function configureBooks(db: D1Database, input: BooksInput): Promise
       customer_credit_account_id = excluded.customer_credit_account_id,
       time_zone = excluded.time_zone, fiscal_year_start_month = excluded.fiscal_year_start_month,
       business = excluded.business, posted_coding = excluded.posted_coding, report_basis = excluded.report_basis,
-      dual_control = excluded.dual_control, document_retention_years = excluded.document_retention_years
+      dual_control = excluded.dual_control, document_retention_years = excluded.document_retention_years,
+      product_feedback = excluded.product_feedback
   `).bind(
     books.name, books.currency, books.currencyScale, books.receivableAccountId, books.taxPayableAccountId,
     books.payableAccountId, books.customerCreditAccountId, books.timeZone, books.fiscalYearStartMonth,
     JSON.stringify(books.business), books.postedCoding, books.reportBasis, Number(books.dualControl),
-    books.documentRetentionYears,
+    books.documentRetentionYears, Number(books.productFeedback),
   ));
 
   if (config.removeAccounts) {

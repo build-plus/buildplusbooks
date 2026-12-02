@@ -21,6 +21,8 @@ export type BrowserConfig = {
 		postedCoding: 'fixed' | 'open_periods' | 'any_period'
 		/** The basis the owner files taxes on, or null when unknown. Reports use accrual unless the reader chooses cash. */
 		reportBasis: 'accrual' | 'cash' | null
+		/** Whether a person can send product feedback to buildplusbooks.com. Off by default, and only an owner changes it. */
+		productFeedback: boolean
 	} | null
 	/** The current day of the Books in their time zone: YYYY-MM-DD. */
 	today: string

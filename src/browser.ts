@@ -69,8 +69,11 @@ export function queryOf(url: URL) {
 	return Object.fromEntries([...url.searchParams].filter(([, value]) => value !== ''))
 }
 
-/** The settings that the browser changes: today the coding of posted entries. */
-export const browserSettingsSchema = z.strictObject({ postedCoding: z.enum(['fixed', 'open_periods', 'any_period']) })
+/** The settings that the browser changes: the coding of posted entries, and whether the Books send product feedback. */
+export const browserSettingsSchema = z.strictObject({
+	postedCoding: z.enum(['fixed', 'open_periods', 'any_period']).optional(),
+	productFeedback: z.boolean().optional(),
+}).refine((settings) => Object.values(settings).some((value) => value !== undefined))
 
 /** The settings of the Books for the browser, with the grant of the person who signed in. */
 export async function readConfig(db: D1Database, actor: Actor, documents: BrowserConfig['documents']): Promise<BrowserConfig> {
@@ -89,6 +92,7 @@ export async function readConfig(db: D1Database, actor: Actor, documents: Browse
 			customerCreditAccountId: books.customerCreditAccountId,
 			postedCoding: books.postedCoding,
 			reportBasis: books.reportBasis ?? null,
+			productFeedback: books.productFeedback,
 		},
 		today: dayIn(books?.timeZone ?? 'UTC'),
 		closedThrough: config.closedThrough,

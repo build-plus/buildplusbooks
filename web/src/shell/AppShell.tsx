@@ -115,7 +115,7 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 			</div>
 			<div className="shrink-0 space-y-2 border-t-thin px-4 py-3">
 				<VersionNotice />
-				<FeedbackTrigger />
+				{books.books.productFeedback ? <FeedbackTrigger /> : null}
 				<form method="post" action="/ledger/logout">
 					<button type="submit" className="text-muted-foreground hover:text-foreground -mx-1 flex items-center gap-2 rounded-sm px-1 py-0.5 text-xs">
 						<LogOut className="size-3.5" />

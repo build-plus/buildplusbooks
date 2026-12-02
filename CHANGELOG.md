@@ -6,13 +6,16 @@
 
 - **Statement imports keep their source files.** An `import_bank_csv` post now needs the `DOCUMENTS` R2 bucket; without it a post is refused and a preview still works. Before the first row of a call changes, the Worker stores the CSV text and links it to the fingerprint of the file. A post takes `sourceDocumentIds` (up to five statement PDFs or CSVs uploaded with `create_upload` or `npm run upload`), checks that their bytes are still in the bucket, and links them to the import, so `get_journal_entry` lists the original statement with each row. `npm run import:bank` uploads the original file before the first part posts (also for a file that does not split) and reads it as strict UTF-8, so a file in another encoding is refused rather than altered. A CSV whose earlier copy was purged is refused, and a stored CSV whose bytes are missing from the bucket is written again.
 - `npm run deploy:book` stops with a message when R2 is not turned on for the Cloudflare account, instead of deploying with no bucket. `--no-documents` still deploys with no bucket.
+- **Product feedback is opt-in.** A new setting of the Books, `productFeedback`, is off by default, and only an owner changes it, under **Settings** > **Books** or with `configure_books`. While it is off, the sidebar has no Feedback dialog, the page CSP allows no connection to `buildplusbooks.com`, and the agent skill sends no feedback about the Books. The dialog now states that the inbox receives the type, the title, and the description only.
 - **Search the whole Books.** ⌘K (Ctrl+K off macOS), or **Search** in the header of each page, opens a menu that finds pages and Ledger Accounts as you type, and Journal Entries, Invoices, Bills, Contacts, documents, and scenarios from one request, `GET /ledger/api/search?q=`. Exact matches (an entry number, an Invoice or Bill number, an amount, an email) go first. A group with more than six matches ends with **See all**, which opens its page with the same search. The menu is Base UI's Autocomplete in a Dialog, with no new dependency.
 - The searches of the Invoices and Payables pages also match the description of a line and the total, such as `drywall` or `$1,250.00`. The Invoices, Payables, Contacts, and Scenarios pages keep their search in the URL as `?q=`.
 - A document link `/ledger/documents/all?document=<id>` selects the document, and `GET /ledger/api/documents/<id>` reads one document.
 
 ### Upgrade
 
-Books deployed with no bucket can no longer post statements. Turn on R2 for the Cloudflare account and run `npm run deploy:book` again to add `ledger-<slug>-documents`. No migration.
+Books deployed with no bucket can no longer post statements. Turn on R2 for the Cloudflare account and run `npm run deploy:book` again to add `ledger-<slug>-documents`.
+
+The deploy applies migration `0027_product_feedback.sql`, which adds one column and turns product feedback off. To keep the Feedback dialog, an owner turns it on under **Settings** > **Books**.
 
 ## 0.5.1
 

@@ -42,6 +42,56 @@ export function SettingsPage() {
 	return <TabbedPage title="Settings" path="/settings" tabs={tabs} />
 }
 
+/**
+ * Whether these Books send product feedback to buildplusbooks.com. It is off
+ * until an owner turns it on. The page CSP follows the setting, so a change
+ * loads the page again.
+ */
+function FeedbackSetting() {
+	const books = useBooks()
+	const owner = books.role === 'owner'
+	const on = books.books.productFeedback
+	const save = useMutation({
+		mutationFn: saveSettings,
+		onSuccess: () => window.location.reload(),
+	})
+	return (
+		<section aria-labelledby="feedback-title">
+			<h2 id="feedback-title" className="text-base font-semibold">Product feedback</h2>
+			<p className="text-muted-foreground mt-1 text-detail">
+				These Books send nothing to Build Plus Books while this is off. With it on, the sidebar shows Feedback, and a person can send a bug report or a feature request that they wrote to
+				buildplusbooks.com. No record of the Books goes with it.
+			</p>
+			<label className="mt-4 flex items-start gap-3 rounded-lg border-thin px-4 py-3">
+				<input
+					type="checkbox"
+					className="mt-0.5 size-4 shrink-0"
+					checked={save.isPending || save.isSuccess ? !on : on}
+					disabled={!owner || save.isPending || save.isSuccess}
+					onChange={(event) => save.mutate({ productFeedback: event.currentTarget.checked })}
+				/>
+				<span className="min-w-0">
+					<span className="block text-sm font-medium">
+						Allow feedback to Build Plus Books
+						<span className="text-muted-foreground ml-1.5 text-xs font-normal">Off by default</span>
+					</span>
+					<span className="text-muted-foreground block text-detail">{on ? 'People with access to these Books can send feedback.' : 'The app has no Feedback dialog and its page allows no connection to buildplusbooks.com.'}</span>
+				</span>
+			</label>
+			<p role="status" className="mt-2 min-h-5 text-detail">
+				{!owner ? (
+					<span className="text-muted-foreground flex items-center gap-1.5">
+						<Lock className="size-3.5" />
+						Only an owner changes this. {books.viewer} has the role {books.role}.
+					</span>
+				) : save.isError ? (
+					<span className="text-destructive">{save.error.message}</span>
+				) : null}
+			</p>
+		</section>
+	)
+}
+
 function BooksSettings() {
 	const books = useBooks()
 	const client = useQueryClient()
@@ -50,7 +100,7 @@ function BooksSettings() {
 		mutationFn: saveSettings,
 		onSuccess: (config) => client.setQueryData(configQuery.queryKey, config),
 	})
-	const current = save.isPending && save.variables ? save.variables.postedCoding : books.books.postedCoding
+	const current = save.isPending && save.variables?.postedCoding ? save.variables.postedCoding : books.books.postedCoding
 	const account = (id: string | null) => (id ? books.accountName(id) : 'Not set')
 	return (
 		<>
@@ -106,13 +156,14 @@ function BooksSettings() {
 							Only an accountant or an owner changes this.{' '}
 							{books.viewer} has the role {books.role}.
 						</span>
-					) : save.isError ? (
+					) : save.isError && save.variables.postedCoding ? (
 						<span className="text-destructive">{save.error.message}</span>
-					) : save.isSuccess ? (
+					) : save.isSuccess && save.variables.postedCoding ? (
 						<span className="text-muted-foreground">Saved. The change log records it.</span>
 					) : null}
 				</p>
 			</section>
+			<FeedbackSetting />
 			<section aria-labelledby="books-title">
 				<div className="flex items-center gap-2">
 					<h2 id="books-title" className="text-base font-semibold">Books</h2>

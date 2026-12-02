@@ -206,8 +206,13 @@ treatment that the owner confirmed and the checks that prove it. Find scenarios 
 
 ## Send product feedback
 
-If the user asks to send a bug report or feature request, show the exact text
-and get their approval. Use fictional values for any examples. Keep private
+Product feedback is off by default. Read `productFeedback` in
+`get_books_config` first. While it is `false`, send no feedback about these
+Books, and tell the user that an owner turns it on under **Settings** >
+**Books** or with `configure_books`.
+
+If it is `true` and the user asks to send a bug report or feature request,
+show the exact text and get their approval. Use fictional values for any examples. Keep private
 accounting data, scenario definitions, credentials, and personal data in the
 user's environment.
 

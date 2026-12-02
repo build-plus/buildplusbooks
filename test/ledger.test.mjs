@@ -1819,7 +1819,9 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const page = await fetch(url + '/ledger/contacts', { headers: { Cookie: cookie } })
 		assert.equal(page.status, 200)
 		assert.match(page.headers.get('content-security-policy'), /script-src 'self'/)
-		assert.match(page.headers.get('content-security-policy'), /connect-src [^;]*https:\/\/buildplusbooks\.com\/api\/feedback(?:;| )/)
+		// Product feedback is off until an owner turns it on, and the page then allows no connection to the inbox.
+		assert.equal((await call('get_books_config')).books.productFeedback, false)
+		assert.doesNotMatch(page.headers.get('content-security-policy'), /buildplusbooks\.com/)
 		const html = await page.text()
 		assert.match(html, /<div id="root">/)
 		const script = html.match(/src="(\/ledger\/assets\/[^"]+\.js)"/)?.[1]
@@ -1903,6 +1905,16 @@ test('Accounting scenarios on the Worker and its D1 database', { timeout: 300_00
 		const [change] = (await viewer.call('list_changes', { entityType: 'books', grantId: browserAccountant.grant.id })).changes
 		assert.deepEqual([change.before, change.after], [{ postedCoding: before }, { postedCoding: 'any_period' }])
 		assert.equal((await settings(accountantCookie, { postedCoding: before })).status, 200)
+		// Only an owner turns product feedback on. The page then allows the inbox, and the change log records it.
+		assert.equal((await settings(accountantCookie, {})).status, 400)
+		assert.equal((await settings(accountantCookie, { productFeedback: true })).status, 403)
+		assert.equal((await call('get_books_config')).books.productFeedback, false)
+		assert.equal((await call('configure_books', { productFeedback: true })).books.productFeedback, true)
+		const feedbackPage = await fetch(url + '/ledger/contacts', { headers: { Cookie: accountantCookie } })
+		assert.match(feedbackPage.headers.get('content-security-policy'), /connect-src [^;]*https:\/\/buildplusbooks\.com\/api\/feedback(?:;| )/)
+		assert.equal((await (await fetch(url + '/ledger/api/config', { headers: { Cookie: accountantCookie } })).json()).books.productFeedback, true)
+		assert.equal((await call('configure_books', { productFeedback: false })).books.productFeedback, false)
+		assert.doesNotMatch((await fetch(url + '/ledger/contacts', { headers: { Cookie: accountantCookie } })).headers.get('content-security-policy'), /buildplusbooks\.com/)
 		// A revoke ends the sessions of the grant, and the passkey of the person opens nothing.
 		await call('revoke_access', { grantId: browserAccountant.grant.id, reason: 'The browser settings test ended' })
 		assert.equal((await settings(accountantCookie, { postedCoding: 'fixed' })).status, 401)

@@ -236,11 +236,13 @@ const balanceSources = ['invoice', 'bill', 'customer_credit']
 async function appPage(url: URL, env: Env) {
 	const page = env.ASSETS && await env.ASSETS.fetch(new Request(new URL('/', url)))
 	if (!page?.ok) return html(renderNotice({ title: 'This Worker has no browser app', text: 'Run npm run build:web and deploy again.' }), 503)
+	// The page reaches the feedback inbox only while an owner has product feedback on.
+	const feedback = (await currentBooks(env.DB))?.productFeedback
 	return new Response(page.body, {
 		headers: {
 			...securityHeaders,
 			'Content-Type': 'text/html; charset=utf-8',
-			'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com https://buildplusbooks.com/api/feedback; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+			'Content-Security-Policy': `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://api.github.com${feedback ? ' https://buildplusbooks.com/api/feedback' : ''}; manifest-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
 		},
 	})
 }

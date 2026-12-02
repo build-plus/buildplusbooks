@@ -141,7 +141,7 @@ export const scenarioQuery = (id: string) =>
 export const checkScenarios = (id?: string, periodEnd?: string) =>
 	write<ScenarioChecks>(id ? `scenario-checks/${encodeURIComponent(id)}` : 'scenario-checks', periodEnd ? { periodEnd } : undefined)
 
-export type Settings = { postedCoding: NonNullable<BrowserConfig['books']>['postedCoding'] }
+export type Settings = Partial<Pick<NonNullable<BrowserConfig['books']>, 'postedCoding' | 'productFeedback'>>
 
 type Refusal = { error?: string; reauth?: boolean }
 
