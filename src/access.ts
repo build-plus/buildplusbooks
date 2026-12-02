@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { type Actor, currentActor, roles } from './actor'
 import { LedgerError } from './core'
+import { endMcpOAuthOfGrantStatements } from './mcp-oauth'
 
 /**
  * Access to the Books. An owner grants a role to a person or an agent and
@@ -144,6 +145,7 @@ export async function revokeAccess(db: D1Database, input: z.infer<typeof revokeA
 			`).bind(now, currentActor().id, input.reason, grant.id),
 			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE grant_id = ?2 AND ended_at IS NULL').bind(now, grant.id),
 			db.prepare("UPDATE verifications SET used_at = ?1 WHERE grant_id = ?2 AND type = 'invite' AND used_at IS NULL").bind(now, grant.id),
+			...endMcpOAuthOfGrantStatements(db, grant.id),
 		])
 	} catch (error) {
 		if (error instanceof Error && error.message.includes('access_grant_fixed')) {

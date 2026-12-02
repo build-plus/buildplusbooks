@@ -3,7 +3,7 @@ import { hasRole, runAs } from './actor'
 import { LedgerError } from './core'
 import { boundedText, html, json, jsonBody, jsonError, ledgerPage, redirect } from './http'
 import { emailOf, type MailEnv, mailSender, type MailSender, mailSettingsSchema, mailState, saveMailSettings } from './mail'
-import { disconnectMcpOAuth, readMcpOAuthSettings, setMcpOAuthEnabled } from './mcp-oauth'
+import { disconnectMcpOAuth, endMcpOAuthOfGrantStatements, readMcpOAuthSettings, setMcpOAuthEnabled } from './mcp-oauth'
 import {
 	authenticationOptions,
 	passkeyName,
@@ -36,7 +36,6 @@ import {
 import {
 	clientKey,
 	endSession,
-	endSessionsOfPerson,
 	failureWait,
 	hasRecentPasskey,
 	isNewSession,
@@ -439,7 +438,11 @@ export async function serveAccount(request: Request, url: URL, env: AuthEnv, ses
 	}
 
 	if (path === 'account/sign-out-everywhere') {
-		await endSessionsOfPerson(db, session.personId)
+		await db.batch([
+			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE person_id = ?2 AND ended_at IS NULL')
+				.bind(new Date().toISOString(), session.personId),
+			...endMcpOAuthOfGrantStatements(db, session.actor.id),
+		])
 		return json({ signedOut: true }, 200, { 'Set-Cookie': sessionCookie('', 0, url) })
 	}
 	if (path === 'account/passkeys/options' || path === 'account/passkeys') {

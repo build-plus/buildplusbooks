@@ -3,6 +3,7 @@ import { actorOfToken, type GrantRow, grantSelect, rootActor } from './access'
 import { type Actor, currentActor, roles } from './actor'
 import { LedgerError } from './core'
 import { emailOf, type MailSender } from './mail'
+import { endMcpOAuthOfGrantStatements } from './mcp-oauth'
 import { randomSecret, sha256 } from './session'
 
 /**
@@ -278,6 +279,7 @@ export async function changeRole(
 			db.prepare('UPDATE access_grants SET revoked_at = ?1, revoked_by = ?2, revoke_reason = ?3 WHERE id = ?4 AND revoked_at IS NULL')
 				.bind(now, actor.id, reason, grant.id),
 			db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE grant_id = ?2 AND ended_at IS NULL').bind(now, grant.id),
+			...endMcpOAuthOfGrantStatements(db, grant.id),
 			await grantStatement(db, { id: grantId, name: grant.name, role: input.role, note: grant.note, grantedBy: actor.id }),
 			db.prepare('INSERT INTO person_grants (grant_id, person_id, linked_at, linked_by) VALUES (?1, ?2, ?3, ?4)')
 				.bind(grantId, grant.personId, now, actor.id),

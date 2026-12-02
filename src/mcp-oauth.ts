@@ -89,13 +89,30 @@ export async function readMcpOAuthSettings(db: D1Database, url: URL, grantId: st
 
 export async function setMcpOAuthEnabled(db: D1Database, enabled: boolean, grantId: string) {
 	const owner = 'EXISTS (SELECT 1 FROM access_grants WHERE id = ?1 AND role = \'owner\' AND revoked_at IS NULL)'
-	const change = db.prepare(`UPDATE mcp_oauth_settings SET enabled = ?2 WHERE id = 1 AND ${owner}`).bind(grantId, Number(enabled))
-	const [updated] = await db.batch(enabled ? [change] : [
+	const next = Number(enabled)
+	const logChange = db.prepare(`
+		INSERT INTO change_log (changed_at, changed_by, entity_type, entity_id, action, before, after)
+		SELECT ?3, ?1, 'books', 'books', 'configure',
+			json_object('mcpOAuthEnabled', json(CASE WHEN enabled = 1 THEN 'true' ELSE 'false' END)),
+			json_object('mcpOAuthEnabled', json(CASE WHEN ?2 = 1 THEN 'true' ELSE 'false' END))
+		FROM mcp_oauth_settings WHERE id = 1 AND enabled != ?2 AND ${owner}
+	`).bind(grantId, next, new Date().toISOString())
+	const change = db.prepare(`UPDATE mcp_oauth_settings SET enabled = ?2 WHERE id = 1 AND ${owner}`).bind(grantId, next)
+	const [, updated] = await db.batch(enabled ? [logChange, change] : [
+		logChange,
 		change,
 		db.prepare(`DELETE FROM mcp_oauth_requests WHERE ${owner}`).bind(grantId),
 		db.prepare(`DELETE FROM mcp_oauth_connections WHERE ${owner}`).bind(grantId),
 	])
 	return Boolean(updated?.meta.changes)
+}
+
+/** Statements that remove every pending OAuth approval and active OAuth connection of a grant. */
+export function endMcpOAuthOfGrantStatements(db: D1Database, grantId: string) {
+	return [
+		db.prepare('DELETE FROM mcp_oauth_requests WHERE grant_id = ?1').bind(grantId),
+		db.prepare('DELETE FROM mcp_oauth_connections WHERE grant_id = ?1').bind(grantId),
+	]
 }
 
 export async function disconnectMcpOAuth(db: D1Database, url: URL, grantId: string, id: string) {
