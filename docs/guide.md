@@ -212,8 +212,8 @@ copy.
 - Reconciliation: `record_statement_balance`, `reconcile_account`,
   `reopen_reconciliation`, `list_reconciliations`. See
   [Reconcile a bank account](#reconcile-a-bank-account).
-- Close: `get_close_status`, `close_period`, `reopen_period`,
-  `review_journal_entries`.
+- Close: `get_close_status`, `acknowledge_close_items`, `close_period`,
+  `reopen_period`, `review_journal_entries`.
 - Seals: `seal_journal` stores a hash of the entries posted after the latest
   seal, and `verify_journal` checks each seal against the entries. See
   [Seals of the Journal](./decisions/access-and-attribution.md#seals-of-the-journal).
@@ -475,8 +475,17 @@ options file. Use one action per row.
 | Action | Row fields |
 | --- | --- |
 | Post a new transaction | `rowNumber` and one of `offsetAccountId`, `invoiceId`, or `billId`. With `offsetAccountId`, add `contactId` to name the customer or supplier. |
+| Post a coding suggestion | `rowNumber` and `acceptSuggestion` (`"rule"`, `"history_high"`, or `"history_medium"`, or `{ tier, rule?, lines? }`) in place of `offsetAccountId`, `contactId`, and `coding`. The Worker recomputes the suggestion, refuses the row with the current suggestion if it changed, and records the rule, revision, and tier on the statement row. |
 | Link the other side of a transfer | `rowNumber` and the suggested `matchJournalLineId` |
 | Correct a changed bank ID | `rowNumber`, the current `replaceJournalEntryId`, and the intended account, Invoice, or Bill |
+
+In preview mode, each `ready`, `reversed_transaction`, and `possible_match` row
+includes `payeeKey` and a deterministic `suggestion` with `evidence` across five
+tiers: `match` (unmatched Journal Line candidate), `rule` (lowest-priority
+active `statement_rule` check with `code`), `history_high` (3+ agreeing two-line
+rows of the same account and payee key in the prior 12 months, following
+reclasses), `history_medium` (1–2 agreeing rows or at least 2/3 of 3+ rows), and
+`needs_review` (no match/rule/history or conflicting rules).
 
 For a possible match that represents a separate transaction, set
 `postAsSeparate` on the selected row. For a possible duplicate from another
@@ -653,27 +662,46 @@ payable account with no Invoice or Bill as their source net to zero. It
 also checks that each account with `reconcile` and no `reconcileFrom` after
 the period end has a reconciliation that covers the period end: it starts on or before the day after it, ends on or
 after it, and nothing dated through the period end changed after it
-(`bank_accounts_reconciled`). It runs each
-[custom scenario](#custom-accounting-scenarios) of the Books, and a scenario
-that fails is in `scenarioIds` of the check `scenarios_pass`. Books with no
-custom scenario pass it. `get_close_status({periodEnd})` runs the checks and writes nothing. A
-failed check stops the close unless the request sets `acceptFailedChecks` and
-gives its reason in `note`. No close accepts a Journal that does not balance.
+(`bank_accounts_reconciled`). It runs each active
+[custom scenario](#custom-accounting-scenarios) of the Books for the period and
+folds results by check severity into three close checks: `scenarios_pass`
+(`severity: "blocking"`, failing `scenarioIds`, `ruleKeys`, and `items`),
+`review_items` (`severity: "review"`, each failing item with its latest
+acknowledgment and `stale` flag), and `scenario_info` (`severity: "info"`,
+shown without stopping the close). Books with no custom scenario pass
+`scenarios_pass`. `get_close_status({periodEnd})` runs the checks and writes
+nothing.
+
+A failed `blocking` check stops the close unless the request sets
+`acceptFailedChecks` and gives its reason in `note`. No close accepts a Journal
+that does not balance. A failed `review` check (`review_items`) always stops the
+close until an accountant records a per-item explanation (10 to 2,000
+characters) with `acknowledge_close_items({ periodEnd, items })`;
+`acceptFailedChecks` never covers review items. Acknowledgments store the item's
+fingerprint, so a late entry that changes the item's amounts marks it stale
+until re-acknowledged, while changing only scenario thresholds does not.
+Reopening a close preserves acknowledgments for that period end so a subsequent
+close reuses those whose fingerprints still match.
 
 With [document storage](#documents), the close also compares the stored
 files of the records of the period with the bucket (`documents_verified`).
-It is a review check, marked `review: true`: a missing or changed file is in
-`documentIds` of the check and in the close record, and it does not stop the
-close. `checksPass` covers the checks that stop a close, and
-`reviewChecksPass` the review checks.
+It has `severity: "info"`: a missing or changed file is in `documentIds` and
+`items` of the check and in the close record, and it does not stop the close.
+`get_close_status({periodEnd})` returns `checksPass` (`blocking`),
+`acknowledgedChecksPass` (`review`), and `infoChecksPass` (`info`;
+`reviewChecksPass` stays one release as a deprecated alias of
+`infoChecksPass`). Older close records written without `severity` normalize
+`review: true` (`documents_verified`) to `info` and every other check to
+`blocking`.
 
 With `dualControl: true` in the Books settings, the close also checks that
 each manual entry of the period has a review (`manual_entries_reviewed`): an
 accountant or an owner who did not post the entry records it with
-`review_journal_entries({entryIds, note})`. A reconciliation then completes
-by a grant that posted no line of the account in its period, and a close over
-a failed check needs an owner. Only an owner changes the setting. See
-[Dual control](./decisions/access-and-attribution.md#dual-control).
+`review_journal_entries({entryIds, note})`. A grant also cannot acknowledge a
+`review_items` entry (or account item) whose entry it posted, a reconciliation
+completes by a grant that posted no line of the account in its period, and a
+close over a failed blocking check needs an owner. Only an owner changes the
+setting. See [Dual control](./decisions/access-and-attribution.md#dual-control).
 
 The close record keeps the result of each check, the Balance Sheet totals at
 the period end, and the profit of the period. It keeps the IDs of the
@@ -950,7 +978,7 @@ a purged document whose object remains, and an object with no document. With
 `documentId` it also reads the bytes of one document and computes their hash.
 
 A close runs the same check for the documents of the records of its period,
-as the review check `documents_verified`. A review check is in the close
+as the `info` check `documents_verified`. An `info` check is in the close
 record and does not stop the close.
 
 To make R2 itself refuse a delete or an overwrite, add a bucket lock for the
@@ -1039,46 +1067,52 @@ call `upsert_accounting_scenario` with an ID, a title, and 1 to 50 checks.
 
 `rule`, `rationale`, `confirmedBy` with `confirmedOn`, and `tags` are
 optional. `confirmedBy` is the person who approved the rule. The grant that
-saved the revision is recorded apart. Each check takes an optional `label`
-that says what it proves. Amounts are integer strings in the minor units of
-the Books, and debits are positive.
+saved the revision is recorded apart. Every check takes an optional `label`,
+`key` (unique in its scenario, `[a-z0-9-]` up to 64 chars, required for coding
+checks and review kinds; older checks read as `#<index>`), `severity`
+(`blocking`, `review`, or `info`; default `blocking`), and `active` (default
+`true`; inactive checks do not run, code, or flag). Pass `dryRun: true` to
+`upsert_accounting_scenario` to validate and preview added or changed checks
+against real statement rows (last 12 months, including coding overlaps) and
+against the last closed and open periods without saving. Amounts are integer
+strings in the minor units of the Books, and debits are positive.
 
 | Kind | Fields | The check passes when |
 | --- | --- | --- |
-| `statement_rule` | `accountId`, `match`, `allowedAccountIds`, `minRows` | Each matching statement row has its other side in an allowed account, and at least `minRows` rows match |
+| `statement_rule` | `accountId` or `accountIds`, `match`, `allowedAccountIds` (optional with `code`), `code`, `minRows` | Each matching statement row has its other side in an allowed account after reclasses, and at least `minRows` rows match. With `code`, also suggests and posts matching rows on import. |
+| `large_entries` | `key`, `amount`, `scope`, `sources` (default manual entries) | No unreviewed entry in the period has a line in scope at or above `amount`. Entries reviewed in `journal_entry_reviews` are already satisfied. |
+| `new_counterpart` | `key`, `minRows` (default 3), `lookbackMonths` (default 12), `scope` (default Revenue & Expense) | No contact with at least `minRows` entries in the lookback posts to an account in scope that it did not use in the lookback. |
+| `unusual_balance` | `key`, `scope` (default Asset & Liability) | No account in scope has a balance at `periodEnd` opposite to its `normal_balance` (contra accounts pass naturally). |
+| `clearing_account` | `key`, `accountIds`, `tolerance` (default `0`), `maxAgeDays` | Each listed account ends within `tolerance` and, with `maxAgeDays`, stood at zero within that many days; failing items list up to 50 open lines since zero. |
+| `flux` | `key`, `scope` (default Revenue & Expense), `amount`, `percent`, `compare` (`prior_period`) | No account in scope moved by at least `amount` and `percent` from the prior period (or reached `amount` with no prior activity). Passes on the first close. |
 | `account_activity` | `accountId`, `from`, `to`, `expected` | The net amount of the lines of the account in the dates is `expected` |
 | `account_balance` | `accountId`, `asOf`, `expected` | The balance of the account from the first entry through the date is `expected` |
 | `profit_and_loss` | `from`, `to`, `metric`, `expected`, `basis` | The P&L total is `expected` |
 | `balance_sheet` | `asOf`, `metric`, `expected`, `basis` | The Balance Sheet total is `expected` |
 | `journal_entry` | `entryId`, `expected` | The entry has the `postingDate` and the ordered `lines` of `expected` |
 
-A statement rule is the guardrail for a classification. It reads each
-statement row linked to a line of `accountId` whose description has one of
-`match.descriptionIncludes`. The match ignores the case of the letters A to
-Z and uses no patterns. `match.from` and `match.to` limit the bank dates. The
-other side of a row is each other line of its Journal Entry, plus the lines of
-each entry that names that entry with the source `reclass`. A row that
-links a line of such a corrective entry, such as the savings side of a
-transfer that a reclass moved to the savings account, reads the entry that it
-corrects and each of its corrections the same way, with each other line of
-its own entry, such as a fee. Each line counts once. Each account with
-a net amount must be in `allowedAccountIds`. The rule covers rows that are
-imported later, so it fails on the day an import sends a matching row to
-another account. A failed rule lists each row that breaks it, at most 50, with
-its bank date, description, amount, entry, and net other side. A row that a
-later row replaced, a row recorded as a duplicate, and a row whose entry is
-reversed are not rows of the rule. Pin one Journal Entry with `journal_entry`
-only for a single decision, since a pinned entry says nothing about the next
-row.
+A `statement_rule` uses the shared statement matcher: ANDed fields
+(`descriptionIncludes`, `descriptionExcludes`, `payeeKeys`, `direction`,
+`amount` with `min`/`max` or `equals`, `from`/`to`, `dayOfMonth` where `31`
+matches the last day of short months, `sources`) plus optional ORed `any`
+groups, with no regular expressions. Every match needs at least one narrowing
+field. With `code` (`offsetAccountId` or a 2–10 line `split` with percentages
+and one `remainder: true`, plus optional `contactId`, `coding`, `memo` with
+`{description}`, `priority` 0–1000, and `autoPost`), the same check both codes
+new imports and guards the close. Call `list_accounting_scenarios({ accountId })`
+to read all active coding rules of a statement account flattened in priority
+order. See [Unified scenario rulebook](./decisions/rulebook.md).
 
-A Viewer lists scenarios and runs them. `run_accounting_scenarios({id})`
-returns the expected and actual value of each check for one scenario. Call
-it without an ID to run every scenario and get a summary with the failed
-checks. The previous name `run_accounting_scenario({id})` still works.
-The Books record each run from a tool call, close, or import with its grant, revision,
-and results. To revise a scenario, send its current revision as `expectedRevision` and include every
-check to keep. The Books keep each revision. Investigate a failure before you
-change an expectation, and change it only with the approval of the owner.
+A Viewer lists scenarios and runs them. `run_accounting_scenarios({id, periodEnd})`
+returns the expected and actual value (and up to 500 structured `items` on
+failure) of each check for one scenario; omit `periodEnd` to use the last month
+end after `closedThrough`. Call it without an ID to run every scenario and get a
+summary with failed checks. The previous name `run_accounting_scenario({id})`
+still works. The Books record each run from a tool call, close, import, or the
+Scenarios page with its grant, revision, and results. To revise a scenario, send
+its current revision as `expectedRevision` and include every check to keep. The
+Books keep each revision. Investigate a failure before you change an
+expectation, and change it only with the approval of the owner.
 
 ### The scenarios page
 

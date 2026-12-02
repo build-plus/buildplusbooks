@@ -114,10 +114,10 @@ hold, and the Worker also refuses it for a record in an open period.
 A person with the Cloudflare account can delete or replace an object, and
 the Books cannot stop it. `verify_documents` compares each row with the size
 and the SHA-256 checksum that R2 keeps for the object, and the close runs it
-for the documents of its period as a review check. A review check is in the
-close record and does not stop the close: a lost receipt should not hold the
-books of a month open. A bucket lock on the `sha256/` prefix makes R2 itself
-refuse a delete.
+for the documents of its period as an `info` check (`documents_verified`). An
+`info` check is in the close record and does not stop the close: a lost receipt
+should not hold the books of a month open. A bucket lock on the `sha256/`
+prefix makes R2 itself refuse a delete.
 
 ## The bucket is required for posting imports
 

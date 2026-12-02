@@ -83,23 +83,16 @@ source rows and protect against duplicates.
    for counts and exceptions. Use `previewRows` to inspect selected rows.
    Check the signs. A card purchase increases the liability with a credit.
    A card payment reduces the liability with a debit.
-3. Review the candidates before posting. Use `matchJournalLineId` to link a
-   statement row to an existing Journal Line. Use `replaceJournalEntryId`
-   only after the owner confirms the current entry and the replacement.
-   Override a possible duplicate only when you have evidence of a separate
-   transaction. Two sides of a transfer share one Journal Entry.
-   To move an imported amount to another account, post a Journal Entry
-   between the two accounts with the source
-   `{ "type": "reclass", "id": "<ID of the imported entry>" }`, dated on or
-   after that entry. Do not reverse the imported entry for that.
-   A preview row with `scenarioRules` is covered by a statement rule of a
-   custom scenario: post it to one of the `allowedAccountIds`. The Worker
-   refuses another account. Set `acceptScenarioMismatch` to the scenario ID
-   only after the owner approves that row.
-   After a reversal of an imported entry, the preview shows its row as
-   `reversed_transaction`. Post or match it again with `"repostReversed": true`.
-   If the row repeats another row, such as the same transaction in two
-   exports, record it with `mark_duplicate_statement_row` instead.
+3. Review the candidates and coding suggestions before posting. Each `ready`, `reversed_transaction`, and `possible_match` row returns `payeeKey` and a `suggestion` with `tier` (`match`, `rule`, `history_high`, `history_medium`, or `needs_review`) and `evidence`. Call `list_accounting_scenarios({ accountId })` to read all active coding rules of the account in one call.
+   - Use `matchJournalLineId` to link a `match` row to an existing Journal Line (or set `postAsSeparate: true` when it is a distinct transaction).
+   - Post `rule` rows with `autoPost: true` and `history_high` rows using `acceptSuggestion` (passing the tier string or `{ tier, rule, lines }`); the Worker recomputes the suggestion, refuses the row with the current suggestion if it changed, and records the rule, revision, and tier on the statement row.
+   - Show the owner the rest (`rule` with `autoPost: false`, `history_medium`, `needs_review`, and any `conflicts`), grouped by `payeeKey`, with the suggestion and `evidence`.
+   - When the owner gives the same coding answer for a payee twice, propose a coding check (`statement_rule` with `key` and `code`) in the scenario for that policy: run `upsert_accounting_scenario` with `dryRun: true`, show the rows it matches, where they went, any rows that would fail, and any overlapping coding rules, and save it only with the owner's confirmation in `confirmedBy` and `confirmedOn`. Never save or widen a rule without the owner's approval.
+   - Use `replaceJournalEntryId` only after the owner confirms the current entry and the replacement.
+   - Override a possible duplicate only when you have evidence of a separate transaction. Two sides of a transfer share one Journal Entry.
+   - To move an imported amount to another account, post a Journal Entry between the two accounts with the source `{ "type": "reclass", "id": "<ID of the imported entry>" }`, dated on or after that entry. Do not reverse the imported entry for that.
+   - A preview row with `scenarioRules` is covered by a statement rule of a custom scenario: post it to one of the `allowedAccountIds`. The Worker refuses another account. Set `acceptScenarioMismatch` to the scenario ID only after the owner approves that row.
+   - After a reversal of an imported entry, the preview shows its row as `reversed_transaction`. Post or match it again with `"repostReversed": true`. If the row repeats another row, such as the same transaction in two exports, record it with `mark_duplicate_statement_row` instead.
 4. After review, put the approved selections in `rows` and run the same CLI
    command. Read each outcome before you retry. Viewer access can preview.
    Use a Bookkeeper grant for writes.
@@ -172,9 +165,13 @@ Read `documents.stored` in `get_books_config`. When it is false, the Books keep 
 - Before a close, reconcile each account marked `reconcile` through the period end. The `bank_accounts_reconciled` check fails for an account with no reconciliation on or after the period end that nothing dated through the period end changed after, and lists it in `accountIds`. A reconciliation covers the period end when it starts on or before the day after it and ends on or after it, so a statement that ends after the period end covers it.
 - After each close, call `seal_journal` (while `unsealedEntries` is above zero, call it again) and give the owner the `hash` of the latest seal to keep outside the Books. Before a year-end package and when the owner asks whether the Books changed, call `verify_journal`. `verified: false` means that a sealed entry differs from the entry that was sealed: stop, post nothing, and tell the owner which entry numbers `failures` names.
 - Read `dualControl` in `get_books_config`. When it is true, each manual entry of a period needs a review before the close by an accountant or an owner who did not post it. `get_close_status` with `periodEnd` lists the entries that wait in the `manual_entries_reviewed` check. Review an entry that another grant posted with `review_journal_entries`: read it, check its accounts, amounts, date, and support, and say what you checked in `note`. Never ask for a second grant of your own to review your entries. A reconciliation then completes by a grant that posted no line of the account in its period, and a close with failed checks needs an owner.
-- Read the `scenarios_pass` check in `get_close_status({periodEnd})`. For a failed ID in `scenarioIds`, call `run_accounting_scenarios({id})` for the details. Resolve the failure or report it to the owner.
-- With document storage, the close runs `documents_verified` as a review check: it lists the documents of the period whose file is missing or changed in `documentIds`, and it does not stop the close. Tell the owner of each one before the close, and run `verify_documents` for the detail.
-- `acceptFailedChecks` needs the reason in `note`, and the owner's agreement. No close accepts a Journal that does not balance.
+- On the first close of the Books, offer a starter `"month-end-review"` scenario (with `severity: "review"` checks for `large_entries`, `new_counterpart`, `unusual_balance`, `clearing_account` if applicable, and `flux`), tuned with `upsert_accounting_scenario({ ..., dryRun: true })` against the last closed period and saved only with the owner's confirmation.
+- Read the folded scenario checks in `get_close_status({periodEnd})`:
+  - `scenarios_pass` (`severity: "blocking"`): lists failing blocking `scenarioIds`, `ruleKeys`, and `items`. Call `run_accounting_scenarios({id, periodEnd})` for details, and fix or report them to the owner.
+  - `review_items` (`severity: "review"`): lists every item of every failing review check with its latest acknowledgment and whether it is `stale`. For each unacknowledged or stale item, read the underlying Journal Lines (for example with `get_account_ledger` using the item's `currentPeriod` and `priorPeriod`), draft a plain-language explanation, and bring the drafts to an accountant to record with `acknowledge_close_items({ periodEnd, items: [{ key, note }] })` (notes are 10 to 2,000 characters; under `dualControl`, a grant cannot acknowledge an item whose entry or account entry it posted). `acceptFailedChecks` never covers `review_items`.
+  - `scenario_info` and, with document storage, `documents_verified` (`severity: "info"`): shown and kept with the close without stopping it. Tell the owner about any missing or changed document in `documentIds` and run `verify_documents` for details.
+- `get_close_status({periodEnd})` returns `checksPass` (`blocking`), `acknowledgedChecksPass` (`review`), and `infoChecksPass` (`info`; `reviewChecksPass` is a deprecated alias of `infoChecksPass`).
+- `acceptFailedChecks` applies only to `blocking` checks, needs the reason in `note`, and needs the owner's agreement. No close accepts a Journal that does not balance.
 - Close only when the owner asks. `close_period` needs the accountant role and the last day of a period that has ended in the time zone of the Books. Resolve a failed check first. Issue, approve, or move a draft Invoice or Bill dated in the period. Give each receivable and payable line its document as the source, or reverse a line that has none. Use `acceptFailedChecks` only when the owner accepts the failed check, and say so in the `note`.
 - After a close, no entry, reversal, document, or bank row posts on or before the closed-through date. Post a late event in the open period with the original date as `eventDate`. For a bank CSV row, set `postingDate` on the selected row.
 - Reopen only when the owner asks. `reopen_period` takes the closed-through date and a reason. Post the correction, then close the period again. Each close and reopen stays in the close records with its grant.
@@ -190,24 +187,13 @@ treatment that the owner confirmed and the checks that prove it. Find scenarios 
 `list_accounting_scenarios`. Run a relevant scenario with
 `run_accounting_scenarios({id})` to read its rule and full checks.
 
-1. When the owner confirms a treatment, save it as a scenario with
-   `upsert_accounting_scenario` and an Accountant grant. Choose a stable ID.
-   Fill in `rule`, `rationale`, `confirmedBy`, and `confirmedOn` from their
-   words, and give each check a `label`. Prefer a `statement_rule` for a
-   classification: `accountId` is the account of the statement,
-   `match.descriptionIncludes` holds texts of the bank description,
-   `allowedAccountIds` holds the accounts that the rows go to, and `minRows`
-   is the number of rows that you know match, so a rule that matches nothing
-   does not pass. Prefer an `account_activity`, `account_balance`, or report
-   check for an agreed total. Pin one Journal Entry with a `journal_entry`
-   check only for a single decision, such as a reclass.
-2. Use revision zero for a new ID. To edit a scenario, read its checks and
-   its current revision with `run_accounting_scenarios({id})`, and send every check
-   that the owner wants to keep with `expectedRevision`.
-3. Run all scenarios with `run_accounting_scenarios` for a full audit. The
-   close preview already evaluates them. Report each failure with the expected
-   value, the actual value, and the rows of a failed statement rule. A Viewer
-   can run checks. Each run is recorded.
+1. When the owner confirms a treatment, coding rule, or close review policy, save it as a scenario with `upsert_accounting_scenario` and an Accountant grant. Choose a stable scenario ID, give each check a unique `key` (required for coding checks and review kinds), set `severity` (`blocking`, `review`, or `info`; default `blocking`), and keep `active: true` (set `active: false` to retire a check without erasing history). Fill in `rule`, `rationale`, `confirmedBy`, and `confirmedOn` from the owner's words, and give each check a `label`.
+   - Prefer `statement_rule` for classifications and auto-coding: specify `accountId` (or `accountIds`), a narrowing `match` (`descriptionIncludes`, `descriptionExcludes`, `payeeKeys`, `direction`, `amount`, `from`/`to`, `dayOfMonth`, `sources`, `any`), `allowedAccountIds` (optional when `code` is given), optional `code` (`offsetAccountId` or `split` with percentages and one `remainder: true`, optional `contactId`, `coding`, `memo` with `{description}`, `priority`, `autoPost`), and optional `minRows`.
+   - Use review check kinds (`large_entries`, `new_counterpart`, `unusual_balance`, `clearing_account`, `flux`) with `severity: "review"` for period-end close checks.
+   - Use `account_activity`, `account_balance`, or report checks for agreed totals, and `journal_entry` only for a single pinned decision.
+   - Run `upsert_accounting_scenario` with `dryRun: true` first to preview matched rows, destinations, violations, overlapping coding rules, and review items for the last closed and open periods without writing.
+2. Use revision zero for a new ID. To edit a scenario, read its checks and its current revision with `run_accounting_scenarios({id})`, and send every check that the owner wants to keep with `expectedRevision`.
+3. Run all scenarios with `run_accounting_scenarios` (optionally passing `periodEnd` for period-relative checks; defaults to the last month end after `closedThrough`) for a full audit. Call `list_accounting_scenarios({ accountId })` to read active coding rules for one statement account flattened in priority order. Report each failure with its items and details. A Viewer can run checks. Each run is recorded.
 4. Never change an expectation, widen an allowed list, or accept a mismatch
    without the owner's approval. Save the approval as `confirmedBy` and
    `confirmedOn` on the new revision. Do not post an entry only to make a

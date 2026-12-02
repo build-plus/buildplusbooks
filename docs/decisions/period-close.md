@@ -26,24 +26,44 @@ draft Invoice or Bill has a date in the period, and that the lines of a
 receivable or payable account with no Invoice or Bill as their source net to
 zero. It also checks that each account marked to reconcile has a
 reconciliation on or after the period end that is not stale, unless the
-reconciliation of the account starts after the period end. It runs each
-custom scenario of the Books in the check `scenarios_pass`: a scenario holds
-a treatment that the owner confirmed, so a close does not lock a period that
-breaks one. The close record keeps the IDs of the scenarios that failed, and
-each scenario keeps a run record of the close. A failed check
-stops the close unless the request accepts it and gives its reason in `note`.
-No close accepts a Journal that does not balance. With the `dualControl`
-setting, the close also checks that each manual entry of the period has a
-review by a grant that did not post it, and a close over a failed check needs
-an owner. The close record keeps the
-result of each check, the Balance Sheet totals at the period end, and the
-profit of the period.
-[Bank reconciliation](./bank-reconciliation.md)
+reconciliation of the account starts after the period end. It runs each active
+custom scenario of the Books and folds check results by severity into three
+close checks: `scenarios_pass` (`blocking`, failing scenario IDs and rule
+keys), `review_items` (`review`, every failing item with its latest
+acknowledgment), and `scenario_info` (`info`, failing info checks). With
+document storage, `documents_verified` also runs with severity `info` (older
+close records written with `review: true` and no `severity` normalize to
+`info` on read, and all other legacy checks normalize to `blocking`). The close
+record keeps each check, its failing items (up to 500), and each scenario keeps
+a run record of the close.
+
+A failed `blocking` check stops the close unless the request sets
+`acceptFailedChecks` and gives its reason in `note`. No close accepts a Journal
+that does not balance. A failed `review` check (`review_items`) always stops
+the close until an accountant acknowledges each item individually with
+`acknowledge_close_items`: `acceptFailedChecks` never covers review items
+(enforced by both the Worker and a database trigger). Acknowledgments are
+append-only in `close_acknowledgments` and carry an item fingerprint so a late
+entry that changes the item's amounts marks the acknowledgment stale, while a
+threshold change alone does not. `info` checks never stop a close.
+`get_close_status` reports `checksPass` (`blocking`),
+`acknowledgedChecksPass` (`review`), and `infoChecksPass` (`info`, with
+`reviewChecksPass` kept one release as a deprecated alias). With the
+`dualControl` setting, the close also checks that each manual entry of the
+period has a review by a grant that did not post it, a grant cannot acknowledge
+a review item whose entry (or an entry of that account item) it posted, and a
+close over a failed blocking check needs an owner. The close record keeps the
+result of each check, each review item and its acknowledgment note, the Balance
+Sheet totals at the period end, and the profit of the period.
+[Bank reconciliation](./bank-reconciliation.md) ·
+[Unified scenario rulebook](./rulebook.md) ·
 [Custom accounting scenarios](../guide.md#custom-accounting-scenarios)
 
 Only the latest close can reopen, and a reopen needs a reason. The record
-stays with the time and reason of the reopen. The next close writes a new
-record, so the records show each change to a closed period. A close record
+stays with the time and reason of the reopen, and existing
+`close_acknowledgments` for that period end remain so a subsequent close reuses
+every acknowledgment whose fingerprint still matches. The next close writes a
+new record, so the records show each change to a closed period. A close record
 cannot be deleted or changed in another way.
 
 An agent with the accountant role closes and reopens on the owner's request.
