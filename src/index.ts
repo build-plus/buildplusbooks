@@ -754,7 +754,7 @@ async function saveBrowserSettings(request: Request, env: Env, actor: Actor) {
  * the path. Each role reads the Books, so each one checks them, and each
  * check is a recorded run of the grant of the person.
  */
-async function checkBrowserScenarios(url: URL, env: Env, actor: Actor) {
+async function checkBrowserScenarios(request: Request, url: URL, env: Env, actor: Actor) {
 	const path = url.pathname.slice('/ledger/api/scenario-checks'.length).split('/').filter(Boolean)
 	if (path.length > 1) return jsonError('Not found.', 404)
 	let id: string | undefined
@@ -763,7 +763,15 @@ async function checkBrowserScenarios(url: URL, env: Env, actor: Actor) {
 	} catch {
 		return jsonError('The path is not valid.', 400)
 	}
-	const checked = await runAs(actor, () => checkScenarios(env.DB, id))
+	let periodEnd = url.searchParams.get('periodEnd') ?? undefined
+	if (!periodEnd && request.headers.get('content-type')?.includes('application/json')) {
+		const body = await request.json().catch(() => null) as { periodEnd?: unknown } | null
+		if (typeof body?.periodEnd === 'string' && body.periodEnd) periodEnd = body.periodEnd
+	}
+	if (periodEnd !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(periodEnd)) {
+		return jsonError('Use YYYY-MM-DD for periodEnd.', 400)
+	}
+	const checked = await runAs(actor, () => checkScenarios(env.DB, id, periodEnd))
 	if (!checked) return jsonError('The Books have no scenario ' + id + '.', 404)
 	return Response.json(checked, { headers: securityHeaders })
 }
@@ -784,7 +792,7 @@ async function serveBrowser(request: Request, url: URL, env: Env, ctx: Execution
 		if (url.pathname === '/ledger/api/settings') return saveBrowserSettings(request, env, session.actor)
 		if (accountPath.test(url.pathname)) return serveAccount(request, url, env, session)
 		if (/^\/ledger\/api\/(?:uploads|documents\/)/.test(url.pathname)) return writeDocuments(request, url, env, session.actor)
-		if (/^\/ledger\/api\/scenario-checks(?:\/|$)/.test(url.pathname)) return checkBrowserScenarios(url, env, session.actor)
+		if (/^\/ledger\/api\/scenario-checks(?:\/|$)/.test(url.pathname)) return checkBrowserScenarios(request, url, env, session.actor)
 		return jsonError('Method not allowed.', 405)
 	}
 	if (request.method !== 'GET') return jsonError('Method not allowed.', 405)

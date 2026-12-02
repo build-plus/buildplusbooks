@@ -168,6 +168,7 @@ function EntryBody({ entry, books }: { entry: EntryDetail; books: Books }) {
 									<p className="break-words">{row.description}</p>
 									<p className="text-muted-foreground text-xs">
 										{row.accountName} · {longDate(row.bankDate)}{row.postDate && row.postDate !== row.bankDate ? ` · Posted ${longDate(row.postDate)}` : ''} · Row {row.rowNumber} of file <code className="font-mono">{row.fileFingerprint.slice(0, 12)}</code> · Matched by {row.linkedBy}
+										{row.ruleScenarioId && row.ruleKey ? ` · Rule ${row.ruleScenarioId}/${row.ruleKey} (rev ${row.ruleRevision})` : row.codingTier ? ` · Tier ${row.codingTier}` : ''}
 									</p>
 								</div>
 								<span className="tabular shrink-0">{books.money(row.amount)}</span>

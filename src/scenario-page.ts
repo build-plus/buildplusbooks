@@ -2,9 +2,14 @@ import type { ScenarioCheckRow, ScenarioChecks, ScenarioDetail, ScenarioRow, Sce
 import { getBooksConfig } from './core'
 import {
 	checkAccountingScenarios,
+	type CheckItem,
+	checkIsActive,
+	checkSeverity,
+	effectiveCheckKey,
 	readScenario,
 	recordAccountingScenarios,
 	readScenarioHistory,
+	resolveScenarioPeriod,
 	type RuleViolation,
 	type Scenario,
 	scenarioGrantNames,
@@ -26,13 +31,15 @@ import bundledScenarios from '../docs/accounting-scenarios.md'
  * show the same results.
  */
 
-export type ScenarioPageQuery = { scenario?: string; bundled: boolean }
+export type ScenarioPageQuery = { scenario?: string; bundled: boolean; periodEnd?: string }
 
-/** The search parameters of the Markdown file: one scenario with its history, and whether to add the bundled scenarios. */
+/** The search parameters of the Markdown file: one scenario with its history, optional periodEnd, and bundled scenarios. */
 export function scenarioPageQuery(url: URL): ScenarioPageQuery {
 	const scenario = url.searchParams.get('scenario') ?? ''
+	const periodEnd = url.searchParams.get('periodEnd') ?? ''
 	return {
 		...(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(scenario) && scenario.length <= 64 ? { scenario } : {}),
+		...(/^\d{4}-\d{2}-\d{2}$/.test(periodEnd) ? { periodEnd } : {}),
 		bundled: url.searchParams.get('bundled') === '1',
 	}
 }
@@ -106,12 +113,41 @@ const count = (number: number, one: string, many: string) => `${number.toLocaleS
  * the Books hold and whether it passed. A check with no result has its
  * expectation only.
  */
-function describeCheck(check: Scenario['checks'][number], result: { actual: unknown; passed: boolean } | null, scale: number, accountName: (id: string) => string): ScenarioCheckRow {
+function describeCheck(
+	check: Scenario['checks'][number],
+	index: number,
+	result: { actual: unknown; passed: boolean; items?: CheckItem[]; active?: boolean } | null,
+	scale: number,
+	accountName: (id: string) => string,
+): ScenarioCheckRow {
+	const key = effectiveCheckKey(check, index)
+	const severity = checkSeverity(check)
+	const active = checkIsActive(check)
 	const { actual } = result ?? { actual: undefined }
 	const passed = result?.passed ?? null
+	const rawItems = result?.items ?? []
+	const formattedItems = rawItems.length
+		? {
+			count: rawItems.length,
+			rows: rawItems.slice(0, 50).map((item) => ({
+				key: item.key,
+				...(item.detail ? { detail: item.detail } : {}),
+				...(item.accountId ? { accountId: item.accountId } : {}),
+				...(item.entryId ? { entryId: item.entryId } : {}),
+				...(item.amount ? { amount: money(item.amount, scale) } : item.current ? { amount: `${money(item.current, scale)} (prior ${money(item.prior ?? '0', scale)})` } : {}),
+			})),
+		}
+		: undefined
 	const amount = (value: unknown) => typeof value === 'string' ? money(value, scale) : 'None'
-	const row = (label: string, expected: string[], shown: string[]) =>
-		({ label: check.label ?? label, kind: kindNames[check.kind], expected, actual: result ? shown : null, passed })
+	const row = (label: string, expected: string[], shown: string[]): ScenarioCheckRow => ({
+		key, severity, active,
+		label: check.label ?? label,
+		kind: kindNames[check.kind],
+		expected,
+		actual: result ? (active ? shown : ['Inactive']) : null,
+		passed,
+		...(formattedItems ? { items: formattedItems } : {}),
+	})
 	switch (check.kind) {
 		case 'profit_and_loss':
 			return row(`${metricNames[check.metric]} from ${check.from} through ${check.to}${check.basis === 'cash' ? ', cash basis' : ''}`,
@@ -136,6 +172,20 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 			const found = (actual ?? { rows: 0, violations: 0, violatingRows: [] }) as { rows: number; violations: number; violatingRows: RuleViolation[] }
 			const accountsLabel = statementRuleAccounts(check).map(accountName).join(', ')
 			const matchLabel = describeStatementMatch(check.match)
+			const codeLines: string[] = []
+			if (check.code) {
+				if (check.code.offsetAccountId) codeLines.push('Post to ' + accountName(check.code.offsetAccountId))
+				if (check.code.split) {
+					codeLines.push('Split: ' + check.code.split.map((part) =>
+						'remainder' in part ? `${accountName(part.accountId)} (remainder)` : `${accountName(part.accountId)} ${part.percent}%`).join(', '))
+				}
+				codeLines.push(`Priority ${check.code.priority ?? 100} · ${check.code.autoPost === false ? 'Confirm before posting' : 'Auto-post'}`)
+				if (check.code.contactId) codeLines.push(`Contact ${check.code.contactId}`)
+				if (check.code.coding && Object.keys(check.code.coding).length) {
+					codeLines.push('Coding ' + Object.entries(check.code.coding).map(([k, v]) => `${k}=${v}`).join(', '))
+				}
+				if (check.code.memo) codeLines.push(`Memo "${check.code.memo}"`)
+			}
 			return {
 				...row(
 					`Rows of ${accountsLabel} matching ${matchLabel}`,
@@ -145,6 +195,7 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 					],
 					[count(found.rows, 'row', 'rows'), found.violations.toLocaleString('en-US') + ' outside the rule'],
 				),
+				...(codeLines.length ? { code: codeLines } : {}),
 				...(result && found.violations ? { violations: {
 					count: found.violations,
 					rows: found.violatingRows.map(({ counterparts, amount: rowAmount, ...violation }) => ({
@@ -201,14 +252,15 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 	}
 }
 
-const checkRow = ({ check, ...result }: ScenarioRun['results'][number], scale: number, accountName: (id: string) => string) =>
-	describeCheck(check, result, scale, accountName) as CheckRow
+const checkRow = ({ check, ...result }: ScenarioRun['results'][number], index: number, scale: number, accountName: (id: string) => string) =>
+	describeCheck(check, index, result, scale, accountName) as CheckRow
 
 /** Runs the checks of the Markdown file and reads what it shows. It writes nothing. */
 export async function readScenarioFile(db: D1Database, query: ScenarioPageQuery): Promise<PageModel> {
+	const period = query.periodEnd ? await resolveScenarioPeriod(db, query.periodEnd) : undefined
 	const [config, runs, grants, history] = await Promise.all([
 		getBooksConfig(db),
-		checkAccountingScenarios(db, query.scenario ? [query.scenario] : undefined),
+		checkAccountingScenarios(db, query.scenario ? [query.scenario] : undefined, period),
 		scenarioGrantNames(db),
 		query.scenario ? readScenarioHistory(db, query.scenario) : null,
 	])
@@ -228,7 +280,7 @@ export async function readScenarioFile(db: D1Database, query: ScenarioPageQuery)
 				? `${scenario.confirmedBy} on ${scenario.confirmedOn}` : 'No confirmation is recorded',
 			revision: `Revision ${scenario.revision}, saved by ${grants.get(scenario.updatedBy) ?? 'Unknown access'} on ${minute(scenario.updatedAt)}`,
 			passed: run.passed,
-			checks: run.results.map((result) => checkRow(result, scale, accountName)),
+			checks: run.results.map((result, index) => checkRow(result, index, scale, accountName)),
 		}
 		const tag = scenario.tags[0] ?? ''
 		groups.set(tag, [...(groups.get(tag) ?? []), section])
@@ -291,19 +343,33 @@ export function renderScenarioMarkdown(model: PageModel) {
 					`- Confirmed: ${cell(scenario.confirmation)}`,
 					`- ${cell(scenario.revision)}`,
 				].join('\n'),
-				markdownTable(['Check', 'Kind', 'Expected', 'Actual', 'Result'], scenario.checks.map((check) => [
-					check.label, check.kind, check.expected.join('; '), check.actual.join('; '), result(check.passed),
+				markdownTable(['Check', 'Kind', 'Severity', 'Expected', 'Actual', 'Result'], scenario.checks.map((check) => [
+					check.label + (check.active ? '' : ' (inactive)'),
+					check.kind,
+					check.severity,
+					[...check.expected, ...(check.code ?? [])].join('; '),
+					check.actual.join('; '),
+					result(check.passed),
 				])),
 			)
 			for (const check of scenario.checks) {
-				if (!check.violations) continue
-				const { count: total, rows } = check.violations
-				parts.push(
-					`Rows outside the rule "${cell(check.label)}"${rows.length < total ? `, the first ${rows.length} of ${total}` : ''}:`,
-					markdownTable(['Bank date', 'Description', 'Amount', 'Entry', 'Other side'], rows.map((row) => [
-						row.bankDate, row.description, row.amount, 'Entry ' + row.sequence, row.otherSide,
-					])),
-				)
+				if (check.violations) {
+					const { count: total, rows } = check.violations
+					parts.push(
+						`Rows outside the rule "${cell(check.label)}"${rows.length < total ? `, the first ${rows.length} of ${total}` : ''}:`,
+						markdownTable(['Bank date', 'Description', 'Amount', 'Entry', 'Other side'], rows.map((row) => [
+							row.bankDate, row.description, row.amount, 'Entry ' + row.sequence, row.otherSide,
+						])),
+					)
+				} else if (check.items) {
+					const { count: total, rows } = check.items
+					parts.push(
+						`Flagged items for "${cell(check.label)}"${rows.length < total ? `, the first ${rows.length} of ${total}` : ''}:`,
+						markdownTable(['Item key', 'Amount', 'Detail'], rows.map((item) => [
+							item.key, item.amount ?? '', item.detail ?? '',
+						])),
+					)
+				}
 			}
 		}
 	}
@@ -387,7 +453,7 @@ export async function readScenarioDetail(db: D1Database, id: string): Promise<Sc
 		`).bind(id, scenario.revision).first<StoredRun & { results: string }>(),
 		db.prepare('SELECT name FROM access_grants WHERE id = ?').bind(scenario.updatedBy).first<{ name: string }>(),
 	])
-	const results = latest ? JSON.parse(latest.results) as { actual: unknown; passed: boolean }[] : []
+	const results = latest ? JSON.parse(latest.results) as { actual: unknown; passed: boolean; items?: CheckItem[]; active?: boolean }[] : []
 	return {
 		id: scenario.id,
 		title: scenario.title,
@@ -399,7 +465,7 @@ export async function readScenarioDetail(db: D1Database, id: string): Promise<Sc
 		revision: scenario.revision,
 		updatedAt: scenario.updatedAt,
 		updatedBy: saved?.name ?? 'Unknown access',
-		checks: scenario.checks.map((check, index) => describeCheck(check, results[index] ?? null, words.scale, words.accountName)),
+		checks: scenario.checks.map((check, index) => describeCheck(check, index, results[index] ?? null, words.scale, words.accountName)),
 		resultsOf: latest ? runView(latest) : null,
 		revisions: history.revisions.map((revision) => ({
 			...revision,
@@ -414,9 +480,10 @@ export async function readScenarioDetail(db: D1Database, id: string): Promise<Sc
  * asked, and records each run with their grant, so the list shows it after a
  * reload. Null when the Books have no scenario with the ID.
  */
-export async function checkScenarios(db: D1Database, id?: string): Promise<ScenarioChecks | null> {
+export async function checkScenarios(db: D1Database, id?: string, periodEnd?: string): Promise<ScenarioChecks | null> {
 	if (id && !await readScenario(db, id)) return null
-	const [words, { runs, ranAt }] = await Promise.all([wording(db), recordAccountingScenarios(db, 'browser', id ? [id] : undefined)])
+	const period = periodEnd ? await resolveScenarioPeriod(db, periodEnd) : undefined
+	const [words, { runs, ranAt }] = await Promise.all([wording(db), recordAccountingScenarios(db, 'browser', id ? [id] : undefined, period)])
 	return {
 		ranAt,
 		scenarios: runs.map(({ scenario, passed, results }) => ({
@@ -424,7 +491,7 @@ export async function checkScenarios(db: D1Database, id?: string): Promise<Scena
 			revision: scenario.revision,
 			passed,
 			failedChecks: results.filter((result) => !result.passed).length,
-			checks: results.map((result) => checkRow(result, words.scale, words.accountName)),
+			checks: results.map((result, index) => checkRow(result, index, words.scale, words.accountName)),
 		})),
 	}
 }

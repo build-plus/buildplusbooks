@@ -20,7 +20,7 @@ const currentRun = (row: Pick<ScenarioRow, 'revision' | 'lastRun'>) => (row.last
 function useCheck() {
 	const client = useQueryClient()
 	return useMutation({
-		mutationFn: (id?: string) => checkScenarios(id),
+		mutationFn: ({ id, periodEnd }: { id?: string; periodEnd?: string }) => checkScenarios(id, periodEnd),
 		onSuccess: () => Promise.all([client.invalidateQueries({ queryKey: scenariosQuery.queryKey }), client.invalidateQueries({ queryKey: ['scenario'] })]),
 	})
 }
@@ -48,7 +48,10 @@ function Scenarios({ id }: { id: string | null }) {
 	const detail = useQuery({ ...scenarioQuery(id ?? ''), enabled: Boolean(id) })
 	const check = useCheck()
 	const [search, setSearch] = useState('')
+	const [periodEnd, setPeriodEnd] = useState('')
 	const q = search.trim().toLowerCase()
+	const activePeriodEnd = /^\d{4}-\d{2}-\d{2}$/.test(periodEnd) ? periodEnd : undefined
+	const markdownHref = activePeriodEnd ? `/ledger/scenarios.md?periodEnd=${encodeURIComponent(activePeriodEnd)}` : '/ledger/scenarios.md'
 
 	const rows = useMemo(
 		() => (list.data?.scenarios ?? []).filter((row) => !q || [row.title, row.id, ...row.tags].some((text) => text.toLowerCase().includes(q))),
@@ -73,7 +76,7 @@ function Scenarios({ id }: { id: string | null }) {
 		const run = currentRun(row)
 		counts[!run ? 'none' : run.passed ? 'pass' : 'fail']++
 	}
-	const checkingAll = check.isPending && check.variables === undefined
+	const checkingAll = check.isPending && check.variables?.id === undefined
 
 	const columns: ListColumn<ScenarioRow>[] = [
 		{ id: 'title', label: 'Scenario', width: 'minmax(10rem, 1fr)', render: (row) => <span className="font-medium">{row.title}</span> },
@@ -115,7 +118,7 @@ function Scenarios({ id }: { id: string | null }) {
 						<span>
 							{[plural(list.data.scenarios.length, 'scenario'), counts.pass ? `${counts.pass} pass` : null, counts.fail ? `${counts.fail} fail` : null, counts.none ? `${counts.none} not checked` : null].filter(Boolean).join(' · ')}
 						</span>
-						{check.isError && check.variables === undefined ? <span role="alert" className="text-destructive">{check.error.message}</span> : null}
+						{check.isError && check.variables?.id === undefined ? <span role="alert" className="text-destructive">{check.error.message}</span> : null}
 						<a href="/ledger/scenarios.md?bundled=1" className="hover:text-foreground ml-auto underline underline-offset-link">
 							Markdown with the bundled scenarios
 						</a>
@@ -132,11 +135,21 @@ function Scenarios({ id }: { id: string | null }) {
 			crumbs={id ? [{ label: detail.data?.title ?? rows[index]?.title ?? '…' }] : []}
 			actions={
 				<>
-					<a href="/ledger/scenarios.md" className={cn(secondaryButton, 'max-sm:hidden')} title="Each scenario with the result of each check now, as a Markdown file">
+					<label className="text-muted-foreground flex items-center gap-1.5 text-xs max-sm:hidden" title="Optional period end for review and flux checks">
+						<span>Period end</span>
+						<input
+							type="date"
+							value={periodEnd}
+							onChange={(event) => setPeriodEnd(event.target.value)}
+							aria-label="Period end"
+							className="border-thin bg-card text-foreground h-7 rounded-md px-2 text-xs"
+						/>
+					</label>
+					<a href={markdownHref} className={cn(secondaryButton, 'max-sm:hidden')} title="Each scenario with the result of each check now, as a Markdown file">
 						<FileDown className="size-3.5" />
 						Markdown
 					</a>
-					<button type="button" className={secondaryButton} disabled={check.isPending || !list.data?.scenarios.length} onClick={() => check.mutate(undefined)}>
+					<button type="button" className={secondaryButton} disabled={check.isPending || !list.data?.scenarios.length} onClick={() => check.mutate({ periodEnd: activePeriodEnd })}>
 						<ListChecks className={cn('size-3.5', checkingAll && 'animate-pulse')} />
 						{checkingAll ? 'Checking…' : 'Check all'}
 					</button>
@@ -162,7 +175,7 @@ function Scenarios({ id }: { id: string | null }) {
 									/>
 								</PanelBar>
 								{detail.data ? (
-									<Details scenario={detail.data} checking={check.isPending && check.variables === id} checkError={check.isError && check.variables === id ? check.error : null} onCheck={() => check.mutate(id)} />
+									<Details scenario={detail.data} checking={check.isPending && check.variables?.id === id} checkError={check.isError && check.variables?.id === id ? check.error : null} onCheck={() => check.mutate({ id, periodEnd: activePeriodEnd })} />
 								) : (
 									<PanelLoading error={detail.error} />
 								)}
@@ -297,14 +310,19 @@ function Details({ scenario, checking, checkError, onCheck }: { scenario: Scenar
 	)
 }
 
+const SEVERITY_LABEL: Record<ScenarioCheckRow['severity'], string> = { blocking: 'Blocking', review: 'Review', info: 'Info' }
+
 function CheckItem({ check }: { check: ScenarioCheckRow }) {
 	return (
 		<li className="px-3 py-2.5">
 			<div className="flex items-start gap-3">
 				<div className="min-w-0 flex-1">
 					<p className="font-medium break-words">{check.label}</p>
-					<p className="text-muted-foreground text-xs">
-						{check.kind}
+					<p className="text-muted-foreground flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
+						<span>{check.kind}</span>
+						<span>· {SEVERITY_LABEL[check.severity]}</span>
+						<span className="font-mono">{check.key}</span>
+						{!check.active ? <span>· Inactive</span> : null}
 						{check.entryId ? (
 							<>
 								{' · '}
@@ -318,6 +336,12 @@ function CheckItem({ check }: { check: ScenarioCheckRow }) {
 			<dl className="tabular mt-2 grid grid-cols-[4.5rem_1fr] gap-x-3 gap-y-1 text-xs">
 				<dt className="text-muted-foreground">Expected</dt>
 				<dd className="min-w-0 break-words">{lines(check.expected)}</dd>
+				{check.code ? (
+					<>
+						<dt className="text-muted-foreground">Code</dt>
+						<dd className="min-w-0 break-words">{lines(check.code)}</dd>
+					</>
+				) : null}
 				{check.actual ? (
 					<>
 						<dt className="text-muted-foreground">Actual</dt>
@@ -342,6 +366,29 @@ function CheckItem({ check }: { check: ScenarioCheckRow }) {
 								<TextLink to={entryHref(row.entryId)} className="shrink-0">
 									#{row.sequence}
 								</TextLink>
+							</li>
+						))}
+					</ul>
+				</div>
+			) : null}
+			{!check.violations && check.items ? (
+				<div className="mt-3">
+					<p className="text-xs font-medium">
+						Flagged items{check.items.rows.length < check.items.count ? `, the first ${check.items.rows.length} of ${check.items.count}` : ''}
+					</p>
+					<ul className="divide-y-thin mt-1.5 rounded-md border-thin text-xs">
+						{check.items.rows.map((item) => (
+							<li key={item.key} className="flex items-baseline gap-3 px-2.5 py-1.5">
+								<span className="min-w-0 flex-1">
+									<span className="block font-mono break-all">{item.key}</span>
+									{item.detail ? <span className="text-muted-foreground block break-words">{item.detail}</span> : null}
+								</span>
+								{item.amount ? <span className="tabular shrink-0">{item.amount}</span> : null}
+								{item.entryId ? (
+									<TextLink to={entryHref(item.entryId)} className="shrink-0">
+										Open
+									</TextLink>
+								) : null}
 							</li>
 						))}
 					</ul>

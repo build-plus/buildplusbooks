@@ -123,7 +123,8 @@ export const scenarioQuery = (id: string) =>
  * each run with the grant of the person. It runs each check, so the page runs
  * it only when asked.
  */
-export const checkScenarios = (id?: string) => write<ScenarioChecks>(id ? `scenario-checks/${encodeURIComponent(id)}` : 'scenario-checks')
+export const checkScenarios = (id?: string, periodEnd?: string) =>
+	write<ScenarioChecks>(id ? `scenario-checks/${encodeURIComponent(id)}` : 'scenario-checks', periodEnd ? { periodEnd } : undefined)
 
 export type Settings = { postedCoding: NonNullable<BrowserConfig['books']>['postedCoding'] }
 

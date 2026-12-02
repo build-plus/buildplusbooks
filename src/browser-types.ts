@@ -451,15 +451,22 @@ export type ScenarioRow = {
 
 /** A check of a scenario in words. With no result, `actual` and `passed` are null. */
 export type ScenarioCheckRow = {
+	key: string
+	severity: 'blocking' | 'review' | 'info'
+	active: boolean
 	label: string
 	kind: string
 	expected: string[]
 	actual: string[] | null
 	passed: boolean | null
+	/** Read-only summary of coding instructions on a statement_rule with `code`. */
+	code?: string[]
 	/** The Journal Entry of the check. */
 	entryId?: string
 	/** The statement rows that break a statement rule, the first 50, and how many do. */
 	violations?: { count: number; rows: { entryId: string; sequence: number; bankDate: string; description: string; amount: string; otherSide: string }[] }
+	/** Structured items of a failing check (first 50), with total count. */
+	items?: { count: number; rows: { key: string; detail?: string; accountId?: string; entryId?: string; amount?: string }[] }
 }
 
 /**
