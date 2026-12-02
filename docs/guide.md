@@ -1214,6 +1214,16 @@ the Documents, the Exports, the Settings, and a link to the
 [scenarios page](#the-scenarios-page), and it collapses with the button in the header or ⌘B. The details
 of a row open at the right; drag the line between them to resize.
 
+**Search** in the header, or ⌘K (Ctrl+K on Windows and Linux), searches the
+whole Books from any page. It finds a page and a Ledger Account as you type,
+and Journal Entries, Invoices, Bills, Contacts, documents, and scenarios
+after a short pause. Each kind matches what the search of its page matches.
+Invoices and Bills also match the description of a line and their total. An
+entry number, an Invoice or Bill number, an amount, and an email go first in
+their group. A group with more than six matches ends with **See all**, which
+opens its page with the same search. The arrow keys move, Enter opens, and
+Escape closes. The search runs `GET /ledger/api/search?q=` for any role.
+
 The Ledger states its view in a sentence, such as *Journal Entries of Acme,
 this month*. Choose the dates in the sentence. The tabs are the Journal and
 the pinned Ledger Accounts. The menu at the end of the tabs finds any account

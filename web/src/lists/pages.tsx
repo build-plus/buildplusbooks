@@ -30,7 +30,7 @@ export function InvoicesPage() {
 			title="Invoices"
 			path="/invoices"
 			noun={['Invoice', 'Invoices']}
-			placeholder="Search number or customer"
+			placeholder="Search number, customer, line, or amount"
 			columns={columns}
 			rowLabel={(row) => `${row.number}, ${row.contactName}, ${books.money(row.total)}`}
 			detailLabel={(invoice) => `Invoice ${invoice.number}`}
@@ -67,7 +67,7 @@ export function PayablesPage() {
 			title="Payables"
 			path="/payables"
 			noun={['Bill', 'Bills']}
-			placeholder="Search number or supplier"
+			placeholder="Search number, supplier, line, or amount"
 			columns={columns}
 			rowLabel={(row) => `${row.number}, ${row.contactName}, ${books.money(row.total)}`}
 			detailLabel={(bill) => `Bill ${bill.number}`}

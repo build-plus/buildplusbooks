@@ -118,6 +118,7 @@ import {
 	upsertAccountingScenario, upsertAccountingScenarioSchema,
 } from './scenarios'
 import { checkScenarios, readScenarioDetail, readScenarioFile, readScenarioList, renderScenarioMarkdown, scenarioPageQuery } from './scenario-page'
+import { searchBooks, searchQuerySchema } from './search'
 import { sealJournal, sealJournalSchema, verifyJournal, verifyJournalSchema } from './seal'
 import {
 	browserSettingsSchema,
@@ -500,9 +501,10 @@ async function serveApi(url: URL, env: Env, actor: Actor) {
 	if (rest.length) return jsonError('Not found.', 404)
 	let body: unknown
 	if (resource === 'config' && !id) body = await readConfig(db, actor, documentsConfig(env))
-	else if (resource === 'documents' && !id) {
+	else if (resource === 'documents') {
 		requireBucket(env.DOCUMENTS)
-		body = await listDocuments(db, parse(documentsQuerySchema))
+		// One document, such as one the search found past the latest page of the list.
+		body = id ? await readDocumentById(db, id) : await listDocuments(db, parse(documentsQuerySchema))
 	}
 	// The uploads of each grant, so a person sees what an agent is sending.
 	else if (resource === 'uploads' && !id) body = await listUploads(db, env.DOCUMENTS, true)
@@ -514,6 +516,8 @@ async function serveApi(url: URL, env: Env, actor: Actor) {
 	else if (resource === 'bills') body = id ? await readBill(db, id) : await readBills(db, parse(listQuerySchema))
 	else if (resource === 'contacts') body = id ? await readContact(db, id) : await readContacts(db, parse(listQuerySchema))
 	else if (resource === 'changes' && !id) body = await listChanges(db, parse(changesQuerySchema))
+	// The search of the command menu. Each role reads the whole Books, so each role searches them.
+	else if (resource === 'search' && !id) body = await searchBooks(db, parse(searchQuerySchema).q, { documents: Boolean(env.DOCUMENTS) })
 	else if (resource === 'scenarios') {
 		body = id ? await readScenarioDetail(db, id) : await readScenarioList(db)
 		if (!body) return jsonError('The Books have no scenario ' + id + '.', 404)

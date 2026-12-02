@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router'
 import { checkScenarios, type ScenarioCheckRow, type ScenarioDetail, type ScenarioRow, type ScenarioRunView, scenarioQuery, scenariosQuery } from '../lib/api'
 import { useBooks } from '../lib/books'
+import { useUrlSearch } from '../lib/hooks'
 import { cn, longDate, plural, timestamp } from '../lib/format'
 import { ListTable, type ListColumn } from '../lists/DocumentList'
 import { Layout } from '../shell/AppShell'
@@ -47,9 +48,19 @@ function Scenarios({ id }: { id: string | null }) {
 	const list = useQuery(scenariosQuery)
 	const detail = useQuery({ ...scenarioQuery(id ?? ''), enabled: Boolean(id) })
 	const check = useCheck()
-	const [search, setSearch] = useState('')
-	const [periodEnd, setPeriodEnd] = useState('')
+	// The search is in the URL, so "See all" of the search of the Books opens it here.
+	const [params, setParams] = useSearchParams()
+	const [search, setSearch] = useUrlSearch(params.get('q') ?? '', (next) =>
+		setParams((current) => {
+			const updated = new URLSearchParams(current)
+			if (next) updated.set('q', next)
+			else updated.delete('q')
+			return updated
+		}, { replace: true }),
+	)
 	const q = search.trim().toLowerCase()
+	const suffix = params.size ? `?${params}` : ''
+	const [periodEnd, setPeriodEnd] = useState('')
 	const activePeriodEnd = /^\d{4}-\d{2}-\d{2}$/.test(periodEnd) ? periodEnd : undefined
 	const markdownHref = activePeriodEnd ? `/ledger/scenarios.md?periodEnd=${encodeURIComponent(activePeriodEnd)}` : '/ledger/scenarios.md'
 
@@ -57,7 +68,7 @@ function Scenarios({ id }: { id: string | null }) {
 		() => (list.data?.scenarios ?? []).filter((row) => !q || [row.title, row.id, ...row.tags].some((text) => text.toLowerCase().includes(q))),
 		[list.data, q],
 	)
-	const go = (rowId: string | null) => navigate(rowId ? `/scenarios/${encodeURIComponent(rowId)}` : '/scenarios', { replace: Boolean(rowId && id) })
+	const go = (rowId: string | null) => navigate(`${rowId ? `/scenarios/${encodeURIComponent(rowId)}` : '/scenarios'}${suffix}`, { replace: Boolean(rowId && id) })
 	const index = rows.findIndex((row) => row.id === id)
 	const previous = index > 0 ? rows[index - 1]! : null
 	const next = index >= 0 ? (rows[index + 1] ?? null) : null
@@ -95,7 +106,7 @@ function Scenarios({ id }: { id: string | null }) {
 				/>
 			</SearchInput>
 			<div className="scroll-thin relative min-h-0 flex-1 overflow-auto [container-type:inline-size]">
-				<ListTable label="Scenarios" columns={columns} rows={rows} href={(row) => `/scenarios/${encodeURIComponent(row.id)}`} selectedId={id} onMove={(rowId) => (id ? go(rowId) : undefined)} />
+				<ListTable label="Scenarios" columns={columns} rows={rows} href={(row) => `/scenarios/${encodeURIComponent(row.id)}${suffix}`} selectedId={id} onMove={(rowId) => (id ? go(rowId) : undefined)} />
 				{list.isPending ? (
 					<p className="text-muted-foreground px-4 py-8 text-sm sm:px-6">Reading the scenarios…</p>
 				) : list.error ? (

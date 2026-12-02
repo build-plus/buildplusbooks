@@ -147,7 +147,7 @@ export async function checkSignedUrl(db: D1Database, url: URL, parts: (string | 
 // --- Reading documents -----------------------------------------------------------
 
 /** A name for the record of a link, such as `Entry 12` or `Invoice INV-7`. */
-const linkLabel = `CASE link.entity_type
+export const linkLabel = `CASE link.entity_type
 	WHEN 'journal_entry' THEN (SELECT 'Entry ' || sequence FROM journal_entries WHERE id = link.entity_id)
 	WHEN 'invoice' THEN (SELECT 'Invoice ' || number FROM invoices WHERE id = link.entity_id)
 	WHEN 'bill' THEN (SELECT 'Bill ' || number FROM bills WHERE id = link.entity_id)

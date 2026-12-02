@@ -26,6 +26,7 @@ import type {
 	ScenarioChecks,
 	ScenarioDetail,
 	ScenarioRow,
+	SearchResults,
 	StoredDocument,
 	StoredExportRow,
 	UploadState,
@@ -104,6 +105,19 @@ export const detailQuery = <Kind extends ListKind>(kind: Kind, id: string) =>
 		queryKey: ['detail', kind, id],
 		queryFn: ({ signal }) => read<Details[Kind]>(`${kind}/${encodeURIComponent(id)}`, {}, signal),
 		staleTime: 5 * 60_000,
+	})
+
+/**
+ * The search of the whole Books, for the command menu. A newer search
+ * replaces this one, and the request of a search that no one reads any more
+ * stops, since the query passes on its signal.
+ */
+export const searchQuery = (q: string) =>
+	queryOptions({
+		queryKey: ['search', q],
+		queryFn: ({ signal }) => read<SearchResults>('search', { q }, signal),
+		staleTime: 30_000,
+		placeholderData: keepPreviousData,
 	})
 
 export const scenariosQuery = queryOptions({
@@ -253,6 +267,13 @@ export async function downloadExport(path: string, params: Record<string, string
 // --- Documents -----------------------------------------------------------------
 
 export type DocumentFilters = { kind?: DocumentKind; unlinked?: boolean }
+
+export const documentQuery = (id: string) =>
+	queryOptions({
+		queryKey: ['document', id],
+		queryFn: ({ signal }) => read<StoredDocument>(`documents/${encodeURIComponent(id)}`, {}, signal),
+		staleTime: 30_000,
+	})
 
 export const documentsQuery = (filters: DocumentFilters = {}) =>
 	queryOptions({

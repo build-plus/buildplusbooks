@@ -1,9 +1,9 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import { type Details, detailQuery, type ListKind, type Lists, listQuery } from '../lib/api'
 import { cn, plural } from '../lib/format'
-import { useSettled } from '../lib/hooks'
+import { useUrlSearch } from '../lib/hooks'
 import { Layout } from '../shell/AppShell'
 import { TwoColumn } from '../shell/TwoColumn'
 import { PanelBar, PanelLoading, SearchInput } from '../ui/parts'
@@ -61,16 +61,15 @@ export function DocumentList<Kind extends ListKind>({
 	const { id } = useParams()
 	const navigate = useNavigate()
 	const [params, setParams] = useSearchParams()
-	const [search, setSearch] = useState(params.get('q') ?? '')
-	const q = useSettled(search.trim())
-	useEffect(() => {
+	const q = params.get('q') ?? ''
+	const [search, setSearch] = useUrlSearch(q, (next) =>
 		setParams((current) => {
-			const next = new URLSearchParams(current)
-			if (q) next.set('q', q)
-			else next.delete('q')
-			return next
-		}, { replace: true })
-	}, [q, setParams])
+			const updated = new URLSearchParams(current)
+			if (next) updated.set('q', next)
+			else updated.delete('q')
+			return updated
+		}, { replace: true }),
+	)
 
 	const list = useInfiniteQuery(listQuery(kind, q))
 	const rows = useMemo(() => (list.data?.pages.flatMap((page) => page.rows) ?? []) as RowOf<Kind>[], [list.data])

@@ -101,7 +101,7 @@ export async function readConfig(db: D1Database, actor: Actor, documents: Browse
 }
 
 /** The label of a source: the number of its Invoice or Bill, the number of the reversed entry, or the name of the contact. */
-const sourceLabel = (table: string) => `CASE
+export const sourceLabel = (table: string) => `CASE
 	WHEN ${table}.source_type IN ('invoice', 'invoice_payment', 'invoice_credit', 'invoice_write_off')
 		THEN (SELECT number FROM invoices WHERE id = ${table}.source_id)
 	WHEN ${table}.source_type IN ('bill', 'bill_payment') THEN (SELECT number FROM bills WHERE id = ${table}.source_id)
@@ -127,18 +127,31 @@ function entryDocument(own: DocumentRef | null, lines: (DocumentRef | null)[]) {
 	return lines.find((line) => line?.kind === 'invoice' || line?.kind === 'bill') ?? own
 }
 
+const amountPattern = /^-?(\d{1,15})(?:\.(\d+))?$/
+const amountText = (q: string) => q.replace(/[$€£,\s]/g, '')
+
 /**
  * Turns a search into minor units when it reads as an amount, such as 128,
  * 128.5, or $1,280.00. A search with more decimals than the currency is no amount.
  */
 function searchAmount(q: string, scale: number) {
-	const match = q.replace(/[$€£,\s]/g, '').match(/^-?(\d{1,15})(?:\.(\d+))?$/)
+	const match = amountText(q).match(amountPattern)
 	if (!match || (match[2]?.length ?? 0) > scale) return null
 	return BigInt(match[1]! + (match[2] ?? '').padEnd(scale, '0')).toString()
 }
 
+/**
+ * The amount of a search in minor units, or null. It reads the scale of the
+ * currency only for a search that has the shape of an amount, so a search of
+ * words costs no statement for it.
+ */
+export async function searchAmountIn(db: D1Database, q: string | undefined) {
+	if (!q || !amountPattern.test(amountText(q))) return null
+	return searchAmount(q, await booksScale(db))
+}
+
 /** The conditions of the entries of a view: posted, in the dates, on the account, and matching the search. */
-function entryConditions(query: LedgerQuery, scale: number, { dates = true } = {}) {
+export function entryConditions(query: Pick<LedgerQuery, 'account' | 'from' | 'to' | 'q'>, amount: string | null, { dates = true } = {}) {
 	const conditions = ['entry.posted = 1']
 	const params: (string | number | null)[] = []
 	if (dates && query.from) {
@@ -155,7 +168,6 @@ function entryConditions(query: LedgerQuery, scale: number, { dates = true } = {
 	}
 	if (query.q) {
 		const text = query.q.toLowerCase()
-		const amount = searchAmount(query.q, scale)
 		conditions.push(`(
 			instr(lower(COALESCE(entry.memo, '')), ?) > 0
 			OR instr(lower(COALESCE(contact.name, '')), ?) > 0
@@ -170,7 +182,7 @@ function entryConditions(query: LedgerQuery, scale: number, { dates = true } = {
 	return { where: conditions.join(' AND '), params }
 }
 
-const entryFrom = 'FROM journal_entries AS entry LEFT JOIN contacts AS contact ON contact.id = entry.contact_id'
+export const entryFrom = 'FROM journal_entries AS entry LEFT JOIN contacts AS contact ON contact.id = entry.contact_id'
 
 /** A sum of amounts that cannot overflow: SQLite sums the millions and the rest apart. */
 const exactSum = (expression: string, name: string) =>
@@ -240,9 +252,9 @@ type PageLine = {
 export async function readLedgerPage(db: D1Database, query: LedgerQuery): Promise<LedgerPage> {
 	checkDateRange(query.from, query.to)
 	const cursor = readCursor(query)
-	const scale = await booksScale(db)
+	const amount = await searchAmountIn(db, query.q)
 	const sign = query.account ? await normalSign(db, query.account) : 1n
-	const { where, params } = entryConditions(query, scale)
+	const { where, params } = entryConditions(query, amount)
 	const after = cursor ? ' AND (entry.posting_date, entry.sequence) < (?, ?)' : ''
 	const { results: found } = await db.prepare(`
 		SELECT entry.id, entry.sequence, entry.posting_date AS postingDate, entry.event_date AS eventDate, entry.memo,
@@ -342,10 +354,10 @@ export async function readLedgerPage(db: D1Database, query: LedgerQuery): Promis
 /** The count and totals of the entries of a view, its opening and closing balances, and its latest date. */
 export async function readLedgerSummary(db: D1Database, query: LedgerQuery): Promise<LedgerSummary> {
 	checkDateRange(query.from, query.to)
-	const scale = await booksScale(db)
+	const amount = await searchAmountIn(db, query.q)
 	const sign = query.account ? await normalSign(db, query.account) : 1n
-	const { where, params } = entryConditions(query, scale)
-	const undated = entryConditions(query, scale, { dates: false })
+	const { where, params } = entryConditions(query, amount)
+	const undated = entryConditions(query, amount, { dates: false })
 	const accountLines = query.account ? ' AND line.account_id = ?' : ''
 	const balanceThrough = (condition: string) => db.prepare(`
 		SELECT ${exactSum('line.amount', 'balance')}
@@ -427,6 +439,26 @@ function pageOf<Row>(results: Row[], offset: number, limit: number): ListPage<Ro
 	}
 }
 
+/**
+ * The search of the Invoices, in the list and in the search of the whole
+ * Books: part of the number, the customer, or the description of a line, or
+ * the total as an amount. ?1 is the text and ?2 the amount in minor units or null.
+ */
+export const invoiceMatch = `(instr(lower(i.number), lower(?1)) > 0
+	OR instr(lower(COALESCE(json_extract(i.billing_contact, '$.name'), c.name)), lower(?1)) > 0
+	OR EXISTS (SELECT 1 FROM invoice_lines WHERE invoice_id = i.id AND instr(lower(description), lower(?1)) > 0)
+	OR (?2 IS NOT NULL AND (SELECT COALESCE(SUM(net_amount + tax_amount), 0) FROM invoice_lines WHERE invoice_id = i.id) = CAST(?2 AS INTEGER)))`
+
+/** The search of the Bills, as that of the Invoices: number, supplier, a line description, or the total. */
+export const billMatch = `(instr(lower(b.number), lower(?1)) > 0 OR instr(lower(c.name), lower(?1)) > 0
+	OR EXISTS (SELECT 1 FROM bill_lines WHERE bill_id = b.id AND instr(lower(description), lower(?1)) > 0)
+	OR (?2 IS NOT NULL AND (SELECT COALESCE(SUM(amount), 0) FROM bill_lines WHERE bill_id = b.id) = CAST(?2 AS INTEGER)))`
+
+/** The search of the Contacts: part of the name, the business name, or the email. ?1 is the text. */
+export const contactMatch = `(instr(lower(c.name), lower(?1)) > 0
+	OR instr(lower(COALESCE(json_extract(c.details, '$.businessName'), '')), lower(?1)) > 0
+	OR instr(lower(COALESCE(json_extract(c.details, '$.email'), '')), lower(?1)) > 0)`
+
 const invoiceRowSql = `
 	SELECT i.id, i.number, i.status, i.contact_id AS contactId,
 		COALESCE(json_extract(i.billing_contact, '$.name'), c.name) AS contactName,
@@ -446,26 +478,25 @@ function settled<Row extends { status: string; total: string; balanceDue: string
 	return { ...row, settlement: settlementOf(row.status, row.balanceDue ?? '0', BigInt(row.total)) as Settlement }
 }
 
-/** Invoices by part of the number or of the customer name, latest issue date first. */
+/** Invoices by part of the number, the customer, or a line description, or by the total; latest issue date first. */
 export async function readInvoices(db: D1Database, query: z.infer<typeof listQuerySchema>): Promise<ListPage<InvoiceRow>> {
 	const offset = offsetOf(query.cursor)
 	const { results } = await db.prepare(`
 		${invoiceRowSql}
-		WHERE ?1 = '' OR instr(lower(i.number), lower(?1)) > 0
-			OR instr(lower(COALESCE(json_extract(i.billing_contact, '$.name'), c.name)), lower(?1)) > 0
-		ORDER BY i.issue_date DESC, i.number DESC, i.id LIMIT ?2 OFFSET ?3
-	`).bind(query.q ?? '', query.limit + 1, offset).all<Omit<InvoiceRow, 'settlement'>>()
+		WHERE ?1 = '' OR ${invoiceMatch}
+		ORDER BY i.issue_date DESC, i.number DESC, i.id LIMIT ?3 OFFSET ?4
+	`).bind(query.q ?? '', await searchAmountIn(db, query.q), query.limit + 1, offset).all<Omit<InvoiceRow, 'settlement'>>()
 	return pageOf(results.map(settled), offset, query.limit)
 }
 
-/** Bills by part of the number or of the supplier name, latest Bill date first. */
+/** Bills by part of the number, the supplier, or a line description, or by the total; latest Bill date first. */
 export async function readBills(db: D1Database, query: z.infer<typeof listQuerySchema>): Promise<ListPage<BillRow>> {
 	const offset = offsetOf(query.cursor)
 	const { results } = await db.prepare(`
 		${billRowSql}
-		WHERE ?1 = '' OR instr(lower(b.number), lower(?1)) > 0 OR instr(lower(c.name), lower(?1)) > 0
-		ORDER BY b.bill_date DESC, b.number DESC, b.id LIMIT ?2 OFFSET ?3
-	`).bind(query.q ?? '', query.limit + 1, offset).all<Omit<BillRow, 'settlement'>>()
+		WHERE ?1 = '' OR ${billMatch}
+		ORDER BY b.bill_date DESC, b.number DESC, b.id LIMIT ?3 OFFSET ?4
+	`).bind(query.q ?? '', await searchAmountIn(db, query.q), query.limit + 1, offset).all<Omit<BillRow, 'settlement'>>()
 	return pageOf(results.map(settled), offset, query.limit)
 }
 
@@ -487,9 +518,7 @@ export async function readContacts(db: D1Database, query: z.infer<typeof listQue
 			(SELECT COUNT(*) FROM invoices WHERE contact_id = c.id) AS invoiceCount,
 			(SELECT COUNT(*) FROM bills WHERE contact_id = c.id) AS billCount
 		FROM contacts c
-		WHERE ?1 = '' OR instr(lower(c.name), lower(?1)) > 0
-			OR instr(lower(COALESCE(json_extract(c.details, '$.businessName'), '')), lower(?1)) > 0
-			OR instr(lower(COALESCE(json_extract(c.details, '$.email'), '')), lower(?1)) > 0
+		WHERE ?1 = '' OR ${contactMatch}
 		ORDER BY c.name COLLATE NOCASE, c.id LIMIT ?2 OFFSET ?3
 	`).bind(query.q ?? '', query.limit + 1, offset).all<StoredContact & { invoiceCount: number; billCount: number }>()
 	return pageOf(results.map((row) => {

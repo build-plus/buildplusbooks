@@ -1,11 +1,11 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { Lock, Maximize2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { entriesQuery, entryQuery, type LedgerFilters, type LedgerRow, summaryQuery } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { monthLabel, plural, shortDate } from '../lib/format'
-import { useSettled, useStoredState } from '../lib/hooks'
+import { useStoredState, useUrlSearch } from '../lib/hooks'
 import { type Period, readPeriod, writePeriod } from '../lib/period'
 import { Layout } from '../shell/AppShell'
 import { TwoColumn } from '../shell/TwoColumn'
@@ -61,19 +61,7 @@ export function LedgerPage() {
 
 	// The search goes to the URL after a pause in the typing, and a link with a search fills the box.
 	const q = params.get('q') ?? ''
-	const [search, setSearch] = useState(q)
-	const settled = useSettled(search.trim())
-	const written = useRef(q)
-	useEffect(() => {
-		if (q === written.current) return
-		written.current = q
-		setSearch(q)
-	}, [q])
-	useEffect(() => {
-		if (settled === written.current) return
-		written.current = settled
-		update((next) => (settled ? next.set('q', settled) : next.delete('q')), true)
-	}, [settled, update])
+	const [search, setSearch] = useUrlSearch(q, (settled) => update((next) => (settled ? next.set('q', settled) : next.delete('q')), true))
 
 	const filters: LedgerFilters = { account: account?.id, from: period.from, to: period.to, q: q || undefined }
 	const entries = useInfiniteQuery(entriesQuery(filters))

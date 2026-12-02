@@ -4054,3 +4054,120 @@ test('An owner chooses how the Books send email, and the Books say what is missi
 	assert.throws(() => database.exec('DELETE FROM mail_settings'), /mail_settings_fixed/)
 	assert.throws(() => database.exec("INSERT INTO mail_settings (revision, provider, saved_at, saved_by) VALUES (9, 'off', '2026-01-01', 'root')"), /mail_settings_revision/)
 })
+
+test('The search of the whole Books finds each kind of record, exact matches first, for each role', { timeout: 120_000 }, async (t) => {
+	// This Worker counts the D1 statements of each request.
+	const { url } = await startWorker(t, { script: 'test/count-queries.ts' })
+	const mcp = new Client({ name: 'ledger-search-test', version: '0.1.0' })
+	await mcp.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+		requestInit: { headers: { Authorization: 'Bearer ' + agentToken } },
+	}))
+	t.after(() => mcp.close())
+	async function call(name, args = {}) {
+		const result = await mcp.callTool({ name, arguments: args })
+		assert.equal(Boolean(result.isError), false, name + ': ' + result.content[0]?.text)
+		return result.structuredContent.result
+	}
+	await call('configure_books', {
+		name: 'Search Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables', accounts,
+	})
+	const customer = await call('save_contact', { name: 'Acme Homes' })
+	const drywaller = await call('save_contact', { name: 'Harbor Drywall', businessName: 'Harbor Interiors LLC', email: 'ap@harbor.example' })
+	await call('post_journal_entry', { postingDate: '2026-01-02', idempotencyKey: 'capital', memo: 'Owner contribution', lines: [line('cash', '1000000'), line('capital', '-1000000')] })
+	const issue = async (number, issueDate, description, unitPrice) => call('issue_invoice', {
+		invoiceId: (await call('save_invoice', { contactId: customer.id, number, issueDate, lines: [{ description, revenueAccountId: 'sales', unitPrice }] })).id,
+	})
+	const invoice = await issue('INV-1042', '2026-01-10', 'Change order 3: drywall patch', '125000')
+	// A newer Invoice whose number starts with the number of the first.
+	const later = await issue('INV-10420', '2026-02-10', 'Trim carpentry', '30000')
+	const billDraft = await call('save_bill', {
+		contactId: drywaller.id, number: 'B-77', billDate: '2026-01-12', lines: [{ description: 'Hangers', unitPrice: '4000', accountId: 'supplies' }],
+	})
+	const bill = await call('approve_bill', { billId: billDraft.id })
+	await call('upsert_accounting_scenario', {
+		id: 'monthly-software', title: 'Software cost of January', tags: ['software'],
+		checks: [{ kind: 'profit_and_loss', from: '2026-01-01', to: '2026-01-31', metric: 'expenses', expected: '4000' }],
+	})
+	if (documentsByDefault) {
+		await call('import_bank_csv', {
+			accountId: 'cash', mapping: { date: 'Date', description: 'Details', amount: { kind: 'signed', column: 'Amount' } },
+			csv: 'Date,Details,Amount\n2026-01-20,Deposit,100.00', mode: 'post', rows: [{ rowNumber: 2, offsetAccountId: 'capital' }],
+		})
+	}
+	const invoiceEntry = await call('get_journal_entry', { entryId: invoice.journalEntryId })
+
+	// Each role reads the whole Books, so a viewer searches them. Without a session the search is refused.
+	const { cookie } = await personSession(url, call, { name: 'Vera Viewer' })
+	const get = (path) => fetch(url + '/ledger/api/' + path, { headers: { Cookie: cookie } })
+	assert.equal((await fetch(url + '/ledger/api/search?q=acme')).status, 401)
+	const search = async (q) => {
+		const response = await get('search?q=' + encodeURIComponent(q))
+		assert.equal(response.status, 200, q)
+		const body = await response.json()
+		const group = (type) => body.groups.find((item) => item.type === type)
+		return { body, group, ids: (type) => group(type).results.map(({ id }) => id), statements: Number(response.headers.get('x-d1-statements')) }
+	}
+
+	// The groups come in a fixed order. Books with no bucket have no documents to search.
+	const words = await search('drywall patch')
+	assert.deepEqual(words.body.groups.map(({ type }) => type), ['entry', 'invoice', 'bill', 'contact', ...(documentsByDefault ? ['document'] : []), 'scenario'])
+	// One batch with a query for each kind, after the session. A search of words reads no currency scale.
+	assert.equal(words.statements, 1 + words.body.groups.length)
+	// A word that only a line of an Invoice holds finds the Invoice, and the list of Invoices finds it too.
+	assert.deepEqual(words.ids('invoice'), [invoice.id])
+	assert.deepEqual(words.group('invoice').results[0], {
+		type: 'invoice', id: invoice.id, title: 'Invoice INV-1042', detail: 'Acme Homes · Issued', date: '2026-01-10', amount: '125000', href: '/invoices/' + invoice.id,
+	})
+	assert.deepEqual((await (await get('invoices?q=drywall%20patch')).json()).rows.map(({ id }) => id), [invoice.id])
+	// A kind with no match has an empty group.
+	assert.deepEqual([words.group('bill').total, words.group('bill').results, words.group('scenario').total], [0, [], 0])
+
+	// An entry number, with or without #, is an exact match of its entry.
+	for (const q of ['#' + invoiceEntry.sequence, String(invoiceEntry.sequence)]) {
+		const found = await search(q)
+		assert.equal(found.ids('entry')[0], invoice.journalEntryId, q)
+		assert.equal(found.group('entry').results[0].href, '/?period=all&entry=' + invoice.journalEntryId)
+	}
+
+	// An amount with or without $ and commas finds the Invoice of that total and the entries with a line of it.
+	for (const q of ['$1,250.00', '1250', '1,250']) {
+		const found = await search(q)
+		assert.equal(found.ids('invoice')[0], invoice.id, q)
+		assert.ok(found.ids('entry').includes(invoice.journalEntryId), q)
+		// An amount reads the scale of the currency once.
+		assert.equal(found.statements, 2 + found.body.groups.length, q)
+	}
+	assert.deepEqual((await (await get('invoices?q=' + encodeURIComponent('$1,250.00'))).json()).rows.map(({ id }) => id), [invoice.id])
+	assert.deepEqual((await search('1250.001')).ids('invoice'), [])
+
+	// The number of an Invoice goes first, before a newer Invoice that holds it, and the entries of the Invoice match it.
+	const number = await search('inv-1042')
+	assert.deepEqual(number.ids('invoice'), [invoice.id, later.id])
+	assert.equal(number.group('invoice').total, 2)
+	assert.ok(number.ids('entry').includes(invoice.journalEntryId))
+
+	// A Contact by email, in any case. Its Bill matches the name of the Contact.
+	const email = await search('AP@harbor.example')
+	assert.deepEqual(email.group('contact').results, [{
+		type: 'contact', id: drywaller.id, title: 'Harbor Drywall', detail: 'Harbor Interiors LLC · ap@harbor.example', date: null, amount: null, href: '/contacts/' + drywaller.id,
+	}])
+	assert.deepEqual((await search('harbor')).ids('bill'), [bill.id])
+
+	// A scenario by a tag, and a document by its file name or by the record it is linked to.
+	assert.deepEqual((await search('software')).group('scenario').results.map(({ href }) => href), ['/scenarios/monthly-software'])
+	if (documentsByDefault) {
+		const [document] = (await search('statement-')).group('document').results
+		assert.match(document.href, /^\/documents\/all\?document=doc_/)
+		assert.deepEqual((await search('statement file')).ids('document'), [document.id])
+		assert.equal((await (await get('documents/' + document.id)).json()).fileName, document.title)
+	}
+
+	// The search has 1 to 100 characters, after the spaces around it.
+	for (const path of ['search', 'search?q=', 'search?q=%20%20', 'search?q=' + 'a'.repeat(101)]) {
+		const refused = await get(path)
+		assert.equal(refused.status, 400, path)
+		assert.match((await refused.json()).error, /Type what to search for|at most 100 characters/)
+	}
+	assert.equal((await get('search?q=' + 'a'.repeat(100))).status, 200)
+})

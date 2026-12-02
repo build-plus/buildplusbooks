@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 
 /**
  * A setting of the viewer in browser storage, such as the pinned views or the
@@ -38,6 +38,32 @@ export function useSettled<T>(value: T, delay = 250) {
 		return () => clearTimeout(timer)
 	}, [value, delay])
 	return settled
+}
+
+/**
+ * The text of a search box whose search is in the URL, as `q`. The text goes
+ * to the URL with `write` after a pause in the typing, and a new search in
+ * the URL, such as "See all" from the search of the Books, fills the box.
+ */
+export function useUrlSearch(q: string, write: (q: string) => void) {
+	const [text, setText] = useState(q)
+	const settled = useSettled(text.trim())
+	const written = useRef(q)
+	const writer = useRef(write)
+	useEffect(() => {
+		writer.current = write
+	})
+	useEffect(() => {
+		if (q === written.current) return
+		written.current = q
+		setText(q)
+	}, [q])
+	useEffect(() => {
+		if (settled === written.current) return
+		written.current = settled
+		writer.current(settled)
+	}, [settled])
+	return [text, setText] as const
 }
 
 /** Whether a media query matches, such as the width that shows two columns. */

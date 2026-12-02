@@ -1,29 +1,13 @@
-import { BookOpen, ClipboardCheck, Download, FileText, LogOut, PanelLeft, Paperclip, ReceiptText, Settings, Users, X } from 'lucide-react'
+import { LogOut, PanelLeft, X } from 'lucide-react'
 import { createContext, Fragment, type ReactNode, use, useEffect, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router'
 import { useBooks } from '../lib/books'
 import { cn } from '../lib/format'
 import { useDesktop, useStoredState } from '../lib/hooks'
+import { CommandMenu, CommandMenuButton } from './CommandMenu'
 import { FeedbackDialog, FeedbackTrigger } from './FeedbackDialog'
+import { NAV } from './nav'
 import { VersionNotice } from './VersionNotice'
-
-type NavItem = { to: string; label: string; icon: typeof BookOpen; end?: boolean }
-
-/** The records of the Books, then the pages that keep, export, check, and set them up. */
-const NAV: NavItem[][] = [
-	[
-		{ to: '/', label: 'Ledger', icon: BookOpen, end: true },
-		{ to: '/invoices', label: 'Invoices', icon: FileText },
-		{ to: '/payables', label: 'Payables', icon: ReceiptText },
-		{ to: '/contacts', label: 'Contacts', icon: Users },
-	],
-	[
-		{ to: '/documents', label: 'Documents', icon: Paperclip },
-		{ to: '/exports', label: 'Exports', icon: Download },
-		{ to: '/scenarios', label: 'Scenarios', icon: ClipboardCheck },
-		{ to: '/settings', label: 'Settings', icon: Settings },
-	],
-]
 
 const ROLE_LABEL = { viewer: 'Viewer', bookkeeper: 'Bookkeeper', accountant: 'Accountant', owner: 'Owner' } as const
 
@@ -57,30 +41,32 @@ export function AppShell() {
 	}, [setCollapsed])
 
 	return (
-		<FeedbackDialog>
-			<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
-				{/* The shell clips what its pages place, so the window itself never scrolls. */}
-				<div className="flex h-full min-h-0 overflow-clip">
-					{desktop ? (
-						<div
-							data-collapsed={collapsed || undefined}
-							inert={collapsed}
-							className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
-						>
-							<Sidebar className="w-60" />
+		<CommandMenu>
+			<FeedbackDialog>
+				<SidebarContext value={{ collapsed: desktop ? collapsed : !drawer, toggle }}>
+					{/* The shell clips what its pages place, so the window itself never scrolls. */}
+					<div className="flex h-full min-h-0 overflow-clip">
+						{desktop ? (
+							<div
+								data-collapsed={collapsed || undefined}
+								inert={collapsed}
+								className="w-60 shrink-0 overflow-hidden transition-[width] duration-200 ease-out data-collapsed:w-0 motion-reduce:transition-none"
+							>
+								<Sidebar className="w-60" />
+							</div>
+						) : drawer ? (
+							<div className="fixed inset-0 z-50 flex">
+								<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-foreground/20 animate-fade-in" onClick={() => setDrawer(false)} />
+								<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
+							</div>
+						) : null}
+						<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
+							<Outlet />
 						</div>
-					) : drawer ? (
-						<div className="fixed inset-0 z-50 flex">
-							<button type="button" aria-label="Close the menu" className="absolute inset-0 bg-foreground/20 animate-fade-in" onClick={() => setDrawer(false)} />
-							<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
-						</div>
-					) : null}
-					<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
-						<Outlet />
 					</div>
-				</div>
-			</SidebarContext>
-		</FeedbackDialog>
+				</SidebarContext>
+			</FeedbackDialog>
+		</CommandMenu>
 	)
 }
 
@@ -210,6 +196,7 @@ export function Layout({
 					</ol>
 				</nav>
 				{actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+				<CommandMenuButton />
 			</header>
 			<main className="relative flex min-h-0 w-full flex-1 flex-col overflow-clip">{children}</main>
 		</div>

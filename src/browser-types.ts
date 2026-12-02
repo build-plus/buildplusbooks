@@ -259,6 +259,28 @@ export type ContactRow = {
 
 export type ListPage<Row> = { rows: Row[]; nextCursor: string | null }
 
+/** The kinds of record that the search of the whole Books finds, in the order of its groups. */
+export type SearchType = 'entry' | 'invoice' | 'bill' | 'contact' | 'document' | 'scenario'
+
+/** A record that a search found, with the path of its page in the browser app. */
+export type SearchResult = {
+	type: SearchType
+	id: string
+	title: string
+	detail: string | null
+	/** The posting date, issue date, Bill date, or the date that a document or scenario was stored. */
+	date: string | null
+	amount: string | null
+	/** The path in the app, after /ledger. */
+	href: string
+}
+
+/** The first results of one kind, best first, and the count of each record of that kind that matches. */
+export type SearchGroup = { type: SearchType; total: number; results: SearchResult[] }
+
+/** The search of the whole Books: a group for each kind, in a fixed order. Documents are left out of Books with no bucket. */
+export type SearchResults = { q: string; groups: SearchGroup[] }
+
 export type Application = {
 	entryId: string
 	sequence: number

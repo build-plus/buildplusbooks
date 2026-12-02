@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Camera, Link2, Upload } from 'lucide-react'
-import { useRef, useState } from 'react'
-import { contentTypeOf, type DocumentKind, type DocumentLinkType, documentsQuery, linkDocument, type StoredDocument, uploadDocument, type UploadState, uploadsQuery } from '../lib/api'
+import { useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router'
+import { contentTypeOf, type DocumentKind, type DocumentLinkType, documentQuery, documentsQuery, linkDocument, type StoredDocument, uploadDocument, type UploadState, uploadsQuery } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { cn, plural, shortDate, timestamp } from '../lib/format'
 import { Layout } from '../shell/AppShell'
@@ -68,6 +69,12 @@ function Stored() {
 	const canWrite = books.role === 'bookkeeper' || books.role === 'accountant' || books.role === 'owner'
 	const documents = useQuery(documentsQuery())
 	const uploads = useQuery(uploadsQuery)
+	// A document that the search of the Books found. The list holds the latest 200, so an older one reads alone.
+	const [params] = useSearchParams()
+	const selectedId = params.get('document')
+	const listed = documents.data?.documents.some(({ id }) => id === selectedId) ?? true
+	const selected = useQuery({ ...documentQuery(selectedId ?? ''), enabled: Boolean(selectedId) && !listed })
+	const shown = [...(selected.data && !listed ? [selected.data] : []), ...(documents.data?.documents ?? [])]
 	const [kind, setKind] = useState(UPLOAD_KINDS[0]!)
 	const [sending, setSending] = useState<Sending[]>([])
 	const files = useRef<HTMLInputElement>(null)
@@ -233,10 +240,11 @@ function Stored() {
 						{documents.data ? `${documents.data.nextCursor ? 'The latest ' : ''}${plural(documents.data.documents.length, 'document')}, latest first.` : 'Statement files, receipts, source files, and exports of closed periods.'}
 					</p>
 					{documents.error ? <p role="alert" className="text-destructive mt-3 text-[13px]">{documents.error.message}</p> : null}
-					{documents.data?.documents.length ? (
+					{selected.error ? <p role="alert" className="text-destructive mt-3 text-[13px]">{selected.error.message}</p> : null}
+					{shown.length ? (
 						<ul className="mt-3 flex flex-col divide-y rounded-lg border text-[13px]">
-							{documents.data.documents.map((document) => (
-								<DocumentRow key={document.id} document={document} canLink={false} onLinked={refresh} />
+							{shown.map((document) => (
+								<DocumentRow key={document.id} document={document} canLink={false} onLinked={refresh} selected={document.id === selectedId} />
 							))}
 						</ul>
 					) : documents.data ? (
@@ -271,8 +279,12 @@ function UploadRow({ upload, timeZone }: { upload: UploadState; timeZone: string
 	)
 }
 
-function DocumentRow({ document, canLink, onLinked }: { document: StoredDocument; canLink: boolean; onLinked: () => void }) {
+function DocumentRow({ document, canLink, onLinked, selected = false }: { document: StoredDocument; canLink: boolean; onLinked: () => void; selected?: boolean }) {
 	const [open, setOpen] = useState(false)
+	const row = useRef<HTMLLIElement>(null)
+	useEffect(() => {
+		if (selected) row.current?.scrollIntoView({ block: 'center' })
+	}, [selected])
 	const [type, setType] = useState(LINK_TYPES[0]!)
 	const [id, setId] = useState('')
 	const link = useMutation({
@@ -280,7 +292,7 @@ function DocumentRow({ document, canLink, onLinked }: { document: StoredDocument
 		onSuccess: onLinked,
 	})
 	return (
-		<li className="px-3 py-2.5">
+		<li ref={row} aria-current={selected ? 'true' : undefined} className={cn('px-3 py-2.5', selected && 'bg-selection shadow-selection')}>
 			<div className="flex items-center gap-3">
 				<div className="min-w-0 flex-1">
 					<p className="truncate">{document.fileName}</p>
