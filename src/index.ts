@@ -187,6 +187,7 @@ import { RELEASES, VERSION } from './version'
 import { isAuthPath, loginPage, serveAccount, serveAuth } from './auth'
 import { appPaths, boundedText, html, jsonError, redirect, scenarioPaths, securityHeaders } from './http'
 import { type MailEnv, mailSender } from './mail'
+import { actorOfOAuthToken, isMcpOAuthPath, mcpChallenge, serveMcpOAuth } from './mcp-oauth'
 import { changeRole, changeRoleSchema, invitePerson, invitePersonSchema } from './people'
 import { matchesSecret, readSession, sameOrigin } from './session'
 import { renderNotice } from './views'
@@ -243,6 +244,8 @@ async function appPage(url: URL, env: Env) {
 	})
 }
 
+const accessManagementTools = new Set(['list_access', 'invite_person', 'change_role', 'grant_access', 'revoke_access'])
+
 async function serveMcp(request: Request, url: URL, env: Env) {
 	// The tools build no stored export: a download does.
 	if (!env.LEDGER_AGENT_TOKEN) return jsonError('Set the owner token on this Worker.', 503)
@@ -250,13 +253,17 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	const origin = request.headers.get('origin')
 	if (origin !== null && origin !== url.origin) return jsonError('Origin is not allowed.', 403)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
-	const found = await actorOfBearer(bearer, env)
+	const oauthActor = await actorOfOAuthToken(env.DB, url, bearer)
+	const found = oauthActor ?? await actorOfBearer(bearer, env)
 	if (!found) {
-		return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': 'Bearer' })
+		return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': await mcpChallenge(env.DB, url, Boolean(bearer)) })
 	}
 	const actor: Actor = found
 
-	const server = new McpServer({ name: 'build-plus-books', version: VERSION }, { instructions: agentInstructions })
+	const instructions = oauthActor
+		? agentInstructions + ' Manage grants and invites in the Books under Settings > Access. Open the browser Exports page for downloads that have no signed URL.'
+		: agentInstructions
+	const server = new McpServer({ name: 'build-plus-books', version: VERSION }, { instructions })
 	/** Registers a tool for the roles from `minimum` up. Each call runs as the actor of the token. */
 	function tool<Args>(
 		minimum: Role,
@@ -266,6 +273,8 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 		call: (args: Args) => Promise<unknown>,
 		readOnlyHint = minimum === 'viewer',
 	) {
+		// An OAuth connection cannot turn browser approval into durable access for another identity.
+		if (oauthActor && accessManagementTools.has(name)) return
 		const annotations = { readOnlyHint }
 		server.registerTool(name, { description: description + ' Role: ' + minimum + '.', inputSchema, annotations }, async (value) => {
 			try {
@@ -326,7 +335,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	tool('viewer', 'get_receivables_aging', 'Read the open Invoices by days past due and the unapplied credit of each customer.', agingSchema, (args) => getReceivablesAging(db, args))
 	tool('viewer', 'get_payables_aging', 'Read the open Bills by days past due.', agingSchema, (args) => getPayablesAging(db, args))
 	const exportCsvToolSchema = exportCsvSchema.extend({ includeText: z.boolean().default(true) })
-	tool('viewer', 'export_csv', 'Get CSV totals, row count, and a download link for the Journal, general ledger, or a report. Use includeText false when you only need the metadata or file. The default includes CSV text up to 100,000 characters. Download with npm run export. With document storage, an export whose last date is in a closed period is stored at its first download: download.stored has its status, and a signed downloadUrl once it is stored.', exportCsvToolSchema, async ({ includeText, ...args }) => {
+	tool('viewer', 'export_csv', 'Get CSV totals, row count, and a download link for the Journal, general ledger, or a report. Use includeText false when you only need the metadata or file. The default includes CSV text up to 100,000 characters. With document storage, an export whose last date is in a closed period is stored at its first download: download.stored has its status, and a signed downloadUrl once it is stored.', exportCsvToolSchema, async ({ includeText, ...args }) => {
 		const result = await exportCsvText(db, args, includeText ? 100_000 : 0)
 		const query = new URLSearchParams(Object.entries({ from: args.from, to: args.to, asOf: args.asOf, basis: args.basis })
 			.filter((entry): entry is [string, string] => entry[1] !== undefined))
@@ -336,13 +345,15 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 			download: {
 				// The stored copy of an export of a closed period, with a signed URL that needs no header.
 				...(stored ? { stored } : {}),
-				url: url.origin + '/exports/csv/' + args.report + (query.size ? '?' + query : ''),
-				headers: { Authorization: 'Bearer <your token>' },
-				command: ['npm run export -- csv', args.report, ...[...query].map(([key, value]) => '--' + key.replace('asOf', 'as-of') + ' ' + value)].join(' '),
+				...(oauthActor ? { url: url.origin + '/ledger/exports', note: 'Open Exports in the Books and sign in to download the file.' } : {
+					url: url.origin + '/exports/csv/' + args.report + (query.size ? '?' + query : ''),
+					headers: { Authorization: 'Bearer <your token>' },
+					command: ['npm run export -- csv', args.report, ...[...query].map(([key, value]) => '--' + key.replace('asOf', 'as-of') + ' ' + value)].join(' '),
+				}),
 			},
 		}
 	})
-	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. On the cash basis it also holds the cash-basis P&L and Balance Sheet. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. The result gives the download URL; download it with the repository CLI: npm run export -- year-end. With document storage, the package of a closed year without tax IDs is stored at its first download, and download.stored has its status and a signed downloadUrl. A package with tax IDs is never stored: it builds each time.', yearEndPackageSchema, async (args) => {
+	tool('viewer', 'export_year_end_package', 'Build the year-end package of a fiscal year for a tax preparer and return its manifest: one zip with the trial balance, P&L, Balance Sheet, general ledger, receivables and payables aging at the year end, the Contacts paid at or above threshold (for 1099 review), the close status, the Journal in Beancount, a README, and manifest.json. On the cash basis it also holds the cash-basis P&L and Balance Sheet. The manifest lists each file with its rows, the totals, and the checks that the package ran against the reports. Full tax IDs are in the package only for an owner or an accountant. With document storage, the package of a closed year without tax IDs is stored at its first download, and download.stored has its status and a signed downloadUrl. A package with tax IDs is never stored: it builds each time.', yearEndPackageSchema, async (args) => {
 		const manifest = await countYearEndPackage(db, args, { actor, taxKeys })
 		// The download names the basis of the manifest, so a change of reportBasis between the two does not change the package.
 		const query = new URLSearchParams({ fiscalYear: String(args.fiscalYear), threshold: args.threshold, basis: manifest.basis })
@@ -351,10 +362,12 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 			manifest,
 			download: {
 				...(stored ? { stored } : {}),
-				url: url.origin + '/exports/year-end?' + query,
-				headers: { Authorization: 'Bearer <your token>' },
-				command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold} --basis ${manifest.basis}`,
-				note: 'The download reads the Books again. Its manifest.json is the record of the package.',
+				...(oauthActor ? { url: url.origin + '/ledger/exports', note: 'Open Exports in the Books and sign in to download the package.' } : {
+					url: url.origin + '/exports/year-end?' + query,
+					headers: { Authorization: 'Bearer <your token>' },
+					command: `npm run export -- year-end --fiscal-year ${args.fiscalYear} --threshold ${args.threshold} --basis ${manifest.basis}`,
+					note: 'The download reads the Books again. Its manifest.json is the record of the package.',
+				}),
 			},
 		}
 	})
@@ -776,7 +789,7 @@ async function checkBrowserScenarios(request: Request, url: URL, env: Env, actor
 	return Response.json(checked, { headers: securityHeaders })
 }
 
-const accountPath = /^\/ledger\/api\/(?:account|access|mail)(?:\/|$)/
+const accountPath = /^\/ledger\/api\/(?:account|access|mail|mcp)(?:\/|$)/
 
 /**
  * The browser: the sign-in pages, the app, and its JSON under /ledger/api.
@@ -816,6 +829,7 @@ export default {
 		const url = new URL(request.url)
 		try {
 			if (url.pathname === '/mcp') return await serveMcp(request, url, env)
+			if (isMcpOAuthPath(url.pathname)) return await serveMcpOAuth(request, url, env.DB, env.LEDGER_AGENT_TOKEN)
 			if (url.pathname.startsWith('/exports/')) return await serveBearerExport(request, url, env, ctx)
 			if (url.pathname.startsWith('/documents/')) return await serveDocuments(request, url, env)
 			// The scripts and styles of the browser app hold no data of the Books, so they need no session.

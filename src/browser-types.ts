@@ -404,6 +404,13 @@ export type AccessView = {
 /** The result of an invite. The link shows once. */
 export type InviteResult = { grant: AccessGrant | null; invite: { link: string; expiresAt: string } | null; emailed: boolean; emailError?: string }
 
+/** This deployment's MCP endpoint and the signed-in person's OAuth connections. */
+export type McpSettingsView = {
+	endpoint: string
+	enabled: boolean
+	connections: { id: string; clientName: string; createdAt: string; expiresAt: string }[]
+}
+
 export type MailProvider = 'cloudflare' | 'resend' | 'off'
 
 /** How the Books send email, for an owner, from /ledger/api/mail. */

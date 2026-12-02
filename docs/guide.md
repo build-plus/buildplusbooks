@@ -174,6 +174,25 @@ Before you replace the owner token of Books with such numbers:
 An issued Invoice keeps the encrypted copy of its issue. No tool reads that
 copy.
 
+### MCP connections
+
+Copy your Books endpoint from **Settings** > **MCP** and follow the setup
+steps for your client. Sign in to the Books and check the client name and
+callback address before you approve the connection. Each client acts under
+your current grant and records writes under your name. Use **Settings** >
+**Access** to manage grants and invites.
+
+An OAuth connection lasts up to 30 days. To end it sooner, choose
+**Disconnect** in **Settings** > **MCP**. Revoking or changing a person’s
+grant also ends its connections. An owner can turn off OAuth for the entire
+deployment, which disconnects all clients. Connecting again needs a new
+approval. The deployment continues to accept bearer tokens for scripts.
+
+OAuth uses the existing Worker and D1 database. Update an existing deployment
+with the normal [deploy command](../README.md#deploy-to-cloudflare) to apply
+the migration. Clients use dynamic registration. If a cached registration
+has expired, remove and add the server in the client to register again.
+
 ## Agent tools
 
 - Access: `get_my_access`, `list_access`, `invite_person`, `change_role`, `grant_access`, `revoke_access`.

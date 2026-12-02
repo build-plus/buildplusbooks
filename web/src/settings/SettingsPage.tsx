@@ -6,6 +6,7 @@ import { cn, longDate } from '../lib/format'
 import { type PageTab, TabbedPage } from '../shell/TabbedPage'
 import { AccessSection } from './AccessSection'
 import { EmailSection } from './EmailSection'
+import { McpSection } from './McpSection'
 import { SignInSection } from './SignInSection'
 import { Facts } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'
@@ -26,7 +27,7 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 /**
  * The settings of the Books, a tab for each part: the Books, with the coding
  * of posted entries that an accountant or an owner changes and what the agent
- * set with configure_books; the sign-in of each person; and for an owner the
+ * set with configure_books; each person's sign-in and MCP connections; and for an owner the
  * access and the email of the Books.
  */
 export function SettingsPage() {
@@ -35,6 +36,7 @@ export function SettingsPage() {
 	const tabs: PageTab[] = [
 		{ id: 'books', label: 'Books', content: <BooksSettings /> },
 		{ id: 'sign-in', label: 'Sign-in', content: <SignInSection /> },
+		{ id: 'mcp', label: 'MCP', content: <McpSection owner={owner} timeZone={books.books.timeZone} /> },
 		...(owner ? [{ id: 'access', label: 'Access', content: <AccessSection /> }, { id: 'email', label: 'Email', content: <EmailSection /> }] : []),
 	]
 	return <TabbedPage title="Settings" path="/settings" tabs={tabs} />

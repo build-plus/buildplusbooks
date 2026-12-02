@@ -63,25 +63,32 @@ that changes the schema, run `npm run backup -- --book my-books`.
 
 ### Connect an agent
 
-1. Connect an MCP client to `<worker-url>/mcp` over Streamable HTTP. Send
-   `Authorization: Bearer <token>`.
-2. Call `get_books_config`. Then use `configure_books` to set the name,
+1. Open `<worker-url>/ledger/setup`, enter the owner token and your name, and
+   register a passkey. From then on, sign in at `<worker-url>/ledger`.
+2. Open **Settings** > **MCP** and copy the endpoint. Add it to your client
+   and approve the connection in the browser. The endpoint uses the deployment’s
+   own `/mcp` path. OAuth is on by default and works on Cloudflare Workers Free.
+3. Call `get_books_config`. Then use `configure_books` to set the name,
    currency, time zone, fiscal year start, business details, control accounts,
    chart of accounts, and coding. The [guide](./docs/guide.md#example-settings-and-chart)
    has example settings.
-3. Use `grant_access` to give each agent its own token and role. Use the
-   owner token only for setup and for access changes.
-4. Open `<worker-url>/ledger/setup`, enter the owner token and your name, and
-   register a passkey. From then on you sign in at `<worker-url>/ledger` with
-   the passkey. The Ledger has the Journal and each Ledger Account as a
-   sheet, and the Invoices, Payables, Contacts, Exports, and Settings.
-   Invite each other person from **Settings** > **Access**, or ask your agent
-   to call `invite_person`: they open the link once and register their own
-   passkey. See [Sign in to the browser](./docs/guide.md#sign-in-to-the-browser).
+4. Invite people from **Settings** > **Access**. Each person signs in and
+   approves their own MCP client. For scripts and unattended agents, use
+   `grant_access` with an owner token, then connect using
+   `Authorization: Bearer <token>` with the new grant token.
 5. Take the Books away: **Exports** downloads the Journal, the general
    ledger, and each report as CSV, and the year-end package for your tax
-   preparer as one zip. Agents call `export_csv` and
-   `export_year_end_package`, and download with `npm run export`.
+   preparer as one zip. For scripted downloads, use `npm run export` with a
+   grant token.
+
+| Client | Connect over OAuth |
+| --- | --- |
+| Codex | Run `codex mcp add books --url <worker-url>/mcp`, then `codex mcp login books` if Codex has yet to prompt you. |
+| Claude Code | Run `claude mcp add --transport http books <worker-url>/mcp`, then connect through `/mcp` in Claude Code. |
+| Claude Desktop | Add a custom connector under **Customize** > **Connectors**. Use the public HTTPS endpoint and choose **Register automatically** under **OAuth client**. |
+
+See [MCP connections](./docs/guide.md#mcp-connections) for roles, expiry, and
+disconnecting a client.
 
 Agents get their workflows from the
 [Build Plus Books skill](./.agents/skills/build-plus-books/SKILL.md). The

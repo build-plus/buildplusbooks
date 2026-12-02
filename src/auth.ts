@@ -3,6 +3,7 @@ import { hasRole, runAs } from './actor'
 import { LedgerError } from './core'
 import { boundedText, html, json, jsonBody, jsonError, ledgerPage, redirect } from './http'
 import { emailOf, type MailEnv, mailSender, type MailSender, mailSettingsSchema, mailState, saveMailSettings } from './mail'
+import { disconnectMcpOAuth, readMcpOAuthSettings, setMcpOAuthEnabled } from './mcp-oauth'
 import {
 	authenticationOptions,
 	passkeyName,
@@ -415,10 +416,23 @@ export async function serveAccount(request: Request, url: URL, env: AuthEnv, ses
 			if (!owner) return ownerOnly()
 			return json((await mailState(env, url)).view)
 		}
+		if (path === 'mcp') return json(await readMcpOAuthSettings(db, url, session.actor.id))
 		return jsonError('Not found.', 404)
 	}
 	// The caller checked the Origin of the POST.
 	const body = await jsonBody(request)
+
+	if (path === 'mcp') {
+		if (Object.keys(body).length !== 1) return jsonError('Choose a setting or connection.', 400)
+		if (typeof body.enabled === 'boolean') {
+			if (!owner) return ownerOnly()
+			if (!hasRecentPasskey(session)) return passkeyNeeded(db, session)
+			if (!await setMcpOAuthEnabled(db, body.enabled, session.actor.id)) return ownerOnly()
+		} else if (typeof body.disconnect === 'string' && /^[a-f0-9-]{36}$/.test(body.disconnect)) {
+			await disconnectMcpOAuth(db, url, session.actor.id, body.disconnect)
+		} else return jsonError('Choose a setting or connection.', 400)
+		return json(await readMcpOAuthSettings(db, url, session.actor.id))
+	}
 
 	if (path === 'account/sign-out-everywhere') {
 		await endSessionsOfPerson(db, session.personId)

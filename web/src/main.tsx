@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
+import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router'
 import { configQuery } from './lib/api'
 import { BooksProvider, isConfigured } from './lib/books'
 import { AppShell } from './shell/AppShell'
@@ -17,6 +17,7 @@ const DocumentsPage = lazy(() => import('./documents/DocumentsPage').then((m) =>
 const ExportsPage = lazy(() => import('./exports/ExportsPage').then((m) => ({ default: m.ExportsPage })))
 const ScenariosPage = lazy(() => import('./scenarios/ScenariosPage').then((m) => ({ default: m.ScenariosPage })))
 const SettingsPage = lazy(() => import('./settings/SettingsPage').then((m) => ({ default: m.SettingsPage })))
+const McpSection = lazy(() => import('./settings/McpSection').then((m) => ({ default: m.McpSection })))
 
 const client = new QueryClient({
 	defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
@@ -29,13 +30,31 @@ function App() {
 	if (config.error) return <Screen>{config.error.message}</Screen>
 	if (!isConfigured(config.data))
 		return (
-			<div className="grid h-full place-items-center">
-				<EmptyState
-					title="These Books are not set up yet"
-					description="Your agent can help set up the Books and chart of accounts."
-					context={{ request: 'Help me set up Build Plus Books. Ask me for the business name, currency, time zone, and fiscal year start. Propose a chart of accounts and review it with me before you run configure_books.' }}
-				/>
-			</div>
+			<BrowserRouter basename="/ledger">
+				<Routes>
+					<Route path="settings/mcp" element={
+						<main className="mx-auto flex h-full w-full max-w-2xl flex-col gap-6 overflow-y-auto px-4 py-8 sm:px-6">
+							<Link to="/" className="text-muted-foreground self-start text-detail underline">Back to setup</Link>
+							<h1 className="text-xl font-semibold">MCP settings</h1>
+							<Suspense fallback={<Screen>Loading MCP settings…</Screen>}>
+								<McpSection owner={config.data.role === 'owner'} timeZone="UTC" />
+							</Suspense>
+						</main>
+					} />
+					<Route path="*" element={
+						<div className="grid h-full place-items-center">
+							<div className="grid justify-items-center gap-3">
+								<EmptyState
+									title="These Books are not set up yet"
+									description="Your agent can help set up the Books and chart of accounts."
+									context={{ request: 'Help me set up Build Plus Books. Ask me for the business name, currency, time zone, and fiscal year start. Propose a chart of accounts and review it with me before you run configure_books.' }}
+								/>
+								<Link to="/settings/mcp" className="text-detail underline">Open MCP settings</Link>
+							</div>
+						</div>
+					} />
+				</Routes>
+			</BrowserRouter>
 		)
 	return (
 		<BooksProvider config={config.data}>

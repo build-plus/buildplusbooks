@@ -1,4 +1,5 @@
 import designTokens from '../web/src/design-tokens.css'
+import { mcpConsentPath } from './http'
 
 /**
  * The pages that the Worker renders itself: sign-in and Scenarios. The
@@ -171,6 +172,25 @@ export function renderInvite({ code, name, role, returning, emailTo = null }: {
 }
 
 /** A page with one message, such as an invite link that no longer opens. */
+export function renderMcpConsent({ clientName, callback, personName, role, booksName, request, csrf }: {
+	clientName: string; callback: URL; personName: string; role: string; booksName: string | undefined; request: string; csrf: string
+}) {
+	const books = booksName ? escapeHtml(booksName) : 'these Books'
+	return renderDocument({ title: 'Connect an MCP client', styles: loginCss, body: `
+	<main>
+		${mark}
+		<h1>Connect ${escapeHtml(clientName)}?</h1>
+		<p>You’re signed in as ${escapeHtml(personName)}. This client can use the MCP tools available to your ${escapeHtml(role)} role in ${books}.</p>
+		<p>The client receives approval at <strong>${escapeHtml(callback.host)}</strong>.${callback.protocol === 'http:' ? ' This is a callback on your device.' : ''} Only approve a client you recognize.</p>
+		<form action="${mcpConsentPath}" method="post">
+			<input type="hidden" name="request" value="${escapeHtml(request)}">
+			<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+			<button type="submit" name="decision" value="allow">Allow connection</button>
+			<button type="submit" class="secondary" name="decision" value="deny">Deny</button>
+		</form>
+	</main>` })
+}
+
 export function renderNotice({ title, text }: { title: string; text: string }) {
 	return renderDocument({ title, styles: loginCss, body: `
 	<main>

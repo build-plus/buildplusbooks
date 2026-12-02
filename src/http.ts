@@ -9,7 +9,8 @@ export const securityHeaders = {
 }
 
 /** A page that the Worker renders itself. The sign-in script can request pages from this origin. */
-export function html(content: string, status = 200, headers: Record<string, string> = {}, { script = false }: { script?: boolean } = {}) {
+export function html(content: string, status = 200, headers: Record<string, string> = {}, { script = false, formRedirect }: { script?: boolean; formRedirect?: URL } = {}) {
+	const formAction = formRedirect ? "'self' " + formRedirect.origin : "'self'"
 	return new Response(content, {
 		status,
 		headers: {
@@ -17,7 +18,7 @@ export function html(content: string, status = 200, headers: Record<string, stri
 			...headers,
 			'Content-Type': 'text/html; charset=utf-8',
 			'Content-Security-Policy': "default-src 'none'; " + (script ? "script-src 'self'; connect-src 'self'; " : '')
-				+ "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+				+ `style-src 'unsafe-inline'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
 		},
 	})
 }
@@ -87,12 +88,14 @@ export const appPaths = /^\/ledger(?:\/(?:invoices|payables|contacts|scenarios)(
 /** The Markdown file of the scenarios. The Worker writes its content. */
 export const scenarioPaths = /^\/ledger\/scenarios\.md$/
 
+export const mcpConsentPath = '/ledger/oauth/consent'
+
 /** A page of the browser app on this origin to open after sign-in, or the Ledger. */
 export function ledgerPage(next: string | null | undefined, url: URL) {
 	if (!next || !next.startsWith('/ledger')) return '/ledger'
 	try {
 		const target = new URL(next, url)
-		return target.origin === url.origin && (appPaths.test(target.pathname) || scenarioPaths.test(target.pathname))
+		return target.origin === url.origin && (appPaths.test(target.pathname) || scenarioPaths.test(target.pathname) || target.pathname === mcpConsentPath)
 			? target.pathname + target.search : '/ledger'
 	} catch {
 		return '/ledger'

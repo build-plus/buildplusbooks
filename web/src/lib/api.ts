@@ -17,6 +17,7 @@ import type {
 	InviteResult,
 	MailProvider,
 	MailView,
+	McpSettingsView,
 	InvoiceDetail,
 	InvoiceRow,
 	LedgerPage,
@@ -201,6 +202,15 @@ export const revokeGrant = (grantId: string, reason: string) => write<AccessGran
 export const changeRole = (grantId: string, role: BrowserConfig['role']) => write<InviteResult>('access/role', { grantId, role })
 /** Replaces an invite that no one has opened with a new one. The result has the new link once. */
 export const renewInvite = (grantId: string) => write<InviteResult>('access/renew', { grantId })
+
+export const mcpSettingsQuery = queryOptions({
+	queryKey: ['mcp'],
+	queryFn: ({ signal }) => read<McpSettingsView>('mcp', {}, signal),
+	refetchOnWindowFocus: true,
+})
+
+export type McpSettingsChange = { enabled: boolean } | { disconnect: string }
+export const saveMcpSettings = (change: McpSettingsChange) => write<McpSettingsView>('mcp', change)
 
 export const mailQuery = queryOptions({
 	queryKey: ['mail'],
