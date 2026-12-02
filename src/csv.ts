@@ -2,9 +2,11 @@ import { z } from 'zod'
 import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntryId, postJournalEntrySchema, replaceJournalEntryId } from './core'
 import { currentActor, hasRole } from './actor'
 import { getBillPayable } from './bills'
+import { type CodingTier, loadAccountHistory, type PayeeHistory, type RowSuggestion, suggestForRow } from './coding-suggestions'
 import { getInvoiceReceivable } from './documents'
 import { overpaymentLine } from './receivables'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
+import { payeeKey } from './statement-match'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
 import { checkStatementSources, linkStatement, putStatementCsv, recordStatementCsv, requireBucket } from './storage'
 
@@ -55,6 +57,19 @@ export const importBankCsvSchema = z.object({
 		 * scenario, whose rule the owner agreed to break for this row.
 		 */
 		acceptScenarioMismatch: z.union([scenarioRef, z.array(scenarioRef).min(1).max(10)]).optional(),
+		/**
+		 * Accept the preview's coding suggestion in place of offsetAccountId, contactId, and coding.
+		 * Pass the expected tier ('rule', 'history_high', or 'history_medium'), or an object pinning
+		 * tier, rule, and/or lines; the post refuses the row if the suggestion changed.
+		 */
+		acceptSuggestion: z.union([
+			z.enum(['rule', 'history_high', 'history_medium']),
+			z.strictObject({
+				tier: z.enum(['rule', 'history_high', 'history_medium']),
+				rule: z.string().min(1).max(130).optional(),
+				lines: z.array(z.strictObject({ accountId: label, amount: z.string() })).min(1).max(10).optional(),
+			}),
+		]).optional(),
 	})).max(MAX_POST_ROWS).optional(),
 }).superRefine(({ mode, rows }, ctx) => {
 	if (mode === 'post' && !rows?.length) {
@@ -151,6 +166,20 @@ class ScenarioMismatchError extends LedgerError {
 			`The statement rule of scenario ${scenarioId} sends this row to ${allowedAccountIds.join(' or ')}, not ${offsetAccountId}.`).join(' ')
 			+ ' Post it to an allowed account. To post it as selected, get the approval of the owner and set acceptScenarioMismatch to the scenario ID.', 409)
 	}
+}
+
+/** A selected row's coding suggestion changed between preview and post. */
+class SuggestionChangedError extends LedgerError {
+	constructor(public readonly suggestion: RowSuggestion, message: string) {
+		super(message, 409)
+	}
+}
+
+type RowProvenance = {
+	scenarioId: string | null
+	ruleKey: string | null
+	revision: number | null
+	codingTier: CodingTier | null
 }
 
 function importedCandidate(kind: 'duplicate' | 'correction', row: ImportedRow): Candidate {
@@ -294,12 +323,14 @@ async function classifyRows(db: D1Database, accountId: string, fingerprint: stri
 function saveStatementRow(
 	db: D1Database, row: ValidRow, accountId: string, fingerprint: string, entryId: string,
 	lineId: string | null, prior: ImportedRow | undefined, enforceMatchReview = false,
+	provenance: RowProvenance = { scenarioId: null, ruleKey: null, revision: null, codingTier: null },
 ) {
 	return db.prepare(`
 		INSERT INTO bank_import_rows (
 			source_key, account_id, bank_date, description, amount, file_fingerprint, row_number,
 			bank_identity, row_fingerprint, occurrence, journal_entry_id, journal_line_id,
-			supersedes_source_key, linked_by, post_date
+			supersedes_source_key, linked_by, post_date,
+			rule_scenario_id, rule_key, rule_revision, coding_tier
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
 			CASE WHEN ? AND EXISTS (
 				SELECT 1 FROM unmatched_statement_lines
@@ -307,11 +338,12 @@ function saveStatementRow(
 					AND journal_entry_id != ?
 			) THEN NULL ELSE
 				COALESCE(?, (SELECT id FROM journal_lines WHERE entry_id = ? AND line_number = 1))
-			END, ?, ?, ?)
+			END, ?, ?, ?, ?, ?, ?, ?)
 	`).bind(row.sourceKey, accountId, row.postingDate, row.description, row.amount, fingerprint, row.rowNumber,
 		row.bankIdentity, row.rowFingerprint, row.occurrence, entryId,
 		enforceMatchReview ? 1 : 0, accountId, row.amount, addDays(row.postingDate, -7), addDays(row.postingDate, 7), entryId,
-		lineId, entryId, prior?.source_key ?? null, currentActor().id, row.postDate)
+		lineId, entryId, prior?.source_key ?? null, currentActor().id, row.postDate,
+		provenance.scenarioId, provenance.ruleKey, provenance.revision, provenance.codingTier)
 }
 
 /**
@@ -399,25 +431,49 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 	await classifyRows(db, input.accountId, fingerprint, valid)
 	// The statement rules of the custom scenarios that cover each row: the accounts that the owner confirmed for it.
 	const rules = await statementRules(db, input.accountId)
+	const controls = controlAccounts(books)
 	const rulesOf = (row: ValidRow): RowRule[] => rules
 		.filter(({ check }) => ruleCovers(check, { bankDate: row.postingDate, description: row.description, amount: row.amount, source: 'csv' }))
-		.map(({ scenarioId, title, check }) => ({ scenarioId, title, allowedAccountIds: check.allowedAccountIds }))
-	if (input.mode === 'preview') return { currency: books.currency, fingerprint, rows: preview.map((row) => {
-		if ('error' in row) return row
-		const { sourceKey, bankIdentity, previous, postDateTarget, ...visible } = row
-		const scenarioRules = rulesOf(row)
-		// A post of this row records the post date of the file on the row imported with none.
-		const postDateToRecord = row.postDate && postDateTarget
-		return {
-			...visible, hasBankId: Boolean(bankIdentity), ...(scenarioRules.length ? { scenarioRules } : {}),
-			...(postDateToRecord ? { postDateToRecord: true } : {}),
-		}
-	}) }
+		.map(({ scenarioId, title, allowedAccountIds }) => ({ scenarioId, title, allowedAccountIds }))
+	const earliestDate = valid.length ? valid.map((row) => row.postingDate).sort()[0]! : null
+	const suggestionOf = (row: ValidRow, history: PayeeHistory, ignoreMatches = false) => suggestForRow({
+		statementAccountId: input.accountId,
+		row: { bankDate: row.postingDate, description: row.description, amount: row.amount, source: 'csv' },
+		matchCandidateCount: ignoreMatches ? 0 : row.candidates.filter((c) => c.kind === 'match').length,
+		rules,
+		history,
+		controlAccountIds: controls,
+	})
+	if (input.mode === 'preview') {
+		const needsSuggestions = valid.some((row) => row.status === 'ready' || row.status === 'reversed_transaction' || row.status === 'possible_match')
+		const history = needsSuggestions && earliestDate ? await loadAccountHistory(db, input.accountId, earliestDate) : new Map()
+		return { currency: books.currency, fingerprint, rows: preview.map((row) => {
+			if ('error' in row) return row
+			const { sourceKey, bankIdentity, previous, postDateTarget, ...visible } = row
+			const scenarioRules = rulesOf(row)
+			// A post of this row records the post date of the file on the row imported with none.
+			const postDateToRecord = row.postDate && postDateTarget
+			const includeSuggestion = row.status === 'ready' || row.status === 'reversed_transaction' || row.status === 'possible_match'
+			const key = payeeKey(row.description)
+			return {
+				...visible, hasBankId: Boolean(bankIdentity),
+				...(key ? { payeeKey: key } : {}),
+				...(scenarioRules.length ? { scenarioRules } : {}),
+				...(includeSuggestion ? { suggestion: suggestionOf(row, history) } : {}),
+				...(postDateToRecord ? { postDateToRecord: true } : {}),
+			}
+		}) }
+	}
 
 	const byNumber = new Map(preview.map((row) => [row.rowNumber, row]))
 	const outcomes = []
-	// Preload referenced Contacts in one query instead of one lookup per selected row.
-	const contactIds = [...new Set((input.rows ?? []).flatMap((selection) => selection.contactId ? [selection.contactId] : []))]
+	const wantsSuggestions = (input.rows ?? []).some((selection) => selection.acceptSuggestion !== undefined)
+	const history = wantsSuggestions && earliestDate ? await loadAccountHistory(db, input.accountId, earliestDate) : new Map()
+	// Preload referenced Contacts (from selections and coding rules) in one query instead of one lookup per selected row.
+	const contactIds = [...new Set([
+		...(input.rows ?? []).flatMap((selection) => selection.contactId ? [selection.contactId] : []),
+		...(wantsSuggestions ? rules.flatMap(({ check }) => check.code?.contactId ? [check.code.contactId] : []) : []),
+	])]
 	const knownContacts = contactIds.length
 		? new Set((await db.prepare('SELECT id FROM contacts WHERE id IN (SELECT value FROM json_each(?))')
 			.bind(JSON.stringify(contactIds)).all<{ id: string }>()).results.map(({ id }) => id))
@@ -471,6 +527,83 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			const previous = row.status === 'changed_transaction' ? row.previous : undefined
 			if (selection.replaceJournalEntryId !== previous?.journal_entry_id) {
 				throw new LedgerError('Review the changed bank transaction and confirm the current Journal Entry to replace.')
+			}
+			if (selection.acceptSuggestion !== undefined) {
+				if (selection.matchJournalLineId || selection.invoiceId || selection.billId || selection.offsetAccountId || selection.contactId || selection.coding) {
+					throw new LedgerError('Use acceptSuggestion in place of offsetAccountId, invoiceId, billId, contactId, coding, and matchJournalLineId.')
+				}
+				if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {
+					throw new LedgerError('Match this row to the existing Journal Line or confirm that this is a separate transaction.')
+				}
+				const current = suggestionOf(row, history, Boolean(selection.postAsSeparate))
+				const requested = typeof selection.acceptSuggestion === 'string'
+					? { tier: selection.acceptSuggestion }
+					: selection.acceptSuggestion
+				const actualSimpleLines = (current.lines ?? []).map(({ accountId: acct, amount: amt }) => ({ accountId: acct, amount: amt }))
+				const tierChanged = current.tier !== requested.tier || !current.lines?.length
+				const ruleChanged = requested.rule !== undefined && current.rule !== requested.rule
+				const linesChanged = requested.lines !== undefined && JSON.stringify(actualSimpleLines) !== JSON.stringify(requested.lines)
+				if (tierChanged || ruleChanged || linesChanged) {
+					throw new SuggestionChangedError(
+						current,
+						`The suggestion for row ${row.rowNumber} changed (current tier: ${current.tier}${current.rule ? ', rule: ' + current.rule : ''}). Preview again before posting.`,
+					)
+				}
+				if (current.contactId && !knownContacts.has(current.contactId)) {
+					throw new LedgerError('Contact does not exist', 404)
+				}
+				const rowRules = rulesOf(row)
+				const accepted = [selection.acceptScenarioMismatch ?? []].flat()
+				for (const line of current.lines!) {
+					if (line.accountId === input.accountId) throw new LedgerError('Choose a different offset account.')
+					if (controls.includes(line.accountId) && !hasRole(currentActor(), 'accountant')) {
+						throw new LedgerError(controlAccountError, 403)
+					}
+					const mismatched = rowRules.filter(({ scenarioId, allowedAccountIds }) =>
+						!allowedAccountIds.includes(line.accountId) && !accepted.includes(scenarioId))
+					if (mismatched.length) throw new ScenarioMismatchError(line.accountId, mismatched)
+				}
+				const journal = postJournalEntrySchema.parse({
+					postingDate: selection.postingDate ?? row.postingDate,
+					eventDate: selection.postingDate ? row.postingDate : undefined,
+					memo: current.memo ?? row.description,
+					idempotencyKey: 'bank-csv:' + row.sourceKey,
+					source: { type: 'bank_csv', id: row.sourceKey },
+					contactId: current.contactId,
+					lines: [
+						{ accountId: input.accountId, amount: row.amount, coding: current.coding },
+						...current.lines!.map((line) => ({
+							accountId: line.accountId,
+							amount: line.amount,
+							coding: line.coding ?? current.coding,
+						})),
+					],
+				})
+				const provenance: RowProvenance = {
+					scenarioId: current.scenarioId ?? null,
+					ruleKey: current.ruleKey ?? null,
+					revision: current.scenarioRevision ?? null,
+					codingTier: current.tier,
+				}
+				await keepFile()
+				const options = {
+					after: (entryId: string) => [
+						saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate, provenance),
+					],
+				}
+				const entryId = previous
+					? await replaceJournalEntryId(db, previous.journal_entry_id, journal, options)
+					: await postJournalEntryId(db, journal, { ...options, skipPrecheck: true })
+				row.status = 'already_posted'
+				row.journalEntryId = entryId
+				for (const { scenarioId } of rowRules) touched.add(scenarioId)
+				outcomes.push({
+					rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entryId,
+					codingTier: current.tier,
+					...(current.rule ? { rule: current.rule, scenarioRevision: current.scenarioRevision } : {}),
+					...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
+				})
+				continue
 			}
 			if (selection.matchJournalLineId) {
 				if (selection.invoiceId || selection.billId || selection.offsetAccountId || previous) {
@@ -580,6 +713,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 				rowNumber: selection.rowNumber, status: 'needs_review', error: error.message,
 				candidates: row && 'candidates' in row ? row.candidates : [],
 				...(error instanceof ScenarioMismatchError ? { scenarioRules: error.rules } : {}),
+				...(error instanceof SuggestionChangedError ? { suggestion: error.suggestion } : {}),
 			})
 		}
 	}

@@ -10,6 +10,7 @@ import {
 	scenarioGrantNames,
 	type ScenarioRun,
 	statementRuleAccounts,
+	statementRuleAllowedAccounts,
 } from './scenarios'
 import { describeStatementMatch } from './statement-match'
 import { VERSION } from './version'
@@ -139,7 +140,7 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 				...row(
 					`Rows of ${accountsLabel} matching ${matchLabel}`,
 					[
-						'Other side in ' + check.allowedAccountIds.map(accountName).join(', '),
+						'Other side in ' + statementRuleAllowedAccounts(check).map(accountName).join(', '),
 						...(check.minRows ? ['At least ' + count(check.minRows, 'row', 'rows')] : []),
 					],
 					[count(found.rows, 'row', 'rows'), found.violations.toLocaleString('en-US') + ' outside the rule'],

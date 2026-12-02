@@ -1774,3 +1774,288 @@ test('Review check kinds, flux, dryRun, acknowledgment staleness, EXPLAIN QUERY 
 		db.close()
 	}
 })
+
+test('Part 1: coding rules, splits, conflicts, history tiers, acceptSuggestion, provenance, dryRun overlap, query plan, and 5-row D1 budget', async (t) => {
+	let lastStatements = 0
+	const realFetch = globalThis.fetch
+	t.after(() => { globalThis.fetch = realFetch })
+	const { url, storage } = await startWorker(t, { script: 'test/count-queries.ts' })
+	const owner = await connect(t, url, agentToken)
+	globalThis.fetch = async (...args) => {
+		const response = await realFetch(...args)
+		const count = response.headers.get('X-D1-Statements')
+		if (count !== null) lastStatements = Number(count)
+		return response
+	}
+	await owner.call('configure_books', {
+		name: 'Coding Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables',
+		customerCreditAccountId: 'customer-credits',
+		accounts: [
+			...chart,
+			account('software', 'Software', 'expense', 'debit', { section: 'operating' }),
+			account('phone', 'Phone', 'expense', 'debit', { section: 'operating' }),
+			account('personal', 'Owner Draw', 'equity', 'debit'),
+		],
+		dimensions: [{ id: 'project', name: 'Project', values: ['ops', 'shared'] }],
+	})
+	const figmaContact = (await owner.call('save_contact', { name: 'Figma Inc' })).id
+
+	// Validation checks: control account, statement account, unknown dimension, bad split refused.
+	await owner.refused('upsert_accounting_scenario', {
+		id: 'bad-code', expectedRevision: 0, title: 'Bad code',
+		checks: [{ key: 'ar-rule', kind: 'statement_rule', accountId: 'cash', match: { descriptionIncludes: ['acme'] }, code: { offsetAccountId: 'receivables' } }],
+	}, /control account/)
+	await owner.refused('upsert_accounting_scenario', {
+		id: 'bad-self', expectedRevision: 0, title: 'Bad self',
+		checks: [{ key: 'self-rule', kind: 'statement_rule', accountId: 'cash', match: { descriptionIncludes: ['acme'] }, code: { offsetAccountId: 'cash' } }],
+	}, /statement account itself/)
+	await owner.refused('upsert_accounting_scenario', {
+		id: 'bad-dim', expectedRevision: 0, title: 'Bad dim',
+		checks: [{ key: 'dim-rule', kind: 'statement_rule', accountId: 'cash', match: { descriptionIncludes: ['acme'] }, code: { offsetAccountId: 'software', coding: { project: 'nope' } } }],
+	}, /unknown dimension or value/)
+
+	// Seed history in January (before February import):
+	// - Coffee Shop: 3 agreeing rows to materials (2 direct, 1 initially rent then reclassed to materials!) -> history_high
+	// - Mixed Vendor: 2 rows materials, 1 row rent -> 2/3 -> history_medium
+	// - Split Vendor: 3 rows posted as 3-line splits -> teaches NOTHING -> needs_review
+	// - Reversed Vendor: 3 rows posted then reversed -> teaches NOTHING -> needs_review
+	const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	const janCsv = [
+		'Date,Description,Amount',
+		'2026-01-02,SQ *BLUE BOTTLE COFFEE #1,-6.00',
+		'2026-01-05,SQ *BLUE BOTTLE COFFEE #2,-6.50',
+		'2026-01-08,SQ *BLUE BOTTLE COFFEE #3,-7.00',
+		'2026-01-10,MIXED SUPPLIES INC,-20.00',
+		'2026-01-12,MIXED SUPPLIES INC,-25.00',
+	].join('\n')
+	const jan1 = await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv: janCsv, mapping,
+		rows: [
+			{ rowNumber: 2, offsetAccountId: 'materials' },
+			{ rowNumber: 3, offsetAccountId: 'materials' },
+			{ rowNumber: 4, offsetAccountId: 'rent' },
+			{ rowNumber: 5, offsetAccountId: 'materials' },
+			{ rowNumber: 6, offsetAccountId: 'materials' },
+		],
+	})
+	// Reclass the 3rd Blue Bottle row from rent -> materials so all 3 agree in history!
+	await owner.call('post_journal_entry', {
+		postingDate: '2026-01-09', idempotencyKey: 'reclass-coffee-3', memo: 'Reclass coffee to materials',
+		source: { type: 'reclass', id: jan1.rows[2].journalEntryId },
+		lines: [line('materials', '700'), line('rent', '-700')],
+	})
+	// Add 3rd Mixed Vendor row to rent (2/3 materials -> history_medium), plus 1 reversed row to Reversed Vendor.
+	const janCsv2 = [
+		'Date,Description,Amount',
+		'2026-01-14,MIXED SUPPLIES INC,-30.00',
+		'2026-01-16,REVERSED VENDOR LLC,-40.00',
+	].join('\n')
+	const jan2 = await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv: janCsv2, mapping,
+		rows: [
+			{ rowNumber: 2, offsetAccountId: 'rent' },
+			{ rowNumber: 3, offsetAccountId: 'materials' },
+		],
+	})
+	await owner.call('reverse_journal_entry', { entryId: jan2.rows[1].journalEntryId, postingDate: '2026-01-17', idempotencyKey: 'rev-vendor-1', reason: 'Wrong entry' })
+
+	// Create coding rules scenario:
+	// - figma: single offset + contactId + coding + memo template, priority 10
+	// - phone-split: 50% phone + remainder personal, priority 20
+	// - tie-a & tie-b: same priority 50 with different offsets -> conflict -> needs_review
+	// - inactive-rule: active: false -> matches nothing
+	// - forbid-rule: non-coding rule forbidding software for "BLOCKED SOFTWARE" -> conflict -> needs_review
+	await owner.call('upsert_accounting_scenario', {
+		id: 'coding-rules', expectedRevision: 0, title: 'Coding rules',
+		rule: 'Auto-code recurring vendors.', confirmedBy: 'Owner', confirmedOn: '2026-01-31',
+		checks: [
+			{
+				key: 'figma', kind: 'statement_rule', accountId: 'cash',
+				match: { payeeKeys: ['figma inc'], direction: 'out' },
+				code: { offsetAccountId: 'software', contactId: figmaContact, coding: { project: 'ops' }, memo: 'SaaS: {description}', priority: 10, autoPost: true },
+			},
+			{
+				key: 'phone-split', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['t-mobile'], direction: 'out' },
+				code: {
+					split: [
+						{ accountId: 'phone', percent: 50, coding: { project: 'shared' } },
+						{ accountId: 'personal', remainder: true },
+					],
+					priority: 20, autoPost: true,
+				},
+			},
+			{
+				key: 'tie-a', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['ambiguous'], direction: 'out' },
+				code: { offsetAccountId: 'materials', priority: 50 },
+			},
+			{
+				key: 'tie-b', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['ambiguous'], direction: 'out' },
+				code: { offsetAccountId: 'rent', priority: 50 },
+			},
+			{
+				key: 'inactive-rule', active: false, kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['reversed vendor'], direction: 'out' },
+				code: { offsetAccountId: 'software', priority: 1 },
+			},
+			{
+				key: 'blocked-code', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['blocked soft'], direction: 'out' },
+				code: { offsetAccountId: 'software', priority: 10 },
+			},
+			{
+				key: 'forbid-soft', kind: 'statement_rule', accountId: 'cash',
+				match: { descriptionIncludes: ['blocked soft'] },
+				allowedAccountIds: ['materials'],
+			},
+		],
+	})
+
+	// list_accounting_scenarios({ accountId }) returns flattened active coding rules in priority order.
+	const flat = await owner.call('list_accounting_scenarios', { accountId: 'cash' })
+	assert.equal(flat.codingRules.length, 5)
+	assert.deepEqual(flat.codingRules.map((r) => r.key), ['blocked-code', 'figma', 'phone-split', 'tie-a', 'tie-b'])
+
+	// dryRun on a new coding rule overlapping an existing one reports wouldCode & overlappingCodingRules without saving.
+	const dryOverlap = await owner.call('upsert_accounting_scenario', {
+		id: 'overlap-check', expectedRevision: 0, title: 'Overlap test',
+		checks: [{
+			key: 'blue-bottle', kind: 'statement_rule', accountId: 'cash',
+			match: { payeeKeys: ['sq blue bottle'] },
+			code: { offsetAccountId: 'materials', priority: 30 },
+		}],
+		dryRun: true,
+	})
+	assert.equal(dryOverlap.dryRun, true)
+	assert.equal(dryOverlap.changedChecks[0].matchedRows, 3)
+	assert.equal(dryOverlap.changedChecks[0].wouldCode, 3)
+	assert.deepEqual(dryOverlap.changedChecks[0].destinations, [{ accountId: 'materials', rows: 3 }])
+
+	// Create an unmatched ledger entry so one February row gets tier 'match'.
+	await owner.call('post_journal_entry', {
+		postingDate: '2026-02-01', idempotencyKey: 'unmatched-feb', memo: 'Manual transfer',
+		lines: [line('cash', '50000'), line('sales', '-50000')],
+	})
+
+	// Preview February CSV with EVERY tier and conflict!
+	const febCsv = [
+		'Date,Description,Amount',
+		'2026-02-01,Transfer Deposit,500.00',             // row 2: match
+		'2026-02-02,FIGMA INC #8841,-15.00',              // row 3: rule (single)
+		'2026-02-03,T-MOBILE WIRELESS,-10.01',            // row 4: rule (split 50% + remainder -> 501 + 500)
+		'2026-02-04,SQ *BLUE BOTTLE COFFEE #9,-8.00',     // row 5: history_high
+		'2026-02-05,MIXED SUPPLIES INC,-12.00',           // row 6: history_medium
+		'2026-02-06,AMBIGUOUS CHARGE,-20.00',             // row 7: needs_review (tie conflict)
+		'2026-02-07,BLOCKED SOFT CORP,-30.00',            // row 8: needs_review (forbidden by forbid-soft)
+		'2026-02-08,REVERSED VENDOR LLC,-40.00',          // row 9: needs_review (reversed history ignored, inactive rule ignored)
+	].join('\n')
+	const preview = await owner.call('import_bank_csv', { mode: 'preview', accountId: 'cash', csv: febCsv, mapping })
+	const byRow = new Map(preview.rows.map((r) => [r.rowNumber, r]))
+	assert.equal(byRow.get(2).suggestion.tier, 'match')
+	assert.equal(byRow.get(3).suggestion.tier, 'rule')
+	assert.equal(byRow.get(3).suggestion.rule, 'coding-rules/figma')
+	assert.equal(byRow.get(3).suggestion.scenarioRevision, 1)
+	assert.equal(byRow.get(3).suggestion.autoPost, true)
+	assert.equal(byRow.get(3).suggestion.contactId, figmaContact)
+	assert.equal(byRow.get(3).suggestion.memo, 'SaaS: FIGMA INC #8841')
+	assert.deepEqual(byRow.get(3).suggestion.lines, [{ accountId: 'software', amount: '1500', coding: { project: 'ops' } }])
+	assert.equal(byRow.get(4).suggestion.tier, 'rule')
+	assert.deepEqual(byRow.get(4).suggestion.lines, [
+		{ accountId: 'phone', amount: '501', coding: { project: 'shared' } },
+		{ accountId: 'personal', amount: '500' },
+	])
+	assert.equal(byRow.get(5).suggestion.tier, 'history_high')
+	assert.deepEqual(byRow.get(5).suggestion.lines, [{ accountId: 'materials', amount: '800' }])
+	assert.equal(byRow.get(6).suggestion.tier, 'history_medium')
+	assert.equal(byRow.get(7).suggestion.tier, 'needs_review')
+	assert.equal(byRow.get(7).suggestion.conflicts.length, 2)
+	assert.equal(byRow.get(8).suggestion.tier, 'needs_review')
+	assert.equal(byRow.get(8).suggestion.conflicts[0].rule, 'coding-rules/forbid-soft')
+	assert.equal(byRow.get(9).suggestion.tier, 'needs_review')
+	assert.equal(byRow.get(9).suggestion.evidence.rows, 0)
+
+	// Refusal when acceptSuggestion expects wrong tier or changed rule/lines -> includes current suggestion!
+	const refusedPost = await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv: febCsv, mapping,
+		rows: [{ rowNumber: 3, acceptSuggestion: { tier: 'rule', rule: 'coding-rules/wrong-rule' } }],
+	})
+	assert.equal(refusedPost.rows[0].status, 'needs_review')
+	assert.equal(refusedPost.rows[0].suggestion.rule, 'coding-rules/figma')
+
+	// Post 5 rows via acceptSuggestion in one call and verify D1 statement count <= 45!
+	const fiveRowCsv = [
+		'Date,Description,Amount',
+		'2026-02-02,FIGMA INC #8841,-15.00',
+		'2026-02-03,T-MOBILE WIRELESS,-10.01',
+		'2026-02-04,SQ *BLUE BOTTLE COFFEE #9,-8.00',
+		'2026-02-05,MIXED SUPPLIES INC,-12.00',
+		'2026-02-06,FIGMA INC #8842,-15.00',
+	].join('\n')
+	lastStatements = 0
+	const posted5 = await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv: fiveRowCsv, mapping,
+		rows: [
+			{ rowNumber: 2, acceptSuggestion: { tier: 'rule', rule: 'coding-rules/figma' } },
+			{ rowNumber: 3, acceptSuggestion: 'rule' },
+			{ rowNumber: 4, acceptSuggestion: 'history_high' },
+			{ rowNumber: 5, acceptSuggestion: 'history_medium' },
+			{ rowNumber: 6, acceptSuggestion: 'rule' },
+		],
+	})
+	const acceptStatements = lastStatements
+	assert.ok(posted5.rows.every((r) => r.status === 'posted'), JSON.stringify(posted5.rows))
+	t.diagnostic(`5-row acceptSuggestion import_bank_csv post used ${acceptStatements} D1 statements`)
+	assert.ok(acceptStatements <= 45, `5-row acceptSuggestion post used ${acceptStatements} D1 statements (expected <= 45)`)
+
+	// Verify provenance recorded on bank_import_rows and returned by get_journal_entry!
+	const figmaEntry = await owner.call('get_journal_entry', { entryId: posted5.rows[0].journalEntryId })
+	assert.equal(figmaEntry.memo, 'SaaS: FIGMA INC #8841')
+	assert.equal(figmaEntry.contactId, figmaContact)
+	assert.equal(figmaEntry.statementRows[0].ruleScenarioId, 'coding-rules')
+	assert.equal(figmaEntry.statementRows[0].ruleKey, 'figma')
+	assert.equal(figmaEntry.statementRows[0].ruleRevision, 1)
+	assert.equal(figmaEntry.statementRows[0].codingTier, 'rule')
+
+	const splitEntry = await owner.call('get_journal_entry', { entryId: posted5.rows[1].journalEntryId })
+	assert.equal(splitEntry.lines.length, 3)
+	assert.deepEqual(splitEntry.lines.map(({ accountId, amount }) => [accountId, amount]), [
+		['cash', '-1001'], ['phone', '501'], ['personal', '500'],
+	])
+	assert.equal(splitEntry.statementRows[0].ruleKey, 'phone-split')
+
+	const histEntry = await owner.call('get_journal_entry', { entryId: posted5.rows[2].journalEntryId })
+	assert.equal(histEntry.statementRows[0].ruleScenarioId, null)
+	assert.equal(histEntry.statementRows[0].codingTier, 'history_high')
+
+	// Split entry posted above (3 lines) must NOT teach history for future T-MOBILE rows!
+	// Temporarily deactivate phone-split and preview a March T-MOBILE row -> history has 0 rows!
+	await owner.call('upsert_accounting_scenario', {
+		id: 'coding-rules', expectedRevision: 1, title: 'Coding rules',
+		rule: 'Auto-code recurring vendors.', confirmedBy: 'Owner', confirmedOn: '2026-02-28',
+		checks: [{ key: 'phone-split', active: false, kind: 'statement_rule', accountId: 'cash', match: { descriptionIncludes: ['t-mobile'] }, allowedAccountIds: ['phone', 'personal'] }],
+	})
+	const marchPreview = await owner.call('import_bank_csv', {
+		mode: 'preview', accountId: 'cash',
+		csv: 'Date,Description,Amount\n2026-03-03,T-MOBILE WIRELESS,-10.01\n',
+		mapping,
+	})
+	assert.equal(marchPreview.rows[0].suggestion.tier, 'needs_review')
+	assert.equal(marchPreview.rows[0].suggestion.evidence.rows, 0)
+
+	// EXPLAIN QUERY PLAN check (without sqlite_stat1) for Part 1 history lookback.
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		const histPlan = db.prepare(`
+			EXPLAIN QUERY PLAN
+			SELECT row.id, row.description, row.journal_entry_id
+			FROM bank_import_rows AS row
+			WHERE row.account_id = ?1 AND row.bank_date >= ?2 AND row.bank_date < ?3
+		`).all('cash', '2025-02-01', '2026-02-01').map((r) => r.detail).join(' | ')
+		assert.match(histPlan, /bank_import_account_date/, `Part 1 history plan: ${histPlan}`)
+	} finally {
+		db.close()
+	}
+})

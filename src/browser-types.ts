@@ -201,6 +201,10 @@ export type EntryDetail = {
 		sourceKey: string
 		journalLineId: string
 		linkedBy: string
+		ruleScenarioId: string | null
+		ruleKey: string | null
+		ruleRevision: number | null
+		codingTier: string | null
 	}[]
 	/** The stored files of the entry, of its statement rows, and of their statement files. */
 	documents: RecordDocument[]

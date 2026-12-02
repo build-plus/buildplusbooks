@@ -4,6 +4,7 @@ import {
 	LedgerError,
 	balanceSheetSchema,
 	basisSchema,
+	controlAccounts,
 	currentBooks,
 	dayIn,
 	getBalanceSheet,
@@ -20,16 +21,20 @@ import {
 	statementMatchSchema,
 } from './statement-match'
 import {
+	type CheckItem,
 	evaluateReviewBatch,
 	isReviewCheck,
 	isReviewKind,
+	MAX_CHECK_ITEMS,
 	reviewCheckAccountIds,
 	reviewCheckFields,
 	type ReviewCheckOutcome,
 	type ReviewCheckTask,
 	type ReviewScenarioCheck,
+	type ScenarioPeriod,
 	subtractMonthsIso,
 } from './review-checks'
+export { type CheckItem, MAX_CHECK_ITEMS, type ScenarioPeriod }
 
 /**
  * Custom scenarios: the rulebook of the agent of one set of Books. A scenario
@@ -56,6 +61,87 @@ const commonCheckFields = {
 	active: z.boolean().optional(),
 	label,
 }
+const codingMapSchema = z.record(z.string().trim().min(1).max(64), z.string().trim().min(1).max(160))
+const splitLineSchema = z.union([
+	z.strictObject({ accountId, percent: z.number().gt(0).lt(100), coding: codingMapSchema.optional() }),
+	z.strictObject({ accountId, remainder: z.literal(true), coding: codingMapSchema.optional() }),
+])
+export const statementCodeSchema = z.strictObject({
+	offsetAccountId: accountId.optional(),
+	split: z.array(splitLineSchema).min(2).max(10).optional(),
+	contactId: z.string().trim().min(1).max(160).optional(),
+	coding: codingMapSchema.optional(),
+	memo: z.string().trim().min(1).max(200).optional(),
+	priority: z.number().int().min(0).max(1000).optional(),
+	autoPost: z.boolean().optional(),
+}).superRefine((code, ctx) => {
+	if ((code.offsetAccountId === undefined) === (code.split === undefined)) {
+		ctx.addIssue({ code: 'custom', path: ['offsetAccountId'], message: 'Give either offsetAccountId or split in code.' })
+	}
+	if (code.split) {
+		const remainders = code.split.filter((item) => 'remainder' in item)
+		if (remainders.length !== 1) {
+			ctx.addIssue({ code: 'custom', path: ['split'], message: 'A split needs exactly one remainder line.' })
+		}
+		const totalPercent = code.split.reduce((sum, item) => sum + ('percent' in item ? item.percent : 0), 0)
+		if (totalPercent >= 100) {
+			ctx.addIssue({ code: 'custom', path: ['split'], message: 'Split percentages must sum to less than 100.' })
+		}
+	}
+})
+export type StatementCode = z.infer<typeof statementCodeSchema>
+
+/** Counterpart account IDs referenced by a statement_rule `code` block. */
+export function statementCodeAccounts(code: StatementCode): string[] {
+	if (code.offsetAccountId) return [code.offsetAccountId]
+	return [...new Set((code.split ?? []).map((item) => item.accountId))]
+}
+
+const statementRuleBaseSchema = z.strictObject({
+	kind: z.literal('statement_rule'),
+	...commonCheckFields,
+	/** The Ledger account of the statement (or use accountIds for several accounts). */
+	accountId: accountId.optional(),
+	/** Several statement accounts covered by the same rule. */
+	accountIds: z.array(accountId).min(1).max(50).optional(),
+	match: statementMatchSchema,
+	/** The accounts that the other side of a matching row can have, after each reclass. Optional when `code` is set. */
+	allowedAccountIds: z.array(accountId).min(1).max(50).optional(),
+	/** Coding instructions so the bank import can suggest and post matching rows. */
+	code: statementCodeSchema.optional(),
+	/** The check fails with fewer matching rows, so a rule that matches nothing does not pass in silence. */
+	minRows: z.number().int().min(0).max(1_000_000).optional(),
+}).superRefine((check, ctx) => {
+	if ((check.accountId === undefined) === (check.accountIds === undefined)) {
+		ctx.addIssue({ code: 'custom', path: ['accountId'], message: 'Give either accountId or accountIds for a statement_rule.' })
+	}
+	if (check.code) {
+		if (!check.key) {
+			ctx.addIssue({ code: 'custom', path: ['key'], message: 'A statement_rule with code requires a key.' })
+		}
+		const stmtAccounts = new Set(check.accountIds ?? (check.accountId ? [check.accountId] : []))
+		const codeAccounts = statementCodeAccounts(check.code)
+		for (const acct of codeAccounts) {
+			if (stmtAccounts.has(acct)) {
+				ctx.addIssue({
+					code: 'custom',
+					path: ['code'],
+					message: `Coding rule counterpart ${acct} cannot be the statement account itself.`,
+				})
+			}
+			if (check.allowedAccountIds && !check.allowedAccountIds.includes(acct)) {
+				ctx.addIssue({
+					code: 'custom',
+					path: ['allowedAccountIds'],
+					message: `Account ${acct} in code must be in allowedAccountIds.`,
+				})
+			}
+		}
+	} else if (!check.allowedAccountIds?.length) {
+		ctx.addIssue({ code: 'custom', path: ['allowedAccountIds'], message: 'Give allowedAccountIds or code for a statement_rule.' })
+	}
+})
+
 const requiredKeyCheckFields = {
 	key: checkKey,
 	severity: checkSeveritySchema.optional(),
@@ -90,20 +176,7 @@ const scenarioCheck = z.discriminatedUnion('kind', [
 	// The signed balance of one account from the first entry through a date.
 	z.strictObject({ kind: z.literal('account_balance'), ...commonCheckFields, accountId, asOf: date, expected: amount }),
 	// Each statement row of one or more accounts that matches goes to one of the allowed accounts.
-	z.strictObject({
-		kind: z.literal('statement_rule'),
-		...commonCheckFields,
-		/** The Ledger account of the statement (or use accountIds for several accounts). */
-		accountId: accountId.optional(),
-		/** Several statement accounts covered by the same rule. */
-		accountIds: z.array(accountId).min(1).max(50).optional(),
-		match: statementMatchSchema,
-		/** The accounts that the other side of a matching row can have, after each reclass. */
-		allowedAccountIds: z.array(accountId).min(1).max(50),
-		/** The check fails with fewer matching rows, so a rule that matches nothing does not pass in silence. */
-		minRows: z.number().int().min(0).max(1_000_000).optional(),
-	}).refine(({ accountId: one, accountIds: many }) => (one === undefined) !== (many === undefined),
-		'Give either accountId or accountIds for a statement_rule.'),
+	statementRuleBaseSchema,
 	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.large_entries }),
 	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.new_counterpart }),
 	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.unusual_balance }),
@@ -116,6 +189,10 @@ export type StatementRule = Extract<ScenarioCheck, { kind: 'statement_rule' }>
 /** Statement account IDs covered by a statement_rule check. */
 export const statementRuleAccounts = (check: StatementRule): string[] =>
 	check.accountIds ?? (check.accountId ? [check.accountId] : [])
+
+/** Effective allowed counterpart accounts for a statement_rule (defaults to the accounts of `code`). */
+export const statementRuleAllowedAccounts = (check: StatementRule): string[] =>
+	check.allowedAccountIds ?? (check.code ? statementCodeAccounts(check.code) : [])
 
 /** Effective severity of a check. Defaults to blocking so upgrades change no close. */
 export const checkSeverity = (check: { severity?: CheckSeverity }): CheckSeverity => check.severity ?? 'blocking'
@@ -167,6 +244,10 @@ export const runAccountingScenariosSchema = z.strictObject({ id: scenarioId.opti
 export const listAccountingScenariosSchema = z.strictObject({
 	after: scenarioId.optional(),
 	limit: z.number().int().min(1).max(50).default(20),
+	/** Filter for active coding rules of one statement account, returned flattened in priority order. */
+	accountId: accountId.optional(),
+	/** Return active coding rules flattened in priority order across all accounts (or filtered by accountId). */
+	codingOnly: z.boolean().optional(),
 })
 
 type StoredScenario = {
@@ -216,7 +297,13 @@ export async function readScenario(db: D1Database, id: string) {
 async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 	const ids = [...new Set(assertions.flatMap((check) => {
 		if (check.kind === 'account_activity' || check.kind === 'account_balance') return [check.accountId]
-		if (check.kind === 'statement_rule') return [...statementRuleAccounts(check), ...check.allowedAccountIds]
+		if (check.kind === 'statement_rule') {
+			return [
+				...statementRuleAccounts(check),
+				...statementRuleAllowedAccounts(check),
+				...(check.code ? statementCodeAccounts(check.code) : []),
+			]
+		}
 		if (isReviewCheck(check)) return reviewCheckAccountIds(check)
 		return []
 	}))]
@@ -230,9 +317,61 @@ async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 	}
 }
 
+/** Validates coding rules against control accounts, contacts, and coding dimensions/values. */
+async function validateScenarioCode(db: D1Database, assertions: ScenarioCheck[]) {
+	const codingRules = assertions.filter((check): check is StatementRule & { code: StatementCode } =>
+		check.kind === 'statement_rule' && check.code !== undefined)
+	if (!codingRules.length) return
+
+	const books = await currentBooks(db)
+	const controls = new Set(controlAccounts(books))
+	for (const check of codingRules) {
+		const badControls = statementCodeAccounts(check.code).filter((id) => controls.has(id))
+		if (badControls.length) {
+			throw new LedgerError(
+				`Coding rule ${check.key ?? ''} cannot use control account ${badControls.join(', ')} as a counterpart. Settle Invoices and Bills by matching or selecting them.`,
+			)
+		}
+	}
+
+	const contactIds = [...new Set(codingRules.flatMap((check) => check.code.contactId ? [check.code.contactId] : []))]
+	if (contactIds.length) {
+		const { results } = await db.prepare('SELECT id FROM contacts WHERE id IN (SELECT value FROM json_each(?))')
+			.bind(JSON.stringify(contactIds)).all<{ id: string }>()
+		const knownContacts = new Set(results.map(({ id }) => id))
+		const missingContacts = contactIds.filter((id) => !knownContacts.has(id))
+		if (missingContacts.length) {
+			throw new LedgerError(`Coding rule references unknown Contact ${missingContacts.join(', ')}.`, 404)
+		}
+	}
+
+	const pairs: { dimensionId: string; value: string }[] = []
+	for (const check of codingRules) {
+		for (const [dimensionId, value] of Object.entries(check.code.coding ?? {})) pairs.push({ dimensionId, value })
+		for (const part of check.code.split ?? []) {
+			for (const [dimensionId, value] of Object.entries(part.coding ?? {})) pairs.push({ dimensionId, value })
+		}
+	}
+	if (pairs.length) {
+		const uniqueDims = [...new Set(pairs.map((p) => p.dimensionId))]
+		const { results } = await db.prepare(`
+			SELECT dimension_id AS dimensionId, value FROM dimension_values
+			WHERE dimension_id IN (SELECT value FROM json_each(?))
+		`).bind(JSON.stringify(uniqueDims)).all<{ dimensionId: string; value: string }>()
+		const knownPairs = new Set(results.map((r) => JSON.stringify([r.dimensionId, r.value])))
+		const invalid = pairs.filter((p) => !knownPairs.has(JSON.stringify([p.dimensionId, p.value])))
+		if (invalid.length) {
+			throw new LedgerError(
+				`Coding rule uses unknown dimension or value: ${invalid.map((p) => `${p.dimensionId}=${p.value}`).join(', ')}. Configure dimensions with configure_books first.`,
+			)
+		}
+	}
+}
+
 export async function upsertAccountingScenario(db: D1Database, input: z.infer<typeof upsertAccountingScenarioSchema>) {
 	const { id, title, expectedRevision, dryRun } = input
 	await checkAccounts(db, input.checks)
+	await validateScenarioCode(db, input.checks)
 	if (dryRun) {
 		return dryRunScenario(db, input)
 	}
@@ -273,8 +412,38 @@ export async function upsertAccountingScenario(db: D1Database, input: z.infer<ty
 }
 
 export async function listAccountingScenarios(
-	db: D1Database, { after, limit }: z.infer<typeof listAccountingScenariosSchema>,
+	db: D1Database, { after, limit, accountId: filterAccountId, codingOnly }: z.infer<typeof listAccountingScenariosSchema>,
 ) {
+	if (filterAccountId || codingOnly) {
+		const { results } = await db.prepare(`
+			SELECT id, title, revision, checks FROM accounting_scenarios
+			WHERE instr(checks, '"statement_rule"') > 0 ORDER BY id
+		`).all<Pick<StoredScenario, 'id' | 'title' | 'revision' | 'checks'>>()
+		const codingRules = results.flatMap(({ id, title, revision, checks: data }) =>
+			checks.parse(JSON.parse(data)).flatMap((check, index) => {
+				if (check.kind !== 'statement_rule' || !checkIsActive(check) || !check.code) return []
+				const accts = statementRuleAccounts(check)
+				if (filterAccountId && !accts.includes(filterAccountId)) return []
+				const key = effectiveCheckKey(check, index)
+				return [{
+					rule: `${id}/${key}`,
+					scenarioId: id,
+					title,
+					revision,
+					key,
+					severity: checkSeverity(check),
+					...(check.label ? { label: check.label } : {}),
+					accountIds: accts,
+					match: check.match,
+					allowedAccountIds: statementRuleAllowedAccounts(check),
+					code: check.code,
+					priority: check.code.priority ?? 100,
+				}]
+			}),
+		).sort((a, b) => a.priority - b.priority
+			|| (a.scenarioId < b.scenarioId ? -1 : a.scenarioId > b.scenarioId ? 1 : a.key < b.key ? -1 : Number(a.key > b.key)))
+		return { codingRules }
+	}
 	const { results } = await db.prepare(`
 		SELECT id, title, tags, revision, updated_at AS updatedAt
 		FROM accounting_scenarios WHERE id > ? ORDER BY id LIMIT ?
@@ -306,38 +475,6 @@ export type RuleViolation = {
 type RawRuleViolation = RuleViolation & { sourceKey: string }
 /** The most rows that `actual.violatingRows` lists. `violations` counts each one. */
 const violationLimit = 50
-/** The most items that a failing check emits. */
-export const MAX_CHECK_ITEMS = 500
-
-/** An item reported by a failing check, with a stable key and a fingerprint of its amounts. */
-export type CheckItem = {
-	key: string
-	fingerprint: string
-	scenarioId?: string
-	scenarioRevision?: number
-	checkKey?: string
-	detail?: string
-	accountId?: string
-	entryId?: string
-	contactId?: string
-	documentId?: string
-	sequence?: number
-	sourceKey?: string
-	bankDate?: string
-	description?: string
-	amount?: string
-	current?: string
-	prior?: string
-	change?: string
-	percent?: number | null
-	currentPeriod?: { from: string; to: string }
-	priorPeriod?: { from: string; to: string }
-	counterparts?: { accountId: string; amount: string }[]
-	lines?: { entryId: string; sequence: number; postingDate: string; amount: string; memo: string | null }[]
-}
-
-/** Period window for period-relative scenario checks (review kinds and flux). */
-export type ScenarioPeriod = { periodStart: string | null; periodEnd: string }
 
 function nextDayIso(day: string) {
 	const next = new Date(day + 'T00:00:00.000Z')
@@ -398,7 +535,7 @@ export function ruleCovers({ match }: StatementRule, row: MatchableRow) {
  */
 async function readStatementRule(db: D1Database, check: StatementRule, window?: { from: string; to: string }) {
 	const accountsJson = JSON.stringify(statementRuleAccounts(check))
-	const allowedJson = JSON.stringify(check.allowedAccountIds)
+	const allowedJson = JSON.stringify(statementRuleAllowedAccounts(check))
 	const compiled = compileStatementMatchSql(check.match, 'row', 3)
 	const windowClause = window
 		? ` AND row.bank_date >= '${window.from}' AND row.bank_date <= '${window.to}'`
@@ -724,11 +861,53 @@ async function dryRunScenario(db: D1Database, input: z.infer<typeof upsertAccoun
 		openResults = openRes
 	}
 
+	const { results: otherScenarios } = changedChecks.some(({ check }) => check.kind === 'statement_rule' && check.code)
+		? await db.prepare(`
+			SELECT id, checks FROM accounting_scenarios
+			WHERE id != ?1 AND instr(checks, '"statement_rule"') > 0 ORDER BY id
+		`).bind(input.id).all<Pick<StoredScenario, 'id' | 'checks'>>()
+		: { results: [] as Pick<StoredScenario, 'id' | 'checks'>[] }
+	const allCodingRules = [
+		...otherScenarios.flatMap(({ id, checks: data }) =>
+			checks.parse(JSON.parse(data)).flatMap((check, idx) =>
+				check.kind === 'statement_rule' && checkIsActive(check) && check.code
+					? [{ rule: `${id}/${effectiveCheckKey(check, idx)}`, accounts: new Set(statementRuleAccounts(check)), check }]
+					: [])),
+		...input.checks.flatMap((check, idx) =>
+			check.kind === 'statement_rule' && checkIsActive(check) && check.code
+				? [{ rule: `${input.id}/${effectiveCheckKey(check, idx)}`, accounts: new Set(statementRuleAccounts(check)), check }]
+				: []),
+	]
+
 	const previews = []
 	for (const { check, index, key } of changedChecks) {
 		const severity = checkSeverity(check)
 		if (check.kind === 'statement_rule') {
 			const result = await readStatementRule(db, check, statementWindow)
+			let codingPreview: { wouldCode: number; overlappingCodingRules: { rule: string; priority: number; matchedRows: number }[] } | undefined
+			if (check.code) {
+				const selfRule = `${input.id}/${key}`
+				const checkAccountsList = statementRuleAccounts(check)
+				const { results: sampleRows } = await db.prepare(`
+					SELECT row.account_id AS accountId, row.bank_date AS bankDate, row.description, row.amount
+					FROM bank_import_rows AS row
+					WHERE row.account_id IN (SELECT value FROM json_each(?1))
+						AND row.bank_date >= ?2 AND row.bank_date <= ?3
+						AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
+						AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS dup WHERE dup.source_key = row.source_key)
+						AND NOT EXISTS (SELECT 1 FROM journal_entries AS rev WHERE rev.reverses_entry_id = row.journal_entry_id AND rev.posted = 1)
+				`).bind(JSON.stringify(checkAccountsList), statementWindow.from, statementWindow.to)
+					.all<{ accountId: string; bankDate: string; description: string; amount: string }>()
+				const matchedSample = sampleRows.filter((r) => matchStatementRow(check.match, { ...r, source: 'csv' }))
+				const overlappingCodingRules = allCodingRules
+					.filter((other) => other.rule !== selfRule)
+					.flatMap((other) => {
+						const overlapCount = matchedSample.filter((r) =>
+							other.accounts.has(r.accountId) && matchStatementRow(other.check.match, { ...r, source: 'csv' })).length
+						return overlapCount > 0 ? [{ rule: other.rule, priority: other.check.code!.priority ?? 100, matchedRows: overlapCount }] : []
+					})
+				codingPreview = { wouldCode: result.rows, overlappingCodingRules }
+			}
 			previews.push({
 				checkKey: key,
 				kind: check.kind,
@@ -738,6 +917,7 @@ async function dryRunScenario(db: D1Database, input: z.infer<typeof upsertAccoun
 				destinations: result.destinations,
 				violations: result.violations,
 				violatingRows: result.violatingRows,
+				...(codingPreview ?? {}),
 			})
 		} else if (isReviewKind(check.kind)) {
 			const taskId = `${input.id}:${index}`
@@ -883,7 +1063,11 @@ export async function statementRules(db: D1Database, account: string) {
 	`).all<Pick<StoredScenario, 'id' | 'title' | 'revision' | 'checks'>>()
 	return results.flatMap(({ id, title, revision, checks: data }) => checks.parse(JSON.parse(data))
 		.flatMap((check, index) => check.kind === 'statement_rule' && checkIsActive(check) && statementRuleAccounts(check).includes(account)
-			? [{ scenarioId: id, title, revision, checkKey: effectiveCheckKey(check, index), check }] : []))
+			? [{
+				scenarioId: id, title, revision, checkKey: effectiveCheckKey(check, index), check,
+				allowedAccountIds: statementRuleAllowedAccounts(check),
+			}]
+			: []))
 }
 
 /** The parts of a definition that a revision can change, in the order that the page names them. */
