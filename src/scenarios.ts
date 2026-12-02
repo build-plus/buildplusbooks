@@ -13,6 +13,12 @@ import {
 	getProfitAndLoss,
 	profitAndLossSchema,
 } from './core'
+import {
+	compileStatementMatchSql,
+	type MatchableRow,
+	matchStatementRow,
+	statementMatchSchema,
+} from './statement-match'
 
 /**
  * Custom scenarios: the rulebook of the agent of one set of Books. A scenario
@@ -66,27 +72,28 @@ const scenarioCheck = z.discriminatedUnion('kind', [
 	}).refine(({ from, to }) => from <= to, 'Use an end date on or after the start date.'),
 	// The signed balance of one account from the first entry through a date.
 	z.strictObject({ kind: z.literal('account_balance'), ...commonCheckFields, accountId, asOf: date, expected: amount }),
-	// Each statement row of an account that matches goes to one of the allowed accounts.
+	// Each statement row of one or more accounts that matches goes to one of the allowed accounts.
 	z.strictObject({
 		kind: z.literal('statement_rule'),
 		...commonCheckFields,
-		/** The Ledger account of the statement. */
-		accountId,
-		match: z.strictObject({
-			/** A row matches when its description has one of these, in any case. */
-			descriptionIncludes: z.array(z.string().trim().min(1).max(200)).min(1).max(20),
-			/** The bank dates of the rows, inclusive. */
-			from: date.optional(),
-			to: date.optional(),
-		}).refine(({ from, to }) => !from || !to || from <= to, 'Use an end date on or after the start date.'),
+		/** The Ledger account of the statement (or use accountIds for several accounts). */
+		accountId: accountId.optional(),
+		/** Several statement accounts covered by the same rule. */
+		accountIds: z.array(accountId).min(1).max(50).optional(),
+		match: statementMatchSchema,
 		/** The accounts that the other side of a matching row can have, after each reclass. */
 		allowedAccountIds: z.array(accountId).min(1).max(50),
 		/** The check fails with fewer matching rows, so a rule that matches nothing does not pass in silence. */
 		minRows: z.number().int().min(0).max(1_000_000).optional(),
-	}),
+	}).refine(({ accountId: one, accountIds: many }) => (one === undefined) !== (many === undefined),
+		'Give either accountId or accountIds for a statement_rule.'),
 ])
 export type ScenarioCheck = z.infer<typeof scenarioCheck>
 export type StatementRule = Extract<ScenarioCheck, { kind: 'statement_rule' }>
+
+/** Statement account IDs covered by a statement_rule check. */
+export const statementRuleAccounts = (check: StatementRule): string[] =>
+	check.accountIds ?? (check.accountId ? [check.accountId] : [])
 
 /** Effective severity of a check. Defaults to blocking so upgrades change no close. */
 export const checkSeverity = (check: { severity?: CheckSeverity }): CheckSeverity => check.severity ?? 'blocking'
@@ -185,7 +192,7 @@ export async function readScenario(db: D1Database, id: string) {
 async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 	const ids = [...new Set(assertions.flatMap((check) => {
 		if (check.kind === 'account_activity' || check.kind === 'account_balance') return [check.accountId]
-		return check.kind === 'statement_rule' ? [check.accountId, ...check.allowedAccountIds] : []
+		return check.kind === 'statement_rule' ? [...statementRuleAccounts(check), ...check.allowedAccountIds] : []
 	}))]
 	if (!ids.length) return
 	const { results } = await db.prepare('SELECT id FROM accounts WHERE id IN (SELECT value FROM json_each(?))')
@@ -338,14 +345,9 @@ export async function resolveScenarioPeriod(db: D1Database, periodEnd?: string):
 	return { periodStart, periodEnd: monthEndOf(nextDayIso(closedThrough)) }
 }
 
-/** A lower-case copy with the rule of SQLite, which changes only A to Z, so the importer and the check agree. */
-const lower = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
-
-/** Whether a statement row with this bank date and description is a row of the rule. */
-export function ruleCovers({ match }: StatementRule, row: { bankDate: string; description: string }) {
-	if ((match.from && row.bankDate < match.from) || (match.to && row.bankDate > match.to)) return false
-	const description = lower(row.description)
-	return match.descriptionIncludes.some((part) => description.includes(lower(part)))
+/** Whether a statement row matches a statement_rule check. */
+export function ruleCovers({ match }: StatementRule, row: MatchableRow) {
+	return matchStatementRow(match, row)
 }
 
 /**
@@ -366,16 +368,47 @@ export function ruleCovers({ match }: StatementRule, row: { bankDate: string; de
  * amount must be in the allowed list.
  */
 async function readStatementRule(db: D1Database, check: StatementRule) {
-	const row = await db.prepare(`
-		WITH RECURSIVE matched AS (
-			SELECT row.id, row.source_key, row.bank_date, row.description, row.amount, row.journal_entry_id, row.journal_line_id
+	const accountsJson = JSON.stringify(statementRuleAccounts(check))
+	const allowedJson = JSON.stringify(check.allowedAccountIds)
+	const compiled = compileStatementMatchSql(check.match, 'row', 3)
+
+	let matchedFilterSql: string
+	let bindParams: unknown[]
+	if (compiled.needsPayeeRefinement) {
+		const prefilter = compileStatementMatchSql(check.match, 'row', 2)
+		const { results: candidates } = await db.prepare(`
+			SELECT row.id, row.bank_date AS bankDate, row.description, row.amount
 			FROM bank_import_rows AS row
-			WHERE row.account_id = ?1 AND (?2 IS NULL OR row.bank_date >= ?2) AND (?3 IS NULL OR row.bank_date <= ?3)
-				AND EXISTS (SELECT 1 FROM json_each(?4) AS part WHERE instr(lower(row.description), lower(part.value)) > 0)
+			WHERE row.account_id IN (SELECT value FROM json_each(?1))
+				AND (${prefilter.sql})
 				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
 					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)
+		`).bind(accountsJson, ...prefilter.params).all<{ id: number; bankDate: string; description: string; amount: string }>()
+		const matchedIds = candidates
+			.filter((candidate) => matchStatementRow(check.match, { ...candidate, source: 'csv' }))
+			.map(({ id }) => id)
+		if (!matchedIds.length) {
+			return { rows: 0, violations: 0, rawViolations: [] as RawRuleViolation[], violatingRows: [] as RuleViolation[] }
+		}
+		matchedFilterSql = 'row.id IN (SELECT value FROM json_each(?3))'
+		bindParams = [accountsJson, allowedJson, JSON.stringify(matchedIds)]
+	} else {
+		matchedFilterSql = `row.account_id IN (SELECT value FROM json_each(?1))
+				AND (${compiled.sql})
+				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
+				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
+					WHERE reversal.reverses_entry_id = row.journal_entry_id AND reversal.posted = 1)`
+		bindParams = [accountsJson, allowedJson, ...compiled.params]
+	}
+
+	const row = await db.prepare(`
+		WITH RECURSIVE matched AS (
+			SELECT row.id, row.source_key, row.account_id, row.bank_date, row.description, row.amount, row.journal_entry_id, row.journal_line_id
+			FROM bank_import_rows AS row
+			WHERE ${matchedFilterSql}
 		),
 		-- The entry that a row corrects when the row links a line of a reclass: the line names it, and so on back
 		-- through each entry that is a reclass as a whole. A row of an entry that corrects nothing starts at that entry.
@@ -421,8 +454,10 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 		-- An entry that counts as a whole leaves out a line that moves the amount of an entry outside the chain.
 		counted AS (
 			SELECT DISTINCT chain.row_id, line.id, line.account_id, line.amount
-			FROM chain JOIN journal_lines AS line ON line.entry_id = chain.entry_id
-			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = ?1)
+			FROM chain
+			JOIN matched AS src ON src.id = chain.row_id
+			JOIN journal_lines AS line ON line.entry_id = chain.entry_id
+			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = src.account_id)
 				AND CASE WHEN chain.named IS NULL
 					THEN line.source_type IS NOT 'reclass'
 						OR line.source_id IN (SELECT entry_id FROM chain AS member WHERE member.row_id = chain.row_id)
@@ -432,7 +467,7 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 			SELECT row_id, account_id, SUM(amount) AS amount FROM counted
 			GROUP BY row_id, account_id HAVING SUM(amount) != 0
 		),
-		broken AS (SELECT DISTINCT row_id FROM net WHERE account_id NOT IN (SELECT value FROM json_each(?5)))
+		broken AS (SELECT DISTINCT row_id FROM net WHERE account_id NOT IN (SELECT value FROM json_each(?2)))
 		SELECT (SELECT COUNT(*) FROM matched) AS rows, (SELECT COUNT(*) FROM broken) AS violations,
 			(SELECT json_group_array(json(item)) FROM (
 				SELECT json_object('sourceKey', matched.source_key, 'bankDate', matched.bank_date,
@@ -443,10 +478,7 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 						FROM (SELECT account_id, amount FROM net WHERE net.row_id = matched.id ORDER BY account_id))) AS item
 				FROM matched WHERE matched.id IN (SELECT row_id FROM broken) ORDER BY matched.bank_date, matched.id LIMIT ${MAX_CHECK_ITEMS}
 			)) AS violatingRows
-	`).bind(
-		check.accountId, check.match.from ?? null, check.match.to ?? null,
-		JSON.stringify(check.match.descriptionIncludes), JSON.stringify(check.allowedAccountIds),
-	).first<{ rows: number; violations: number; violatingRows: string }>()
+	`).bind(...bindParams).first<{ rows: number; violations: number; violatingRows: string }>()
 	if (!row) throw new Error('The statement rule query returned no data.')
 	const raw = JSON.parse(row.violatingRows) as RawRuleViolation[]
 	return {
@@ -659,7 +691,7 @@ export async function statementRules(db: D1Database, account: string) {
 		SELECT id, title, revision, checks FROM accounting_scenarios WHERE instr(checks, '"statement_rule"') > 0 ORDER BY id
 	`).all<Pick<StoredScenario, 'id' | 'title' | 'revision' | 'checks'>>()
 	return results.flatMap(({ id, title, revision, checks: data }) => checks.parse(JSON.parse(data))
-		.flatMap((check, index) => check.kind === 'statement_rule' && checkIsActive(check) && check.accountId === account
+		.flatMap((check, index) => check.kind === 'statement_rule' && checkIsActive(check) && statementRuleAccounts(check).includes(account)
 			? [{ scenarioId: id, title, revision, checkKey: effectiveCheckKey(check, index), check }] : []))
 }
 

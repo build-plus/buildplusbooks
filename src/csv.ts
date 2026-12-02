@@ -400,7 +400,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 	// The statement rules of the custom scenarios that cover each row: the accounts that the owner confirmed for it.
 	const rules = await statementRules(db, input.accountId)
 	const rulesOf = (row: ValidRow): RowRule[] => rules
-		.filter(({ check }) => ruleCovers(check, { bankDate: row.postingDate, description: row.description }))
+		.filter(({ check }) => ruleCovers(check, { bankDate: row.postingDate, description: row.description, amount: row.amount, source: 'csv' }))
 		.map(({ scenarioId, title, check }) => ({ scenarioId, title, allowedAccountIds: check.allowedAccountIds }))
 	if (input.mode === 'preview') return { currency: books.currency, fingerprint, rows: preview.map((row) => {
 		if ('error' in row) return row

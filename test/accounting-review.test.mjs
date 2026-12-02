@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { agentToken, connect, databaseFile, startWorker } from './worker.mjs'
 import { statementRowsBetween } from '../scripts/statement-file.mjs'
+import { compileStatementMatchSql, matchStatementRow, payeeKey, statementMatchSchema } from '../src/statement-match.ts'
 
 // The accounting rules of the decisions in docs/decisions: the allowance for
 // credit losses, contract liabilities, the statements, and the guards of the
@@ -1445,4 +1446,145 @@ test('Rulebook check keys, severities, inactive checks, legacy close records, an
 	const legacy = afterLegacy.closes.find(({ id }) => id === 'legacy-close')
 	assert.equal(legacy.checks.find(({ check }) => check === 'journal_balances').severity, 'blocking')
 	assert.equal(legacy.checks.find(({ check }) => check === 'documents_verified').severity, 'info')
+})
+
+test('Shared statement match: payeeKey fixtures and predicate-vs-SQL parity', async () => {
+	// Payee key fixtures: clean-up + first three words.
+	const payeeCases = [
+		['FIGMA INC #4821 SAN FRANCISCO CA', 'figma inc san'],
+		['FIGMA*2K4L89M0 SUBSCRIPTION', 'figma subscription'],
+		['SQ *BLUE BOTTLE COFFEE #412 SF CA', 'sq blue bottle'],
+		['SQ *TARTINE BAKERY SF', 'sq tartine bakery'],
+		['PAYPAL *GITHUB INC 4029357733', 'paypal github inc'],
+		['1PASSWORD.COM 2026-01-15', '1password com'],
+		['  INTEREST   PAYMENT  ', 'interest payment'],
+		['12345 67890', '12345 67890'],
+	]
+	for (const [description, expected] of payeeCases) {
+		assert.equal(payeeKey(description), expected, `payeeKey(${JSON.stringify(description)})`)
+	}
+
+	// Empty match and non-narrowing direction: 'any' alone are refused.
+	assert.throws(() => statementMatchSchema.parse({}))
+	assert.throws(() => statementMatchSchema.parse({ direction: 'any' }))
+	assert.throws(() => statementMatchSchema.parse({ any: [{ direction: 'any' }] }))
+
+	// Fixture table in in-memory SQLite to verify predicate and SQL match the exact same rows.
+	const db = new DatabaseSync(':memory:')
+	db.exec(`
+		CREATE TABLE bank_import_rows (
+			id INTEGER PRIMARY KEY,
+			bank_date TEXT NOT NULL,
+			description TEXT NOT NULL,
+			amount TEXT NOT NULL
+		) STRICT;
+	`)
+	const fixtures = [
+		{ id: 1, bankDate: '2026-01-31', description: 'INTEREST PAYMENT', amount: '245' },
+		{ id: 2, bankDate: '2026-02-28', description: 'INTEREST PAYMENT', amount: '310' },
+		{ id: 3, bankDate: '2024-02-28', description: 'INTEREST PAYMENT', amount: '200' },
+		{ id: 4, bankDate: '2024-02-29', description: 'INTEREST PAYMENT', amount: '215' },
+		{ id: 5, bankDate: '2026-04-30', description: 'Monthly Rent ACH', amount: '-250000' },
+		{ id: 6, bankDate: '2026-01-10', description: 'FIGMA INC #4821', amount: '-1500' },
+		{ id: 7, bankDate: '2026-01-12', description: 'FIGMA REFUND #9912', amount: '1500' },
+		{ id: 8, bankDate: '2026-01-15', description: 'SQ *BLUE BOTTLE COFFEE #412', amount: '-650' },
+		{ id: 9, bankDate: '2026-01-16', description: 'SQ *TARTINE BAKERY SF', amount: '-1450' },
+		{ id: 10, bankDate: '2026-02-05', description: 'Client Wire Acme', amount: '500000' },
+		{ id: 11, bankDate: '2026-03-01', description: 'FIGMA INC #7777', amount: '-1500' },
+	]
+	const ins = db.prepare('INSERT INTO bank_import_rows (id, bank_date, description, amount) VALUES (?, ?, ?, ?)')
+	for (const row of fixtures) ins.run(row.id, row.bankDate, row.description, row.amount)
+
+	const matchSpecs = [
+		{ name: 'includes + excludes', match: { descriptionIncludes: ['figma'], descriptionExcludes: ['refund'] }, expect: [6, 11] },
+		{ name: 'direction in + amount max', match: { direction: 'in', amount: { max: '500' } }, expect: [1, 2, 3, 4] },
+		{ name: 'direction out + amount equals', match: { direction: 'out', amount: { equals: '1500' } }, expect: [6, 11] },
+		{ name: 'amount min + max', match: { amount: { min: '600', max: '2000' } }, expect: [6, 7, 8, 9, 11] },
+		{ name: 'dayOfMonth 31 handles short months and leap year', match: { dayOfMonth: { from: 31, to: 31 } }, expect: [1, 2, 4, 5] },
+		{ name: 'dayOfMonth range', match: { dayOfMonth: { from: 10, to: 15 } }, expect: [6, 7, 8] },
+		{ name: 'payeeKeys exact vs prefix', match: { payeeKeys: ['sq blue bottle', 'figma inc'] }, expect: [6, 8, 11] },
+		{ name: 'from/to date bounds', match: { descriptionIncludes: ['figma'], from: '2026-01-01', to: '2026-01-31' }, expect: [6, 7] },
+		{ name: 'sources csv matches', match: { sources: ['csv'], direction: 'in', amount: { min: '100000' } }, expect: [10] },
+		{ name: 'sources other plugin matches none', match: { sources: ['plugin:mercury'], direction: 'in' }, expect: [] },
+		{
+			name: 'top-level AND any groups',
+			match: {
+				direction: 'out',
+				any: [
+					{ payeeKeys: ['sq blue bottle'] },
+					{ descriptionIncludes: ['rent'], amount: { min: '100000' } },
+				],
+			},
+			expect: [5, 8],
+		},
+	]
+
+	for (const { name, match, expect } of matchSpecs) {
+		const parsed = statementMatchSchema.parse(match)
+		const jsIds = fixtures.filter((row) => matchStatementRow(parsed, { ...row, source: 'csv' })).map((row) => row.id)
+		const compiled = compileStatementMatchSql(parsed, 'row', 1)
+		const sqlRows = db.prepare(`SELECT row.id, row.bank_date AS bankDate, row.description, row.amount FROM bank_import_rows AS row WHERE ${compiled.sql} ORDER BY row.id`)
+			.all(...compiled.params)
+		const refinedSqlIds = (compiled.needsPayeeRefinement
+			? sqlRows.filter((row) => matchStatementRow(parsed, { ...row, source: 'csv' }))
+			: sqlRows
+		).map((row) => row.id)
+		assert.deepEqual(jsIds, expect, `${name} (JS)`)
+		assert.deepEqual(refinedSqlIds, expect, `${name} (SQL${compiled.needsPayeeRefinement ? '+refine' : ''})`)
+	}
+	db.close()
+})
+
+test('statement_rule supports accountIds, descriptionExcludes, payeeKeys, direction, amount, and dayOfMonth end-to-end', async (t) => {
+	const { owner } = await books(t)
+	await owner.call('configure_books', {
+		accounts: [account('card', 'Business Card', 'liability', 'credit')],
+	})
+	const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	const cashCsv = [
+		'Date,Description,Amount',
+		'2026-01-31,Interest Credit,2.50',
+		'2026-01-15,FIGMA INC #100,-15.00',
+		'2026-01-20,FIGMA REFUND #100,15.00',
+	].join('\n')
+	const cardCsv = [
+		'Date,Description,Amount',
+		'2026-01-18,FIGMA INC #200,-15.00',
+	].join('\n')
+	await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'cash', csv: cashCsv, mapping,
+		rows: [
+			{ rowNumber: 2, offsetAccountId: 'interest-income' },
+			{ rowNumber: 3, offsetAccountId: 'materials' },
+			{ rowNumber: 4, offsetAccountId: 'materials' },
+		],
+	})
+	await owner.call('import_bank_csv', {
+		mode: 'post', accountId: 'card', csv: cardCsv, mapping,
+		rows: [{ rowNumber: 2, offsetAccountId: 'rent' }],
+	})
+	await owner.call('upsert_accounting_scenario', {
+		id: 'rich-rules', expectedRevision: 0, title: 'Richer statement rules',
+		rule: 'Small month-end deposits are interest; Figma charges across cash and card go to materials.',
+		confirmedBy: 'Owner', confirmedOn: '2026-01-31',
+		checks: [
+			{
+				key: 'small-interest', kind: 'statement_rule', accountId: 'cash',
+				match: { direction: 'in', amount: { max: '500' }, dayOfMonth: { from: 31, to: 31 } },
+				allowedAccountIds: ['interest-income'], minRows: 1,
+			},
+			{
+				key: 'figma-multi-account', kind: 'statement_rule', accountIds: ['cash', 'card'],
+				match: { payeeKeys: ['figma inc'], descriptionExcludes: ['refund'], direction: 'out' },
+				allowedAccountIds: ['materials'], minRows: 2,
+			},
+		],
+	})
+	const run = await owner.call('run_accounting_scenarios', { id: 'rich-rules' })
+	assert.equal(run.results[0].passed, true)
+	assert.equal(run.results[0].actual.rows, 1)
+	assert.equal(run.results[1].passed, false)
+	assert.equal(run.results[1].actual.rows, 2)
+	assert.equal(run.results[1].actual.violations, 1)
+	assert.equal(run.results[1].actual.violatingRows[0].description, 'FIGMA INC #200')
 })

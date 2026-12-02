@@ -9,7 +9,9 @@ import {
 	type Scenario,
 	scenarioGrantNames,
 	type ScenarioRun,
+	statementRuleAccounts,
 } from './scenarios'
+import { describeStatementMatch } from './statement-match'
 import { VERSION } from './version'
 import bundledScenarios from '../docs/accounting-scenarios.md'
 
@@ -126,11 +128,11 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 			return row(`Balance of ${accountName(check.accountId)} at ${check.asOf}`, [amount(check.expected)], [amount(actual)])
 		case 'statement_rule': {
 			const found = (actual ?? { rows: 0, violations: 0, violatingRows: [] }) as { rows: number; violations: number; violatingRows: RuleViolation[] }
-			const { from, to } = check.match
-			const range = from && to ? ` from ${from} through ${to}` : from ? ` from ${from}` : to ? ` through ${to}` : ''
+			const accountsLabel = statementRuleAccounts(check).map(accountName).join(', ')
+			const matchLabel = describeStatementMatch(check.match)
 			return {
 				...row(
-					`Rows of ${accountName(check.accountId)} with ${check.match.descriptionIncludes.map((part) => `"${part}"`).join(' or ')}${range}`,
+					`Rows of ${accountsLabel} matching ${matchLabel}`,
 					[
 						'Other side in ' + check.allowedAccountIds.map(accountName).join(', '),
 						...(check.minRows ? ['At least ' + count(check.minRows, 'row', 'rows')] : []),
