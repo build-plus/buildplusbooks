@@ -1,12 +1,44 @@
 import { z } from 'zod'
 import { manualEntrySql } from './core'
-import { type CheckItem, MAX_CHECK_ITEMS, type ScenarioPeriod } from './scenarios'
 
 /**
  * Period-relative review check kinds (Part 2) and flux analysis (Part 3).
  * Each kind executes at most one SQL query across all checks of that kind in
  * a run, so ten flux or review checks cost the same D1 budget as one.
  */
+
+/** The most items that a failing check emits. */
+export const MAX_CHECK_ITEMS = 500
+
+/** An item reported by a failing check, with a stable key and a fingerprint of its amounts. */
+export type CheckItem = {
+	key: string
+	fingerprint: string
+	scenarioId?: string
+	scenarioRevision?: number
+	checkKey?: string
+	detail?: string
+	accountId?: string
+	entryId?: string
+	contactId?: string
+	documentId?: string
+	sequence?: number
+	sourceKey?: string
+	bankDate?: string
+	description?: string
+	amount?: string
+	current?: string
+	prior?: string
+	change?: string
+	percent?: number | null
+	currentPeriod?: { from: string; to: string }
+	priorPeriod?: { from: string; to: string }
+	counterparts?: { accountId: string; amount: string }[]
+	lines?: { entryId: string; sequence: number; postingDate: string; amount: string; memo: string | null }[]
+}
+
+/** Period window for period-relative scenario checks (review kinds and flux). */
+export type ScenarioPeriod = { periodStart: string | null; periodEnd: string }
 
 const accountId = z.string().trim().min(1).max(160)
 const posAmount = z.string().regex(/^[1-9][0-9]{0,39}$/, 'Use a positive integer string in minor units.')
