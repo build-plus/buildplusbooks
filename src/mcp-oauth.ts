@@ -20,6 +20,8 @@ const codeSeconds = 2 * 60
 const accessSeconds = 60 * 60
 const connectionSeconds = 30 * 24 * 60 * 60
 const requestLimit = 60
+const maxActiveRequests = 1000
+const maxRotationsPerConnection = 2000
 
 const nowSeconds = () => Math.floor(Date.now() / 1000)
 const timestamp = (time: number) => new Date(time * 1000).toISOString()
@@ -27,6 +29,13 @@ const secret = /^[a-f0-9]{64}$/
 const accessToken = /^bpb_oat_[a-f0-9]{64}$/
 const refreshToken = /^bpb_ort_[a-f0-9]{64}$/
 const enabledSql = '(SELECT enabled FROM mcp_oauth_settings WHERE id = 1) = 1'
+
+export const isOAuthAccessToken = (token: string) => accessToken.test(token)
+
+function scopeAllowed(value: string | null) {
+	if (value === null) return true
+	return value.trim().split(/\s+/).filter(Boolean).every((token) => token === scope)
+}
 
 export const mcpEndpoint = (url: URL) => url.origin + '/mcp'
 
@@ -129,28 +138,29 @@ async function oauthForm(request: Request) {
 async function authorize(request: Request, url: URL, db: D1Database, ownerToken: string) {
 	const query = url.searchParams
 	if (url.search.length > 8192 || hasRepeatedParams(query)) return notice('The client sent an invalid authorization request.')
+	const now = nowSeconds()
 	const state = query.get('state')
 	const callback = query.get('redirect_uri')
-	const client = await readOAuthClient(db, query.get('client_id') ?? '')
+	const client = await readOAuthClient(db, query.get('client_id') ?? '', now)
 	if (!client || !callback || !oauthRedirectAllowed(client, callback)) return notice('The client or its callback URL is unrecognized. Start the connection again in the client.')
 	const resource = mcpEndpoint(url)
 	const challenge = query.get('code_challenge')
 	// Registration accepts an unverified callback. Only a person's consent decision redirects there.
 	if (query.get('response_type') !== 'code') return notice('The client must request an authorization code.')
-	if (query.has('scope') && query.get('scope') !== scope) return notice('The available OAuth scope is mcp.')
+	if (!scopeAllowed(query.get('scope'))) return notice('The available OAuth scope is mcp.')
 	if (query.has('resource') && query.get('resource') !== resource) return notice('The client requested an endpoint outside these Books.')
 	if (query.get('code_challenge_method') !== 'S256' || !challenge || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return notice('The client must protect the authorization code with S256 PKCE.')
 
-	const now = nowSeconds()
 	const id = randomSecret()
-	const requestKey = await clientKey(request, ownerToken)
+	const requestKey = await clientKey(request, ownerToken, 'mcp-oauth-authorize')
 	const [, kept] = await db.batch([
 		db.prepare('DELETE FROM mcp_oauth_requests WHERE expires_at <= ?1').bind(now),
 		db.prepare(`
 			INSERT INTO mcp_oauth_requests (id, client_id, redirect_uri, resource, challenge, state, request_key, created_at, expires_at)
 			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE ${enabledSql}
 				AND (SELECT COUNT(*) FROM mcp_oauth_requests WHERE request_key = ?7 AND created_at > ?10) < ?11
-		`).bind(id, client.id, callback, resource, challenge, state, requestKey, now, now + requestSeconds, now - requestSeconds, requestLimit),
+				AND (SELECT COUNT(*) FROM mcp_oauth_requests) < ?12
+		`).bind(id, client.id, callback, resource, challenge, state, requestKey, now, now + requestSeconds, now - requestSeconds, requestLimit, maxActiveRequests),
 	])
 	if (!kept?.meta.changes) {
 		if (!await oauthEnabled(db)) return notice('MCP OAuth is unavailable on these Books.', 404)
@@ -238,14 +248,15 @@ async function pkceChallenge(verifier: string) {
 async function exchange(request: Request, url: URL, db: D1Database, revoke: boolean) {
 	const form = await oauthForm(request)
 	if (!form) return oauthError('invalid_request', 'Send one value per parameter as form data.')
-	const client = await authenticateOAuthClient(request, db, form)
+	const now = nowSeconds()
+	const client = await authenticateOAuthClient(request, db, form, now)
 	if (!client) {
 		const headers: Record<string, string> = request.headers.has('authorization') ? { 'WWW-Authenticate': 'Basic realm="MCP OAuth"' } : {}
 		return oauthError('invalid_client', 'Client authentication failed.', 401, headers)
 	}
 	const resource = mcpEndpoint(url)
 	if (form.has('resource') && form.get('resource') !== resource) return oauthError('invalid_target', 'Request the MCP endpoint of these Books.')
-	if (form.has('scope') && form.get('scope') !== scope) return oauthError('invalid_scope', 'The available scope is mcp.')
+	if (!scopeAllowed(form.get('scope'))) return oauthError('invalid_scope', 'The available scope is mcp.')
 	if (revoke) {
 		const token = form.get('token') ?? ''
 		if (!token) return oauthError('invalid_request', 'Send the token to revoke.')
@@ -257,7 +268,6 @@ async function exchange(request: Request, url: URL, db: D1Database, revoke: bool
 		return new Response(null, { headers: { 'Cache-Control': 'no-store', ...noReferrer } })
 	}
 
-	const now = nowSeconds()
 	const access = 'bpb_oat_' + randomSecret()
 	const refresh = 'bpb_ort_' + randomSecret()
 	const [accessHash, refreshHash] = await Promise.all([sha256(access), sha256(refresh)])
@@ -271,6 +281,7 @@ async function exchange(request: Request, url: URL, db: D1Database, revoke: bool
 		const [codeHash, challenge] = await Promise.all([sha256(code), pkceChallenge(verifier)])
 		const id = crypto.randomUUID()
 		expiry = Math.min(now + connectionSeconds, client.expiresAt)
+		if (expiry <= now) return rejected()
 		// The insert and removal commit together. A parallel exchange cannot see the same code twice.
 		const [, kept] = await db.batch([
 			db.prepare('DELETE FROM mcp_oauth_connections WHERE expires_at <= ?1').bind(now),
@@ -280,7 +291,7 @@ async function exchange(request: Request, url: URL, db: D1Database, revoke: bool
 				FROM mcp_oauth_requests AS request
 				JOIN access_grants AS grant ON grant.id = request.grant_id AND grant.revoked_at IS NULL
 				WHERE request.code_hash = ?7 AND request.client_id = ?8 AND request.resource = ?9
-					AND request.redirect_uri = ?10 AND request.challenge = ?11 AND request.expires_at > ?2 AND ${enabledSql}
+					AND request.redirect_uri = ?10 AND request.challenge = ?11 AND request.expires_at > ?2 AND ?3 > ?2 AND ${enabledSql}
 			`).bind(id, now, expiry, accessHash, Math.min(now + accessSeconds, expiry), refreshHash, codeHash, client.id, resource, callback, challenge),
 			db.prepare(`
 				DELETE FROM mcp_oauth_requests WHERE code_hash = ?1 AND EXISTS (SELECT 1 FROM mcp_oauth_connections WHERE id = ?2)
@@ -292,7 +303,8 @@ async function exchange(request: Request, url: URL, db: D1Database, revoke: bool
 		if (!refreshToken.test(token)) return rejected()
 		const previous = await sha256(token)
 		const current = `refresh_hash = ?1 AND client_id = ?2 AND resource = ?3 AND expires_at > ?4 AND ${enabledSql}
-			AND EXISTS (SELECT 1 FROM access_grants WHERE id = mcp_oauth_connections.grant_id AND revoked_at IS NULL)`
+			AND EXISTS (SELECT 1 FROM access_grants WHERE id = mcp_oauth_connections.grant_id AND revoked_at IS NULL)
+			AND (SELECT COUNT(*) FROM mcp_oauth_used_refresh_tokens WHERE connection_id = mcp_oauth_connections.id) < ${maxRotationsPerConnection}`
 		const [, , rotated] = await db.batch<{ expires_at: number }>([
 			db.prepare(`
 				DELETE FROM mcp_oauth_connections WHERE client_id = ?2 AND resource = ?3

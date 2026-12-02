@@ -188,9 +188,28 @@ export function sameOrigin(request: Request, url: URL) {
 const failureLimit = 10
 const failureWindowSeconds = 15 * 60
 
-/** The key of the client of a request: an HMAC of its IP address, so the database keeps no IP address. */
-export function clientKey(request: Request, ownerToken: string) {
-	return hmac(ownerToken, 'login:' + (request.headers.get('cf-connecting-ip') ?? 'unknown'))
+function normalizeClientIp(raw: string | null) {
+	const ip = raw?.trim().toLowerCase().split('%', 1)[0]
+	if (!ip) return 'unknown'
+	if (!ip.includes(':')) return ip
+	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip)?.[1]
+	if (mapped) return mapped
+	const parts = ip.split('::')
+	if (parts.length > 2) return ip
+	const left = parts[0] ? parts[0].split(':') : []
+	const right = parts[1] ? parts[1].split(':') : []
+	const tail = right.at(-1)?.includes('.') ? 2 : right.length ? 1 : 0
+	const total = left.length + (tail === 2 ? right.length + 1 : right.length)
+	const expanded = parts.length === 2 && total <= 8
+		? [...left, ...Array<string>(8 - total).fill('0'), ...right]
+		: left
+	if (expanded.length < 4) return ip
+	return expanded.slice(0, 4).map((group) => group.padStart(4, '0')).join(':') + '::/64'
+}
+
+/** The key of the client of a request: an HMAC of its IP address (IPv6 normalized to /64), so the database keeps no IP address. */
+export function clientKey(request: Request, ownerToken: string, purpose = 'login') {
+	return hmac(ownerToken, purpose + ':' + normalizeClientIp(request.headers.get('cf-connecting-ip')))
 }
 
 /**

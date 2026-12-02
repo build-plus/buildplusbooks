@@ -1,10 +1,11 @@
 import { z } from 'zod'
 import { LedgerError } from './core'
 import { json, jsonBody, jsonError } from './http'
-import { equal, hmac, randomSecret, sha256 } from './session'
+import { clientKey, equal, randomSecret, sha256 } from './session'
 
 const registrationWindowSeconds = 60 * 60
 const registrationLimit = 60
+const maxActiveClients = 2000
 const clientLifetimeSeconds = 90 * 24 * 60 * 60
 const clientAuthMethodSchema = z.enum(['none', 'client_secret_basic', 'client_secret_post'])
 export const oauthClientAuthMethods = clientAuthMethodSchema.options
@@ -59,18 +60,18 @@ function publicClient({ id, name, redirectUris, expiresAt }: StoredClient): OAut
 	return { id, name, redirectUris, expiresAt }
 }
 
-async function readStoredClient(db: D1Database, clientId: string) {
+async function readStoredClient(db: D1Database, clientId: string, now: number) {
 	if (!clientIdSchema.safeParse(clientId).success) return null
 	const row = await db.prepare(`
 		SELECT id, name, redirect_uris AS redirectUris, auth_method AS authMethod,
 			secret_hash AS secretHash, expires_at AS expiresAt
-		FROM mcp_oauth_clients WHERE id = ?1 AND expires_at > unixepoch()
-	`).bind(clientId).first()
+		FROM mcp_oauth_clients WHERE id = ?1 AND expires_at > ?2
+	`).bind(clientId, now).first()
 	return row ? storedClientSchema.parse(row) : null
 }
 
-export async function readOAuthClient(db: D1Database, clientId: string): Promise<OAuthClient | null> {
-	const client = await readStoredClient(db, clientId)
+export async function readOAuthClient(db: D1Database, clientId: string, now = Math.floor(Date.now() / 1000)): Promise<OAuthClient | null> {
+	const client = await readStoredClient(db, clientId, now)
 	return client ? publicClient(client) : null
 }
 
@@ -79,9 +80,10 @@ export function oauthRedirectAllowed(client: OAuthClient, redirectUri: string) {
 	if (client.redirectUris.includes(redirectUri)) return true
 	const requested = loopback.exec(redirectUri)
 	if (!requested) return false
+	const requestedOrigin = requested[1]!.toLowerCase()
 	return client.redirectUris.some((registered) => {
 		const candidate = loopback.exec(registered)
-		return candidate && candidate[1] === requested[1] && candidate[2] === requested[2]
+		return candidate && candidate[1]!.toLowerCase() === requestedOrigin && candidate[2] === requested[2]
 	})
 }
 
@@ -113,7 +115,7 @@ export async function registerOAuthClient(request: Request, db: D1Database, owne
 	const id = 'mcp_' + randomSecret()
 	const secret = method === 'none' ? null : randomSecret()
 	const [key, secretHash] = await Promise.all([
-		hmac(ownerToken, 'mcp-oauth-registration:' + (request.headers.get('cf-connecting-ip') ?? 'unknown')),
+		clientKey(request, ownerToken, 'mcp-oauth-registration'),
 		secret ? sha256(secret) : null,
 	])
 	const insert = db.prepare(`
@@ -122,16 +124,16 @@ export async function registerOAuthClient(request: Request, db: D1Database, owne
 		WHERE NOT EXISTS (
 			SELECT 1 FROM mcp_oauth_clients WHERE registration_key = ?6 AND created_at > ?9
 			LIMIT 1 OFFSET ?10
-		)
+		) AND (SELECT COUNT(*) FROM mcp_oauth_clients WHERE expires_at > ?7) < ?11
 	`).bind(id, name, JSON.stringify(redirectUris.data), method, secretHash, key, now, expiresAt,
-		now - registrationWindowSeconds, registrationLimit - 1)
-	const [result] = await db.batch([
-		insert,
+		now - registrationWindowSeconds, registrationLimit - 1, maxActiveClients)
+	const [, result] = await db.batch([
 		db.prepare(`
 			DELETE FROM mcp_oauth_clients WHERE id IN (
-				SELECT id FROM mcp_oauth_clients WHERE expires_at <= ?1 ORDER BY expires_at LIMIT 32
+				SELECT id FROM mcp_oauth_clients WHERE expires_at <= ?1 ORDER BY expires_at LIMIT 64
 			)
 		`).bind(now),
+		insert,
 	])
 	if (!result?.meta.changes) {
 		return jsonError('temporarily_unavailable', 429, { 'Retry-After': String(registrationWindowSeconds) }, {
@@ -167,7 +169,12 @@ function parseBasic(authorization: string) {
 	}
 }
 
-export async function authenticateOAuthClient(request: Request, db: D1Database, form: URLSearchParams): Promise<OAuthClient | null> {
+export async function authenticateOAuthClient(
+	request: Request,
+	db: D1Database,
+	form: URLSearchParams,
+	now = Math.floor(Date.now() / 1000),
+): Promise<OAuthClient | null> {
 	const ids = form.getAll('client_id')
 	const secrets = form.getAll('client_secret')
 	if (ids.length > 1 || secrets.length > 1) return null
@@ -176,11 +183,11 @@ export async function authenticateOAuthClient(request: Request, db: D1Database, 
 	if (authorization !== null) {
 		const basic = parseBasic(authorization)
 		if (!basic || secrets.length || (ids.length && ids[0] !== basic.id)) return null
-		const client = await readStoredClient(db, basic.id)
+		const client = await readStoredClient(db, basic.id, now)
 		if (client?.authMethod !== 'client_secret_basic' || !equal(await sha256(basic.secret), client.secretHash)) return null
 		return publicClient(client)
 	}
-	const client = ids[0] ? await readStoredClient(db, ids[0]) : null
+	const client = ids[0] ? await readStoredClient(db, ids[0], now) : null
 	if (!client || client.authMethod === 'client_secret_basic') return null
 	const secret = secrets[0]
 	if (client.authMethod === 'none') return secret === undefined ? publicClient(client) : null

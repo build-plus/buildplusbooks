@@ -188,7 +188,7 @@ import { RELEASES, VERSION } from './version'
 import { isAuthPath, loginPage, serveAccount, serveAuth } from './auth'
 import { appPaths, boundedText, html, jsonError, redirect, scenarioPaths, securityHeaders } from './http'
 import { type MailEnv, mailSender } from './mail'
-import { actorOfOAuthToken, isMcpOAuthPath, mcpChallenge, serveMcpOAuth } from './mcp-oauth'
+import { actorOfOAuthToken, isMcpOAuthPath, isOAuthAccessToken, mcpChallenge, serveMcpOAuth } from './mcp-oauth'
 import { changeRole, changeRoleSchema, invitePerson, invitePersonSchema } from './people'
 import { matchesSecret, readSession, sameOrigin } from './session'
 import { renderNotice } from './views'
@@ -255,7 +255,7 @@ async function serveMcp(request: Request, url: URL, env: Env) {
 	if (origin !== null && origin !== url.origin) return jsonError('Origin is not allowed.', 403)
 	const bearer = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] ?? ''
 	const oauthActor = await actorOfOAuthToken(env.DB, url, bearer)
-	const found = oauthActor ?? await actorOfBearer(bearer, env)
+	const found = oauthActor ?? (isOAuthAccessToken(bearer) ? null : await actorOfBearer(bearer, env))
 	if (!found) {
 		return jsonError('A bearer token with access is required.', 401, { 'WWW-Authenticate': await mcpChallenge(env.DB, url, Boolean(bearer)) })
 	}
