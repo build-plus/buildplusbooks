@@ -580,11 +580,16 @@ async function checkAccountsUnused(db: D1Database, ids: string[], current: Books
       SELECT removed.value AS accountId, json_array(${records.map(([, sql]) => `EXISTS (${sql})`).join(", ")}) AS uses
       FROM json_each(?) AS removed
     `).bind(JSON.stringify(ids)),
-    // Each account ID that a check names: accountId of a check or of an expected line, and allowedAccountIds of a rule.
+    // Each account ID that a check names: accountId, offsetAccountId, allowedAccountIds, accountIds, and excludeAccountIds.
     db.prepare(`
       SELECT DISTINCT node.value AS accountId, scenario.id AS scenarioId
       FROM accounting_scenarios AS scenario, json_tree(scenario.checks) AS node
-      WHERE node.type = 'text' AND (node.key = 'accountId' OR node.path LIKE '%.allowedAccountIds')
+      WHERE node.type = 'text' AND (
+          node.key IN ('accountId', 'offsetAccountId')
+          OR node.path LIKE '%.allowedAccountIds'
+          OR node.path LIKE '%.accountIds'
+          OR node.path LIKE '%.excludeAccountIds'
+        )
         AND node.value IN (SELECT value FROM json_each(?))
       ORDER BY scenario.id
     `).bind(JSON.stringify(ids)),
