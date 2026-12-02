@@ -71,6 +71,11 @@ const kindNames = {
 	account_activity: 'Account activity',
 	account_balance: 'Account balance',
 	statement_rule: 'Statement rule',
+	large_entries: 'Large entries',
+	new_counterpart: 'New counterpart',
+	unusual_balance: 'Unusual balance',
+	clearing_account: 'Clearing account',
+	flux: 'Flux',
 }
 const metricNames = {
 	revenue: 'Revenue', expenses: 'Expenses', netProfit: 'Net profit', assets: 'Assets', liabilities: 'Liabilities',
@@ -148,6 +153,49 @@ function describeCheck(check: Scenario['checks'][number], result: { actual: unkn
 					})),
 				} } : {}),
 			}
+		}
+		case 'large_entries': {
+			const found = (actual ?? { count: 0 }) as { count: number }
+			return row(
+				`Entries at or above ${money(check.amount, scale)}`,
+				[`No unreviewed entry >= ${money(check.amount, scale)}`],
+				[count(found.count, 'entry', 'entries')],
+			)
+		}
+		case 'new_counterpart': {
+			const found = (actual ?? { count: 0 }) as { count: number }
+			return row(
+				`New account for a contact (${check.minRows ?? 3}+ prior entries in ${check.lookbackMonths ?? 12} months)`,
+				['No new contact/account pair'],
+				[count(found.count, 'pair', 'pairs')],
+			)
+		}
+		case 'unusual_balance': {
+			const found = (actual ?? { count: 0 }) as { count: number }
+			return row(
+				'Balances matching normal balance sign',
+				['No account opposite its normal balance'],
+				[count(found.count, 'account', 'accounts')],
+			)
+		}
+		case 'clearing_account': {
+			const found = (actual ?? { count: 0 }) as { count: number }
+			return row(
+				`Clearing accounts: ${check.accountIds.map(accountName).join(', ')}`,
+				[
+					`Balance within ${money(check.tolerance ?? '0', scale)}`,
+					...(check.maxAgeDays ? [`Zero within ${check.maxAgeDays} days`] : []),
+				],
+				[count(found.count, 'account', 'accounts')],
+			)
+		}
+		case 'flux': {
+			const found = (actual ?? { count: 0 }) as { count: number; detail?: string }
+			return row(
+				`Period flux >= ${money(check.amount, scale)} and ${check.percent}%`,
+				[`No account moving >= ${money(check.amount, scale)} and ${check.percent}%`],
+				[found.detail ?? count(found.count, 'account', 'accounts')],
+			)
 		}
 	}
 }

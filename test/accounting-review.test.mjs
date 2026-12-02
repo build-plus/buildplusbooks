@@ -1588,3 +1588,189 @@ test('statement_rule supports accountIds, descriptionExcludes, payeeKeys, direct
 	assert.equal(run.results[1].actual.violations, 1)
 	assert.equal(run.results[1].actual.violatingRows[0].description, 'FIGMA INC #200')
 })
+
+test('Review check kinds, flux, dryRun, acknowledgment staleness, EXPLAIN QUERY PLAN, and 10-check close D1 budget', async (t) => {
+	let lastStatements = 0
+	const realFetch = globalThis.fetch
+	t.after(() => { globalThis.fetch = realFetch })
+	const { url, storage } = await startWorker(t, { script: 'test/count-queries.ts' })
+	const owner = await connect(t, url, agentToken)
+	globalThis.fetch = async (...args) => {
+		const response = await realFetch(...args)
+		const count = response.headers.get('X-D1-Statements')
+		if (count !== null) lastStatements = Number(count)
+		return response
+	}
+	await owner.call('configure_books', {
+		name: 'Review Kinds Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables',
+		customerCreditAccountId: 'customer-credits',
+		accounts: [
+			...chart,
+			account('clearing', 'Stripe Clearing', 'asset', 'debit', { section: 'current' }),
+			account('meals', 'Meals', 'expense', 'debit', { section: 'operating' }),
+		],
+	})
+	const acc2Grant = await owner.call('grant_access', { name: 'Reviewer', kind: 'person', role: 'accountant' })
+	const acc2 = await connect(t, url, acc2Grant.token)
+	const vendor = (await owner.call('save_contact', { name: 'Acme Vendor' })).id
+	const post = (postingDate, lines, more = {}) => owner.call('post_journal_entry', {
+		postingDate, idempotencyKey: 'rk-' + crypto.randomUUID(), lines, ...more,
+	})
+
+	// January baseline: 3 prior entries for Acme Vendor in materials, plus rent, meals, and a clearing cycle that zeroes.
+	await post('2026-01-05', [line('cash', '500000'), line('capital', '-500000')], { memo: 'Capital' })
+	await post('2026-01-10', [line('materials', '10000'), line('cash', '-10000')], { contactId: vendor, memo: 'Acme 1' })
+	await post('2026-01-15', [line('materials', '10000'), line('cash', '-10000')], { contactId: vendor, memo: 'Acme 2' })
+	await post('2026-01-20', [line('materials', '10000'), line('cash', '-10000')], { contactId: vendor, memo: 'Acme 3' })
+	await post('2026-01-25', [line('rent', '100000'), line('cash', '-100000')], { memo: 'Jan rent' })
+	await post('2026-01-26', [line('meals', '50000'), line('cash', '-50000')], { memo: 'Jan meals' })
+	await post('2026-01-27', [line('credit-losses', '5000'), line('allowance', '-5000')], { memo: 'Contra asset credit balance' })
+	await post('2026-01-28', [line('clearing', '20000'), line('sales', '-20000')], { memo: 'Stripe batch' })
+	await post('2026-01-30', [line('cash', '20000'), line('clearing', '-20000')], { memo: 'Stripe payout' })
+
+	// First close (January): flux passes because there is no prior period.
+	const starterChecks = [
+		{ key: 'large-manual', severity: 'review', kind: 'large_entries', amount: '200000' },
+		{ key: 'new-acct', severity: 'review', kind: 'new_counterpart', minRows: 3, lookbackMonths: 12 },
+		{ key: 'bad-sign', severity: 'review', kind: 'unusual_balance' },
+		{ key: 'stripe-clearing', severity: 'review', kind: 'clearing_account', accountIds: ['clearing'], tolerance: '0', maxAgeDays: 7 },
+		{ key: 'rent-flux', severity: 'review', kind: 'flux', scope: { accountIds: ['rent'] }, amount: '10000', percent: 10 },
+		{ key: 'meals-flux', severity: 'review', kind: 'flux', scope: { accountIds: ['meals'] }, amount: '20000', percent: 50 },
+	]
+	// dryRun writes nothing and previews open period items.
+	const dry = await owner.call('upsert_accounting_scenario', {
+		id: 'month-end-review', expectedRevision: 0, title: 'Month-end review',
+		rule: 'Standard review checks.', confirmedBy: 'Owner', confirmedOn: '2026-01-31',
+		checks: starterChecks, dryRun: true,
+	})
+	assert.equal(dry.dryRun, true)
+	assert.equal(dry.changedChecks.length, 6)
+	assert.equal((await owner.call('list_accounting_scenarios')).scenarios.length, 0)
+
+	// Close January first (so February has a prior period).
+	await owner.call('close_period', { periodEnd: '2026-01-31' })
+
+	// February entries triggering EVERY review check kind!
+	// 1) Large manual entry (>= 200000) that IS reviewed via journal_entry_reviews -> should NOT flag!
+	const reviewedLarge = await post('2026-02-02', [line('equipment', '250000'), line('cash', '-250000')], { memo: 'Reviewed equipment' })
+	await acc2.call('review_journal_entries', { entryIds: [reviewedLarge.id], note: 'Approved equipment purchase' })
+	// 2) Large manual entry NOT reviewed -> flags large_entries!
+	const unreviewedLarge = await post('2026-02-05', [line('equipment', '300000'), line('cash', '-300000')], { memo: 'Unreviewed equipment' })
+	// 3) New counterpart: Acme Vendor (3 prior entries in materials) now posts to rent -> flags new_counterpart!
+	await post('2026-02-10', [line('rent', '115000'), line('cash', '-115000')], { contactId: vendor, memo: 'Feb rent via Acme' })
+	// 4) Meals jumps from 50000 to 84000 (+68% >= 50% and +34000 >= 20000) -> flags meals-flux (while rent +15% >= 10% flags rent-flux)!
+	await post('2026-02-12', [line('meals', '84000'), line('cash', '-84000')], { memo: 'Feb team meals' })
+	// 5) Unusual balance: cash went negative (credit balance on debit-normal asset), while allowance (contra asset, credit normal) stays valid!
+	// 6) Clearing account: debit 15000 on Feb 15 with no payout -> flags clearing_account with open line!
+	await post('2026-02-15', [line('clearing', '15000'), line('sales', '-15000')], { memo: 'Pending Stripe payout' })
+
+	// Save the scenario now (plus 4 extra flux/review checks to reach 10 review checks total for the D1 budget test!).
+	const tenChecks = [
+		...starterChecks,
+		{ key: 'materials-flux', severity: 'review', kind: 'flux', scope: { accountIds: ['materials'] }, amount: '100000', percent: 50 },
+		{ key: 'sales-flux', severity: 'review', kind: 'flux', scope: { accountIds: ['sales'] }, amount: '100000', percent: 50 },
+		{ key: 'interest-flux', severity: 'review', kind: 'flux', scope: { accountIds: ['interest'] }, amount: '10000', percent: 25 },
+		{ key: 'large-bank', severity: 'review', kind: 'large_entries', amount: '9999999', sources: ['bank_csv'] },
+	]
+	await owner.call('upsert_accounting_scenario', {
+		id: 'month-end-review', expectedRevision: 0, title: 'Month-end review',
+		rule: 'Standard review checks.', confirmedBy: 'Owner', confirmedOn: '2026-02-28',
+		checks: tenChecks,
+	})
+
+	const febStatus = (await owner.call('get_close_status', { periodEnd: '2026-02-28' })).review
+	const rev = febStatus.checks.find(({ check }) => check === 'review_items')
+	assert.equal(rev.passed, false)
+	const keys = rev.items.map(({ key }) => key)
+	assert.ok(keys.includes(`month-end-review/large-manual/entry:${unreviewedLarge.id}`), 'unreviewed large entry flagged')
+	assert.ok(!keys.includes(`month-end-review/large-manual/entry:${reviewedLarge.id}`), 'reviewed large entry satisfied')
+	assert.ok(keys.includes(`month-end-review/new-acct/contact:${vendor}:account:rent`), 'new counterpart flagged')
+	assert.ok(keys.includes('month-end-review/bad-sign/account:cash'), 'negative cash flagged')
+	assert.ok(!keys.includes('month-end-review/bad-sign/account:allowance'), 'contra asset allowance passes')
+	assert.ok(keys.includes('month-end-review/stripe-clearing/account:clearing'), 'clearing account flagged')
+	const clearingItem = rev.items.find(({ key }) => key === 'month-end-review/stripe-clearing/account:clearing')
+	assert.equal(clearingItem.lines.length, 1)
+	assert.ok(keys.includes('month-end-review/rent-flux/account:rent'), 'rent flux flagged')
+	assert.ok(keys.includes('month-end-review/meals-flux/account:meals'), 'meals flux flagged')
+	const mealsFlux = rev.items.find(({ key }) => key === 'month-end-review/meals-flux/account:meals')
+	assert.equal(mealsFlux.current, '84000')
+	assert.equal(mealsFlux.prior, '50000')
+	assert.equal(mealsFlux.change, '34000')
+	assert.equal(mealsFlux.detail, '+68.0%')
+
+	// Acknowledge all review items as acc2.
+	await acc2.call('acknowledge_close_items', {
+		periodEnd: '2026-02-28',
+		items: rev.items.map(({ key }) => ({ key, note: `Reviewed and explained item ${key} for February close.` })),
+	})
+
+	// Changing a flux threshold alone (from 50% to 40%) does NOT make the meals acknowledgment stale!
+	await owner.call('upsert_accounting_scenario', {
+		id: 'month-end-review', expectedRevision: 1, title: 'Month-end review',
+		rule: 'Standard review checks.', confirmedBy: 'Owner', confirmedOn: '2026-02-28',
+		checks: tenChecks.map((c) => c.key === 'meals-flux' ? { ...c, percent: 40 } : c),
+	})
+	const afterThresholdChange = (await owner.call('get_close_status', { periodEnd: '2026-02-28' })).review
+	assert.equal(afterThresholdChange.acknowledgedChecksPass, true)
+
+	// Posting a late meals entry changes the item's amount -> meals acknowledgment goes STALE!
+	await post('2026-02-27', [line('meals', '5000'), line('cash', '-5000')], { memo: 'Late meals receipt' })
+	const afterLate = (await owner.call('get_close_status', { periodEnd: '2026-02-28' })).review
+	assert.equal(afterLate.acknowledgedChecksPass, false)
+	const staleMeals = afterLate.checks.find(({ check }) => check === 'review_items').items
+		.find(({ key }) => key === 'month-end-review/meals-flux/account:meals')
+	assert.equal(staleMeals.stale, true)
+	// Also cash balance changed, so cash unusual_balance went stale too. Re-acknowledge all unacknowledged items.
+	const pending = afterLate.checks.find(({ check }) => check === 'review_items').items.filter((i) => !i.acknowledged)
+	await acc2.call('acknowledge_close_items', {
+		periodEnd: '2026-02-28',
+		items: pending.map(({ key }) => ({ key, note: `Updated acknowledgment after late February receipt for ${key}.` })),
+	})
+
+	// Measure D1 statement count of closing February with 10 review checks!
+	lastStatements = 0
+	const febClosed = await acc2.call('close_period', { periodEnd: '2026-02-28' })
+	const closeStatements = lastStatements
+	assert.equal(febClosed.checks.find(({ check }) => check === 'review_items').passed, true)
+	t.diagnostic(`Close with 10 review checks used ${closeStatements} D1 statements`)
+	assert.ok(closeStatements <= 45, `Close with 10 review checks used ${closeStatements} D1 statements (expected <= 45)`)
+
+	// EXPLAIN QUERY PLAN checks (without sqlite_stat1) confirming index usage on Part 2-3 queries.
+	const db = new DatabaseSync(await databaseFile(storage), { timeout: 5000 })
+	try {
+		const explain = (sql, ...params) => db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...params).map((r) => r.detail).join(' | ')
+		const fluxPlan = explain(`
+			SELECT line.account_id, SUM(line.amount)
+			FROM journal_entries AS entry
+			CROSS JOIN journal_lines AS line ON line.entry_id = entry.id
+			WHERE entry.posted = 1 AND entry.posting_date >= ?1 AND entry.posting_date <= ?2
+				AND line.account_id IN (SELECT value FROM json_each(?3))
+			GROUP BY line.account_id
+		`, '2026-01-01', '2026-02-28', '["meals","rent"]')
+		assert.match(fluxPlan, /journal_posting_order/, `flux plan: ${fluxPlan}`)
+
+		const clearingPlan = explain(`
+			SELECT line.account_id, entry.id, line.amount
+			FROM json_each(?2) AS target
+			CROSS JOIN journal_lines AS line ON line.account_id = target.value
+			JOIN journal_entries AS entry ON entry.id = line.entry_id
+			WHERE entry.posted = 1 AND entry.posting_date <= ?1
+		`, '2026-02-28', '["clearing"]')
+		assert.match(clearingPlan, /journal_account_entries/, `clearing_account plan: ${clearingPlan}`)
+
+		const counterpartPlan = explain(`
+			WITH active_contacts AS (SELECT ?1 AS contactId)
+			SELECT hist.contact_id, line.account_id
+			FROM active_contacts AS ac
+			CROSS JOIN journal_entries AS hist
+				ON hist.posted = 1 AND hist.contact_id = ac.contactId
+					AND hist.posting_date >= ?2 AND hist.posting_date < ?3
+					AND +hist.reverses_entry_id IS NULL
+			JOIN journal_lines AS line ON line.entry_id = hist.id
+		`, vendor, '2025-02-01', '2026-02-01')
+		assert.match(counterpartPlan, /journal_entry_contact/, `new_counterpart lookback plan: ${counterpartPlan}`)
+	} finally {
+		db.close()
+	}
+})

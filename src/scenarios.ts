@@ -19,6 +19,17 @@ import {
 	matchStatementRow,
 	statementMatchSchema,
 } from './statement-match'
+import {
+	evaluateReviewBatch,
+	isReviewCheck,
+	isReviewKind,
+	reviewCheckAccountIds,
+	reviewCheckFields,
+	type ReviewCheckOutcome,
+	type ReviewCheckTask,
+	type ReviewScenarioCheck,
+	subtractMonthsIso,
+} from './review-checks'
 
 /**
  * Custom scenarios: the rulebook of the agent of one set of Books. A scenario
@@ -41,6 +52,12 @@ export const checkSeveritySchema = z.enum(['blocking', 'review', 'info'])
 export type CheckSeverity = z.infer<typeof checkSeveritySchema>
 const commonCheckFields = {
 	key: checkKey.optional(),
+	severity: checkSeveritySchema.optional(),
+	active: z.boolean().optional(),
+	label,
+}
+const requiredKeyCheckFields = {
+	key: checkKey,
 	severity: checkSeveritySchema.optional(),
 	active: z.boolean().optional(),
 	label,
@@ -87,6 +104,11 @@ const scenarioCheck = z.discriminatedUnion('kind', [
 		minRows: z.number().int().min(0).max(1_000_000).optional(),
 	}).refine(({ accountId: one, accountIds: many }) => (one === undefined) !== (many === undefined),
 		'Give either accountId or accountIds for a statement_rule.'),
+	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.large_entries }),
+	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.new_counterpart }),
+	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.unusual_balance }),
+	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.clearing_account }),
+	z.strictObject({ ...requiredKeyCheckFields, ...reviewCheckFields.flux }),
 ])
 export type ScenarioCheck = z.infer<typeof scenarioCheck>
 export type StatementRule = Extract<ScenarioCheck, { kind: 'statement_rule' }>
@@ -121,6 +143,8 @@ export const upsertAccountingScenarioSchema = z.strictObject({
 	tags: tags.optional(),
 	checks,
 	expectedRevision: z.number().int().min(0).safe().default(0),
+	/** Validate and preview the effect of added or changed checks without saving. */
+	dryRun: z.boolean().optional(),
 }).superRefine((input, ctx) => {
 	if ((input.confirmedBy === undefined) !== (input.confirmedOn === undefined)) {
 		ctx.addIssue({ code: 'custom', path: ['confirmedBy'], message: 'Give confirmedBy with confirmedOn.' })
@@ -192,7 +216,9 @@ export async function readScenario(db: D1Database, id: string) {
 async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 	const ids = [...new Set(assertions.flatMap((check) => {
 		if (check.kind === 'account_activity' || check.kind === 'account_balance') return [check.accountId]
-		return check.kind === 'statement_rule' ? [...statementRuleAccounts(check), ...check.allowedAccountIds] : []
+		if (check.kind === 'statement_rule') return [...statementRuleAccounts(check), ...check.allowedAccountIds]
+		if (isReviewCheck(check)) return reviewCheckAccountIds(check)
+		return []
 	}))]
 	if (!ids.length) return
 	const { results } = await db.prepare('SELECT id FROM accounts WHERE id IN (SELECT value FROM json_each(?))')
@@ -205,8 +231,11 @@ async function checkAccounts(db: D1Database, assertions: ScenarioCheck[]) {
 }
 
 export async function upsertAccountingScenario(db: D1Database, input: z.infer<typeof upsertAccountingScenarioSchema>) {
-	const { id, title, expectedRevision } = input
+	const { id, title, expectedRevision, dryRun } = input
 	await checkAccounts(db, input.checks)
+	if (dryRun) {
+		return dryRunScenario(db, input)
+	}
 	const data = JSON.stringify(input.checks)
 	// The words of the rule, in the order of their columns.
 	const words = [input.rule ?? null, input.rationale ?? null, input.confirmedBy ?? null, input.confirmedOn ?? null, JSON.stringify(input.tags ?? [])]
@@ -367,10 +396,13 @@ export function ruleCovers({ match }: StatementRule, row: MatchableRow) {
  * that row, so it is no part of the other side. Each account with a net
  * amount must be in the allowed list.
  */
-async function readStatementRule(db: D1Database, check: StatementRule) {
+async function readStatementRule(db: D1Database, check: StatementRule, window?: { from: string; to: string }) {
 	const accountsJson = JSON.stringify(statementRuleAccounts(check))
 	const allowedJson = JSON.stringify(check.allowedAccountIds)
 	const compiled = compileStatementMatchSql(check.match, 'row', 3)
+	const windowClause = window
+		? ` AND row.bank_date >= '${window.from}' AND row.bank_date <= '${window.to}'`
+		: ''
 
 	let matchedFilterSql: string
 	let bindParams: unknown[]
@@ -380,7 +412,7 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 			SELECT row.id, row.bank_date AS bankDate, row.description, row.amount
 			FROM bank_import_rows AS row
 			WHERE row.account_id IN (SELECT value FROM json_each(?1))
-				AND (${prefilter.sql})
+				AND (${prefilter.sql})${windowClause}
 				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
@@ -390,13 +422,16 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 			.filter((candidate) => matchStatementRow(check.match, { ...candidate, source: 'csv' }))
 			.map(({ id }) => id)
 		if (!matchedIds.length) {
-			return { rows: 0, violations: 0, rawViolations: [] as RawRuleViolation[], violatingRows: [] as RuleViolation[] }
+			return {
+				rows: 0, violations: 0, rawViolations: [] as RawRuleViolation[], violatingRows: [] as RuleViolation[],
+				destinations: [] as { accountId: string; rows: number }[],
+			}
 		}
 		matchedFilterSql = 'row.id IN (SELECT value FROM json_each(?3))'
 		bindParams = [accountsJson, allowedJson, JSON.stringify(matchedIds)]
 	} else {
 		matchedFilterSql = `row.account_id IN (SELECT value FROM json_each(?1))
-				AND (${compiled.sql})
+				AND (${compiled.sql})${windowClause}
 				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS duplicate WHERE duplicate.source_key = row.source_key)
 				AND NOT EXISTS (SELECT 1 FROM journal_entries AS reversal
@@ -477,8 +512,11 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 					'counterparts', (SELECT json_group_array(json_object('accountId', account_id, 'amount', CAST(amount AS TEXT)))
 						FROM (SELECT account_id, amount FROM net WHERE net.row_id = matched.id ORDER BY account_id))) AS item
 				FROM matched WHERE matched.id IN (SELECT row_id FROM broken) ORDER BY matched.bank_date, matched.id LIMIT ${MAX_CHECK_ITEMS}
-			)) AS violatingRows
-	`).bind(...bindParams).first<{ rows: number; violations: number; violatingRows: string }>()
+			)) AS violatingRows,
+			(SELECT json_group_array(json_object('accountId', account_id, 'rows', cnt)) FROM (
+				SELECT account_id, COUNT(DISTINCT row_id) AS cnt FROM net GROUP BY account_id ORDER BY cnt DESC, account_id
+			)) AS destinations
+	`).bind(...bindParams).first<{ rows: number; violations: number; violatingRows: string; destinations: string }>()
 	if (!row) throw new Error('The statement rule query returned no data.')
 	const raw = JSON.parse(row.violatingRows) as RawRuleViolation[]
 	return {
@@ -486,17 +524,29 @@ async function readStatementRule(db: D1Database, check: StatementRule) {
 		violations: row.violations,
 		rawViolations: raw,
 		violatingRows: raw.slice(0, violationLimit).map(({ sourceKey: _key, ...rest }) => rest),
+		destinations: JSON.parse(row.destinations) as { accountId: string; rows: number }[],
 	}
 }
 
 /** The actual value of a check in the Books, whether it passed, and items when it failed. */
-async function readCheck(db: D1Database, scenario: Scenario, check: ScenarioCheck, index: number) {
+async function readCheck(
+	db: D1Database,
+	scenario: Scenario,
+	check: ScenarioCheck,
+	index: number,
+	reviewResults: Map<string, ReviewCheckOutcome>,
+) {
 	const checkKeyName = effectiveCheckKey(check, index)
 	const severity = checkSeverity(check)
 	const ruleKey = `${scenario.id}/${checkKeyName}`
 	const base = { scenarioId: scenario.id, scenarioRevision: scenario.revision, checkKey: checkKeyName }
 	if (!checkIsActive(check)) {
 		return { checkKey: checkKeyName, severity, active: false, actual: null as unknown, passed: true, items: [] as CheckItem[] }
+	}
+	if (isReviewKind(check.kind)) {
+		const outcome = reviewResults.get(`${scenario.id}:${index}`)
+		if (!outcome) throw new Error(`Missing batched review check outcome for ${ruleKey}.`)
+		return { checkKey: checkKeyName, severity, active: true, ...outcome }
 	}
 	const compare = (expected: unknown, actual: unknown, item: () => CheckItem) => {
 		const passed = JSON.stringify(expected) === JSON.stringify(actual)
@@ -582,13 +632,157 @@ async function readCheck(db: D1Database, scenario: Scenario, check: ScenarioChec
 	}
 }
 
-async function evaluate(db: D1Database, scenario: Scenario, _period?: ScenarioPeriod) {
-	const results = await Promise.all(scenario.checks.map(async (check, index) => ({
-		check, ...await readCheck(db, scenario, check, index),
-	})))
-	return { scenario, passed: results.every(({ passed }) => passed), results }
+async function evaluateMany(db: D1Database, scenarios: Scenario[], period?: ScenarioPeriod) {
+	const reviewTasks: ReviewCheckTask[] = []
+	for (const scenario of scenarios) {
+		scenario.checks.forEach((check, index) => {
+			if (!checkIsActive(check) || !isReviewKind(check.kind)) return
+			reviewTasks.push({
+				id: `${scenario.id}:${index}`,
+				scenarioId: scenario.id,
+				scenarioRevision: scenario.revision,
+				checkKey: effectiveCheckKey(check, index),
+				check: check as ReviewScenarioCheck,
+			})
+		})
+	}
+	let reviewResults = new Map<string, ReviewCheckOutcome>()
+	if (reviewTasks.length) {
+		const effectivePeriod = period ?? await resolveScenarioPeriod(db)
+		reviewResults = await evaluateReviewBatch(db, reviewTasks, effectivePeriod)
+	}
+	const runs: ScenarioRun[] = []
+	// One scenario at a time for non-review checks so Books with many scenarios stay within query limits.
+	for (const scenario of scenarios) {
+		const results = await Promise.all(scenario.checks.map(async (check, index) => ({
+			check, ...await readCheck(db, scenario, check, index, reviewResults),
+		})))
+		runs.push({ scenario, passed: results.every(({ passed }) => passed), results })
+	}
+	return runs
 }
-export type ScenarioRun = Awaited<ReturnType<typeof evaluate>>
+
+type ScenarioCheckResult = { check: ScenarioCheck } & Awaited<ReturnType<typeof readCheck>>
+export type ScenarioRun = { scenario: Scenario; passed: boolean; results: ScenarioCheckResult[] }
+
+/**
+ * Validates and previews added or changed checks of a scenario revision
+ * without writing to the database.
+ */
+async function dryRunScenario(db: D1Database, input: z.infer<typeof upsertAccountingScenarioSchema>) {
+	const existingRow = await getScenario(db, input.id)
+	const existing = existingRow ? definition(existingRow) : null
+	const currentRevision = existing?.revision ?? 0
+	if (input.expectedRevision !== currentRevision) {
+		throw new LedgerError('The scenario or its access changed. Read its current revision before saving.', 409)
+	}
+	const nextRevision = currentRevision + 1
+	const existingByKey = new Map<string, string>()
+	if (existing) {
+		existing.checks.forEach((check, index) => {
+			existingByKey.set(effectiveCheckKey(check, index), JSON.stringify(check))
+		})
+	}
+	const changedChecks = input.checks.flatMap((check, index) => {
+		const key = effectiveCheckKey(check, index)
+		const unchanged = existingByKey.get(key) === JSON.stringify(check)
+		return unchanged || !checkIsActive(check) ? [] : [{ check, index, key }]
+	})
+
+	const books = await currentBooks(db)
+	const today = dayIn(books?.timeZone ?? 'UTC')
+	const statementWindow = { from: subtractMonthsIso(today, 12), to: today }
+
+	const reviewChanges = changedChecks.filter(({ check }) => isReviewKind(check.kind))
+	let lastClosedPeriod: ScenarioPeriod | null = null
+	let openPeriod: ScenarioPeriod | null = null
+	let lastClosedResults = new Map<string, ReviewCheckOutcome>()
+	let openResults = new Map<string, ReviewCheckOutcome>()
+	if (reviewChanges.length) {
+		const [lastCloseRow, resolvedOpen] = await Promise.all([
+			db.prepare('SELECT period_end AS periodEnd, snapshot FROM period_closes WHERE reopened_at IS NULL ORDER BY period_end DESC LIMIT 1')
+				.first<{ periodEnd: string; snapshot: string }>(),
+			resolveScenarioPeriod(db),
+		])
+		openPeriod = resolvedOpen
+		if (lastCloseRow) {
+			const snap = JSON.parse(lastCloseRow.snapshot) as { periodStart?: string | null }
+			lastClosedPeriod = { periodStart: snap.periodStart ?? null, periodEnd: lastCloseRow.periodEnd }
+		}
+		const tasks: ReviewCheckTask[] = reviewChanges.map(({ check, index, key }) => ({
+			id: `${input.id}:${index}`,
+			scenarioId: input.id,
+			scenarioRevision: nextRevision,
+			checkKey: key,
+			check: check as ReviewScenarioCheck,
+		}))
+		const [closedRes, openRes] = await Promise.all([
+			lastClosedPeriod ? evaluateReviewBatch(db, tasks, lastClosedPeriod) : Promise.resolve(new Map<string, ReviewCheckOutcome>()),
+			evaluateReviewBatch(db, tasks, openPeriod),
+		])
+		lastClosedResults = closedRes
+		openResults = openRes
+	}
+
+	const previews = []
+	for (const { check, index, key } of changedChecks) {
+		const severity = checkSeverity(check)
+		if (check.kind === 'statement_rule') {
+			const result = await readStatementRule(db, check, statementWindow)
+			previews.push({
+				checkKey: key,
+				kind: check.kind,
+				severity,
+				window: statementWindow,
+				matchedRows: result.rows,
+				destinations: result.destinations,
+				violations: result.violations,
+				violatingRows: result.violatingRows,
+			})
+		} else if (isReviewKind(check.kind)) {
+			const taskId = `${input.id}:${index}`
+			const closedOutcome = lastClosedPeriod ? lastClosedResults.get(taskId) : null
+			const openOutcome = openResults.get(taskId)
+			previews.push({
+				checkKey: key,
+				kind: check.kind,
+				severity,
+				lastClosedPeriod: lastClosedPeriod && closedOutcome
+					? { period: lastClosedPeriod, passed: closedOutcome.passed, items: closedOutcome.items, actual: closedOutcome.actual }
+					: null,
+				openPeriod: openPeriod && openOutcome
+					? { period: openPeriod, passed: openOutcome.passed, items: openOutcome.items, actual: openOutcome.actual }
+					: null,
+			})
+		} else {
+			const fakeScenario: Scenario = {
+				id: input.id, title: input.title, tags: input.tags ?? [], checks: input.checks,
+				revision: nextRevision, updatedAt: new Date().toISOString(), updatedBy: currentActor().id,
+				...(input.rule ? { rule: input.rule } : {}),
+				...(input.rationale ? { rationale: input.rationale } : {}),
+				...(input.confirmedBy ? { confirmedBy: input.confirmedBy } : {}),
+				...(input.confirmedOn ? { confirmedOn: input.confirmedOn } : {}),
+			}
+			const result = await readCheck(db, fakeScenario, check, index, new Map())
+			previews.push({
+				checkKey: key,
+				kind: check.kind,
+				severity,
+				passed: result.passed,
+				actual: result.actual,
+				items: result.items,
+			})
+		}
+	}
+
+	return {
+		dryRun: true as const,
+		id: input.id,
+		title: input.title,
+		revision: nextRevision,
+		changedChecks: previews,
+	}
+}
 
 /** What started a recorded run: a scenario tool, a close, a statement import, or a person on the Scenarios page. */
 export type RunStart = 'mcp' | 'close' | 'import' | 'browser'
@@ -628,10 +822,10 @@ export async function runAccountingScenario(db: D1Database, { id, periodEnd }: z
 	const stored = await getScenario(db, id)
 	if (!stored) throw new LedgerError('Accounting scenario not found.', 404)
 	const period = periodEnd ? await resolveScenarioPeriod(db, periodEnd) : undefined
-	const run = await evaluate(db, definition(stored), period)
+	const [run] = await evaluateMany(db, [definition(stored)], period)
 	const ranAt = new Date().toISOString()
-	await saveRuns(db, [run], startedBy, ranAt)
-	return { ...run, ranAt, ...(period ? { period } : {}) }
+	await saveRuns(db, [run!], startedBy, ranAt)
+	return { ...run!, ranAt, ...(period ? { period } : {}) }
 }
 
 /**
@@ -644,10 +838,7 @@ export async function checkAccountingScenarios(db: D1Database, ids?: string[], p
 		? await db.prepare(`SELECT ${fields} FROM accounting_scenarios WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`)
 			.bind(JSON.stringify(ids)).all<StoredScenario>()
 		: await db.prepare(`SELECT ${fields} FROM accounting_scenarios ORDER BY id`).all<StoredScenario>()
-	const runs: ScenarioRun[] = []
-	// One scenario at a time, so the Books with many scenarios do not open each query at once.
-	for (const stored of results) runs.push(await evaluate(db, definition(stored), period))
-	return runs
+	return evaluateMany(db, results.map(definition), period)
 }
 
 /** A short account of runs: each scenario with its result and the checks that failed. */
