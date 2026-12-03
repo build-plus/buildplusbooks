@@ -700,7 +700,8 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 			INSERT INTO period_closes (id, period_end, closed_at, note, checks, snapshot, closed_by)
 			SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?8
 			WHERE (SELECT COUNT(*) FROM journal_entries WHERE posted = 1 AND posting_date <= ?2) = ?7
-				-- A reconciliation, draft document, scenario rule, acknowledgment, review, or dual-control setting can change after the review.
+				-- A prior close reopen, reconciliation, draft document, scenario rule, acknowledgment, review, or dual-control setting can change after the review.
+				AND (SELECT MAX(period_end) FROM period_closes WHERE reopened_at IS NULL) IS ?17
 				AND (${unreconciledAccounts('?2')}) IS ?9
 				AND (SELECT COUNT(*) FROM invoices WHERE status = 'draft' AND issue_date <= ?2) = ?10
 				AND (SELECT COUNT(*) FROM bills WHERE status = 'draft' AND bill_date <= ?2) = ?11
@@ -718,11 +719,14 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 			JSON.stringify(checks), JSON.stringify(snapshot), snapshot.entryCount, currentActor().id,
 			state.unreconciledAccounts, state.draftInvoices, state.draftBills, state.scenarioState,
 			state.dualControl ? 1 : 0, snapshot.periodStart, state.unreviewedCount, state.ackCount,
+			closedThrough,
 		),
 		// The run of each scenario at the close, recorded only with the close.
 		...recordRuns(db, scenarioRuns, 'close', closedAt, id)])
 		if (!result!.meta.changes) {
-			throw new LedgerError('A Journal Entry, draft document, scenario, acknowledgment, review, reconciliation, or dual-control setting changed during the close. Run the close again.', 409)
+			const concurrent = await active(null)
+			if (concurrent) return readClose(concurrent)
+			throw new LedgerError('A Journal Entry, period close, draft document, scenario, acknowledgment, review, reconciliation, or dual-control setting changed during the close. Run the close again.', 409)
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error

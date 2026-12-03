@@ -2059,3 +2059,172 @@ test('Part 1: coding rules, splits, conflicts, history tiers, acceptSuggestion, 
 		db.close()
 	}
 })
+
+test('Regression: closePeriod aborts on concurrent prior-close reopen and buildCodeLines preserves sign on small/fractional splits', async (t) => {
+	const { url } = await startWorker(t, { script: 'test/close-race-entry.ts' })
+	const owner = await connect(t, url, agentToken)
+	await owner.call('configure_books', {
+		name: 'Race and Split Books', currency: 'USD', currencyScale: 2, timeZone: 'America/New_York', fiscalYearStartMonth: 1,
+		receivableAccountId: 'receivables', taxPayableAccountId: 'sales-tax', payableAccountId: 'payables',
+		customerCreditAccountId: 'customer-credits',
+		accounts: [
+			...chart,
+			account('split-a', 'Split A', 'expense', 'debit'),
+			account('split-b', 'Split B', 'expense', 'debit'),
+			account('split-c', 'Split C', 'expense', 'debit'),
+			account('split-r', 'Split Remainder', 'expense', 'debit'),
+		],
+	})
+
+	// 1) Post Jan & Feb activity, close January, then inject a concurrent reopen of January
+	// right before February's conditional INSERT INTO period_closes runs.
+	await owner.call('post_journal_entry', {
+		postingDate: '2026-01-15', idempotencyKey: 'race-jan',
+		lines: [line('cash', '10000'), line('sales', '-10000')],
+	})
+	await owner.call('post_journal_entry', {
+		postingDate: '2026-02-15', idempotencyKey: 'race-feb',
+		lines: [line('cash', '20000'), line('sales', '-20000')],
+	})
+	const janClose = await owner.call('close_period', { periodEnd: '2026-01-31' })
+	assert.equal(janClose.periodEnd, '2026-01-31')
+
+	const reopenRaceRes = await fetch(`${url}/test/close-race?mode=reopen&periodEnd=2026-02-28&reopenEnd=2026-01-31`)
+	assert.equal(reopenRaceRes.status, 200)
+	const reopenRace = await reopenRaceRes.json()
+	assert.equal(reopenRace.injected, true)
+	assert.equal(reopenRace.ok, false, 'February close must abort when January reopens mid-flight')
+	assert.equal(reopenRace.status, 409)
+	assert.match(reopenRace.message, /changed during the close/)
+
+	// Verify January stayed reopened and no stale February close was written.
+	const statusAfterReopenRace = await owner.call('get_close_status', {})
+	assert.equal(statusAfterReopenRace.closedThrough, null)
+	assert.equal(statusAfterReopenRace.closes.length, 1)
+	assert.ok(statusAfterReopenRace.closes[0].reopenedAt)
+
+	// Re-close January, then verify a concurrent same-date close of February stays idempotent.
+	await owner.call('close_period', { periodEnd: '2026-01-31' })
+	const sameCloseRes = await fetch(`${url}/test/close-race?mode=same_close&periodEnd=2026-02-28`)
+	assert.equal(sameCloseRes.status, 200)
+	const sameClose = await sameCloseRes.json()
+	assert.equal(sameClose.injected, true)
+	assert.equal(sameClose.ok, true, 'Concurrent same-date close should return the committed close idempotently')
+	assert.equal(sameClose.record.periodEnd, '2026-02-28')
+	assert.equal(sameClose.record.snapshot.periodStart, '2026-02-01')
+
+	// 2) Verify buildCodeLines exact conservation and sign preservation across small amounts
+	// and high-precision fractional splits (including cases where independent rounding overshoots).
+	const splitConfigs = [
+		{
+			name: 'three-33-percent',
+			code: {
+				split: [
+					{ accountId: 'split-a', percent: 33 },
+					{ accountId: 'split-b', percent: 33 },
+					{ accountId: 'split-c', percent: 33 },
+					{ accountId: 'split-r', remainder: true },
+				],
+			},
+		},
+		{
+			name: 'nine-fractional-near-100',
+			code: {
+				split: [
+					{ accountId: 'split-a', percent: 11.115 },
+					{ accountId: 'split-b', percent: 11.115 },
+					{ accountId: 'split-c', percent: 11.115 },
+					{ accountId: 'materials', percent: 11.115 },
+					{ accountId: 'rent', percent: 11.115 },
+					{ accountId: 'interest', percent: 11.115 },
+					{ accountId: 'credit-losses', percent: 11.115 },
+					{ accountId: 'equipment', percent: 11.115 },
+					{ accountId: 'loan', percent: 11.075 },
+					{ accountId: 'split-r', remainder: true },
+				],
+			},
+		},
+		{
+			name: 'sixty-percent-remainder',
+			code: {
+				split: [
+					{ accountId: 'split-a', percent: 60 },
+					{ accountId: 'split-r', remainder: true },
+				],
+			},
+		},
+		{
+			name: 'two-ten-percent-remainder',
+			code: {
+				split: [
+					{ accountId: 'split-a', percent: 10 },
+					{ accountId: 'split-b', percent: 10 },
+					{ accountId: 'split-r', remainder: true },
+				],
+			},
+		},
+	]
+	const amounts = ['-1', '-2', '-3', '-4', '-5', '-7', '-10', '-99', '-100', '-1001', '-1000000', '1', '2', '3', '100', '1000000']
+	const cases = splitConfigs.flatMap(({ code }) => amounts.map((rowAmount) => ({ code, rowAmount })))
+	const splitRes = await fetch(`${url}/test/split-invariants`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ cases }),
+	})
+	assert.equal(splitRes.status, 200)
+	const { results } = await splitRes.json()
+	assert.equal(results.length, cases.length)
+
+	for (let i = 0; i < cases.length; i++) {
+		const { rowAmount } = cases[i]
+		const lines = results[i]
+		const expectedTotal = -BigInt(rowAmount)
+		assert.ok(lines.length >= 1, `case ${i} (${rowAmount}) produced no lines`)
+		let sum = 0n
+		for (const item of lines) {
+			const amt = BigInt(item.amount)
+			assert.notEqual(amt, 0n, `case ${i} (${rowAmount}) emitted zero line`)
+			assert.equal(amt > 0n, expectedTotal > 0n, `case ${i} (${rowAmount}) flipped sign: ${JSON.stringify(lines)}`)
+			sum += amt
+		}
+		assert.equal(sum, expectedTotal, `case ${i} (${rowAmount}) did not conserve total: ${JSON.stringify(lines)}`)
+	}
+
+	// Spot-check the two concrete counterexamples:
+	// -2 with 33%/33%/33%/remainder -> [1, 1] (no -1 remainder!)
+	const twoCentResult = results[amounts.indexOf('-2')]
+	assert.deepEqual(twoCentResult, [
+		{ accountId: 'split-a', amount: '1' },
+		{ accountId: 'split-b', amount: '1' },
+	])
+	// -1000000 with 8x11.115% + 11.075% + remainder -> remainder is +50, not -400!
+	const millionOffset = amounts.length + amounts.indexOf('-1000000')
+	const millionRemainder = results[millionOffset].find((item) => item.accountId === 'split-r')
+	assert.equal(millionRemainder.amount, '50')
+
+	// End-to-end check: save the 33%/33%/33%/remainder rule and post a -$0.02 bank CSV row via acceptSuggestion.
+	await owner.call('upsert_accounting_scenario', {
+		id: 'small-split-rule', expectedRevision: 0, title: 'Small split rule',
+		rule: 'Split tiny charges cleanly without sign flips.', confirmedBy: 'Owner', confirmedOn: '2026-03-01',
+		checks: [{
+			key: 'three-way', kind: 'statement_rule', accountId: 'cash',
+			match: { descriptionIncludes: ['micro fee'] },
+			code: {
+				split: [
+					{ accountId: 'split-a', percent: 33 },
+					{ accountId: 'split-b', percent: 33 },
+					{ accountId: 'split-c', percent: 33 },
+					{ accountId: 'split-r', remainder: true },
+				],
+			},
+		}],
+	})
+	const csv = 'Date,Description,Amount\n2026-03-05,MICRO FEE,-0.02\n'
+	const mapping = { date: 'Date', description: 'Description', amount: { kind: 'signed', column: 'Amount' } }
+	const preview = await owner.call('import_bank_csv', { mode: 'preview', accountId: 'cash', csv, mapping })
+	assert.equal(preview.rows[0].suggestion.tier, 'rule')
+	assert.deepEqual(preview.rows[0].suggestion.lines, [
+		{ accountId: 'split-a', amount: '1' },
+		{ accountId: 'split-b', amount: '1' },
+	])
+})

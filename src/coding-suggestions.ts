@@ -135,7 +135,15 @@ export async function loadAccountHistory(db: D1Database, accountId: string, befo
 	return history
 }
 
-/** Computes exact integer counterpart lines for a coding rule given the statement row's signed amount. */
+const SPLIT_PERCENT_SCALE = 1_000_000
+const SPLIT_WEIGHT_DENOM = 100_000_000n
+
+/**
+ * Computes exact integer counterpart lines for a coding rule given the statement
+ * row's signed amount. Guarantees exact sum conservation (`sum === -rowAmount`)
+ * and same-sign lines (never flipping the remainder line's sign on small amounts
+ * or high-precision percentage splits).
+ */
 export function buildCodeLines(code: StatementCode, rowAmount: string): SuggestedLine[] {
 	const counterpartTotal = -BigInt(rowAmount)
 	if (code.offsetAccountId) {
@@ -148,37 +156,84 @@ export function buildCodeLines(code: StatementCode, rowAmount: string): Suggeste
 	const split = code.split!
 	const absTotal = counterpartTotal < 0n ? -counterpartTotal : counterpartTotal
 	const sign = counterpartTotal < 0n ? -1n : 1n
-	let allocated = 0n
-	const lines: SuggestedLine[] = []
-	let remainderLine: (typeof split)[number] | undefined
 
-	for (const part of split) {
+	type PercentPart = Extract<(typeof split)[number], { percent: number }>
+	type RemainderPart = Extract<(typeof split)[number], { remainder: true }>
+	const percentParts: { part: PercentPart; index: number; weight: bigint }[] = []
+	let remainderLine: RemainderPart | undefined
+
+	for (const [index, part] of split.entries()) {
 		if ('remainder' in part) {
 			remainderLine = part
 			continue
 		}
-		const bps = BigInt(Math.round(part.percent * 100))
-		const absPart = (absTotal * bps + 5000n) / 10000n
-		const partAmount = absPart * sign
-		allocated += partAmount
-		if (partAmount !== 0n) {
+		percentParts.push({
+			part,
+			index,
+			weight: BigInt(Math.round(part.percent * SPLIT_PERCENT_SCALE)),
+		})
+	}
+
+	// Ensure quantized weights never exceed 100% (SPLIT_WEIGHT_DENOM), preserving
+	// sum(floor_i) <= absTotal even when many fractional percents sum near 100%.
+	let totalWeight = percentParts.reduce((sum, item) => sum + item.weight, 0n)
+	if (totalWeight > SPLIT_WEIGHT_DENOM) {
+		const byWeightDesc = [...percentParts].sort((a, b) => (a.weight > b.weight ? -1 : a.weight < b.weight ? 1 : b.index - a.index))
+		for (let i = 0; totalWeight > SPLIT_WEIGHT_DENOM && i < byWeightDesc.length; i++) {
+			const excess = totalWeight - SPLIT_WEIGHT_DENOM
+			const trim = byWeightDesc[i]!.weight > excess ? excess : byWeightDesc[i]!.weight
+			byWeightDesc[i]!.weight -= trim
+			totalWeight -= trim
+		}
+	}
+
+	const allocations = percentParts.map((item) => {
+		const numerator = absTotal * item.weight
+		const floor = numerator / SPLIT_WEIGHT_DENOM
+		const rem = numerator % SPLIT_WEIGHT_DENOM
+		const roundedUp = rem * 2n >= SPLIT_WEIGHT_DENOM
+		return {
+			...item,
+			absAmount: floor + (roundedUp ? 1n : 0n),
+			rem,
+			roundedUp,
+		}
+	})
+
+	// If independent half-up rounding overshoots absTotal (e.g. small minor-unit
+	// amounts), roll back the lines that rounded up by the smallest fraction first.
+	let absAllocated = allocations.reduce((sum, item) => sum + item.absAmount, 0n)
+	if (absAllocated > absTotal) {
+		const roundedUpLines = allocations
+			.filter((item) => item.roundedUp)
+			.sort((a, b) => (a.rem < b.rem ? -1 : a.rem > b.rem ? 1 : b.index - a.index))
+		for (const item of roundedUpLines) {
+			if (absAllocated <= absTotal) break
+			item.absAmount -= 1n
+			absAllocated -= 1n
+		}
+	}
+
+	const lines: SuggestedLine[] = []
+	for (const { part, absAmount } of allocations) {
+		if (absAmount !== 0n) {
 			const mergedCoding = code.coding || part.coding ? { ...(code.coding ?? {}), ...(part.coding ?? {}) } : undefined
 			lines.push({
 				accountId: part.accountId,
-				amount: partAmount.toString(),
+				amount: (absAmount * sign).toString(),
 				...(mergedCoding ? { coding: mergedCoding } : {}),
 			})
 		}
 	}
 	if (remainderLine) {
-		const remAmount = counterpartTotal - allocated
-		if (remAmount !== 0n || lines.length === 0) {
+		const remAbs = absTotal - absAllocated
+		if (remAbs !== 0n || lines.length === 0) {
 			const mergedCoding = code.coding || remainderLine.coding
 				? { ...(code.coding ?? {}), ...(remainderLine.coding ?? {}) }
 				: undefined
 			lines.push({
 				accountId: remainderLine.accountId,
-				amount: remAmount.toString(),
+				amount: (remAbs * sign).toString(),
 				...(mergedCoding ? { coding: mergedCoding } : {}),
 			})
 		}
