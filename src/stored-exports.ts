@@ -2,7 +2,9 @@ import { z } from 'zod'
 import { type Actor, currentActor } from './actor'
 import { currentBooks, LedgerError } from './core'
 import { type exportCsvSchema, fiscalYearRange, mayReadTaxIds, type yearEndPackageSchema } from './exports'
-import { documentStatements, downloadUrl, hex, newId, objectKey, requireBucket } from './storage'
+import { hex, shortText } from './shared'
+import { grantNameSql } from './sql'
+import { documentStatements, downloadUrl, newId, objectKey, requireBucket } from './storage'
 
 /**
  * Stored exports. An export is kept as a document when the Books cannot
@@ -74,7 +76,7 @@ const storedExportSelect = `
 		close.period_end AS periodEnd, close.reopened_at AS closeReopenedAt, stored.file_name AS fileName, stored.status,
 		stored.journal_lines AS journalLines, stored.rows_written AS rowsWritten, stored.document_id AS documentId,
 		doc.sha256, doc.size, doc.purged_at AS purgedAt, stored.failure, stored.started_at AS startedAt,
-		stored.started_by AS startedById, (SELECT name FROM access_grants WHERE id = stored.started_by) AS startedByName,
+		stored.started_by AS startedById, ${grantNameSql('stored.started_by')} AS startedByName,
 		stored.finished_at AS finishedAt
 	FROM stored_exports AS stored
 	JOIN period_closes AS close ON close.id = stored.close_id
@@ -323,7 +325,7 @@ export async function storedExportOf(db: D1Database, bucket: R2Bucket | undefine
 	}
 }
 
-export const getStoredExportSchema = z.strictObject({ exportId: z.string().trim().min(1).max(200) })
+export const getStoredExportSchema = z.strictObject({ exportId: shortText })
 
 /** A stored export or its build, with the rows written so far. */
 export async function getStoredExport(db: D1Database, bucket: R2Bucket | undefined, exportId: string) {

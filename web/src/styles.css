@@ -106,39 +106,6 @@
 	}
 }
 
-@utility border-thin {
-	border-style: var(--books-border-style);
-	border-width: var(--books-border-width);
-}
-@utility border-b-thin {
-	border-bottom-style: var(--books-border-style);
-	border-bottom-width: var(--books-border-width);
-}
-@utility border-l-thin {
-	border-left-style: var(--books-border-style);
-	border-left-width: var(--books-border-width);
-}
-@utility border-r-thin {
-	border-right-style: var(--books-border-style);
-	border-right-width: var(--books-border-width);
-}
-@utility border-t-thin {
-	border-top-style: var(--books-border-style);
-	border-top-width: var(--books-border-width);
-}
-@utility border-b-emphasis {
-	border-bottom-style: var(--books-border-style);
-	border-bottom-width: var(--books-border-width-emphasis);
-}
-@utility border-style-dashed {
-	border-style: var(--books-border-style-dashed);
-}
-@utility divide-y-thin {
-	& > :not(:last-child) {
-		border-bottom-style: var(--books-border-style);
-		border-bottom-width: var(--books-border-width);
-	}
-}
 @utility ring-focus {
 	box-shadow: 0 0 0 var(--books-focus-width) var(--books-color-ring);
 }
@@ -150,10 +117,6 @@
 }
 @utility decoration-trigger {
 	text-decoration-thickness: var(--books-decoration-thickness-trigger);
-}
-
-@utility tabular {
-	font-variant-numeric: var(--books-numerals-tabular);
 }
 
 /* A thin scrollbar that stays out of the way of the rows. */

@@ -96,7 +96,7 @@ export function Sheet<Row>({
 	const firstPinned = Math.min(...pinnedRight.keys())
 	const pin = (col: number) =>
 		pinnedRight.has(col)
-			? { className: cn('sticky z-[5]', col === firstPinned && 'border-l-thin border-l-border'), style: { right: `${pinnedRight.get(col)}rem` } }
+			? { className: cn('sticky z-[5]', col === firstPinned && 'border-l border-l-border'), style: { right: `${pinnedRight.get(col)}rem` } }
 			: null
 	const lastRow = rows.length - 1
 	const lastCol = columns.length - 1
@@ -348,7 +348,7 @@ export function Sheet<Row>({
 					className="group/sheet w-full min-w-max outline-none select-none"
 				>
 					<div role="rowgroup" className="bg-card sticky top-0 z-20">
-						<div ref={header} role="row" aria-rowindex={1} className="grid border-b-thin text-compact" style={{ gridTemplateColumns: template, height: HEAD }}>
+						<div ref={header} role="row" aria-rowindex={1} className="grid border-b text-compact" style={{ gridTemplateColumns: template, height: HEAD }}>
 							{columns.map((column, col) => (
 								<div
 									key={column.id}
@@ -363,7 +363,7 @@ export function Sheet<Row>({
 									}}
 									style={pin(col)?.style}
 									className={cn(
-										'text-muted-foreground hover:bg-muted bg-card flex cursor-default items-center truncate border-r-thin border-r-border/70 px-3 font-medium last:border-r-0',
+										'text-muted-foreground hover:bg-muted bg-card flex cursor-default items-center truncate border-r border-r-border/70 px-3 font-medium last:border-r-0',
 										column.align === 'end' && 'justify-end',
 										pin(col)?.className,
 										box && col >= box.left && col <= box.right && 'text-foreground bg-muted',
@@ -373,13 +373,13 @@ export function Sheet<Row>({
 								</div>
 							))}
 						</div>
-						<div role="row" aria-rowindex={2} aria-label="Total of the rows" className="bg-muted grid border-b-thin text-detail font-medium" style={{ gridTemplateColumns: template, height: HEAD }}>
+						<div role="row" aria-rowindex={2} aria-label="Total of the rows" className="bg-muted grid border-b text-detail font-medium" style={{ gridTemplateColumns: template, height: HEAD }}>
 							{columns.map((column, col) => (
 								<div
 									key={column.id}
 									role="gridcell"
 									style={pin(col)?.style}
-									className={cn('tabular flex min-w-0 items-center truncate border-r-thin border-r-border/70 px-3 last:border-r-0', column.align === 'end' && 'justify-end', pin(col) && 'bg-muted', pin(col)?.className)}
+									className={cn('tabular-nums flex min-w-0 items-center truncate border-r border-r-border/70 px-3 last:border-r-0', column.align === 'end' && 'justify-end', pin(col) && 'bg-muted', pin(col)?.className)}
 								>
 									{totals[column.id]}
 								</div>
@@ -429,7 +429,7 @@ export function Sheet<Row>({
 										role="row"
 										aria-rowindex={item.index + 3}
 										aria-selected={selected || undefined}
-										className={cn('group/row absolute inset-x-0 grid border-b-thin border-b-border/80', selected ? 'bg-selection shadow-selection' : 'bg-card hover:bg-muted')}
+										className={cn('group/row absolute inset-x-0 grid border-b border-b-border/80', selected ? 'bg-selection shadow-selection' : 'bg-card hover:bg-muted')}
 										style={{ gridTemplateColumns: template, height: ROW, transform: `translateY(${item.index * ROW}px)` }}
 									>
 										{columns.map((column, col) => {
@@ -446,8 +446,8 @@ export function Sheet<Row>({
 													aria-selected={inRange}
 													data-cell={`${item.index}:${col}`}
 													className={cn(
-														'relative flex min-w-0 cursor-cell items-center gap-1.5 border-r-thin border-r-border/50 px-3 whitespace-nowrap last:border-r-0',
-														column.align === 'end' && 'tabular justify-end',
+														'relative flex min-w-0 cursor-cell items-center gap-1.5 border-r border-r-border/50 px-3 whitespace-nowrap last:border-r-0',
+														column.align === 'end' && 'tabular-nums justify-end',
 														pinned && 'bg-inherit',
 														pinned?.className,
 														inRange && !isActive && 'bg-range',
@@ -468,7 +468,7 @@ export function Sheet<Row>({
 				</div>
 				{empty && !rows.length ? <div className="sticky left-0 w-full">{empty}</div> : null}
 			</div>
-			<div className="bg-background text-muted-foreground flex h-8 shrink-0 items-center gap-4 border-t-thin px-3 text-xs sm:px-4">
+			<div className="bg-background text-muted-foreground flex h-8 shrink-0 items-center gap-4 border-t px-3 text-xs sm:px-4">
 				<span className="shrink-0">{status}</span>
 				{active ? (
 					<span className="min-w-0 flex-1 truncate" title={copyText(active.row, active.column)}>

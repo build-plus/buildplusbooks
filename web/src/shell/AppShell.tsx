@@ -60,7 +60,7 @@ export function AppShell() {
 								<Sidebar className="relative w-64 shadow-xl" onClose={() => setDrawer(false)} />
 							</div>
 						) : null}
-						<div className="bg-card flex min-w-0 flex-1 flex-col border-l-thin md:shadow-sidebar">
+						<div className="bg-card flex min-w-0 flex-1 flex-col border-l md:shadow-sidebar">
 							<Outlet />
 						</div>
 					</div>
@@ -113,7 +113,7 @@ function Sidebar({ className, onClose }: { className?: string; onClose?: () => v
 					</ul>
 				))}
 			</div>
-			<div className="shrink-0 space-y-2 border-t-thin px-4 py-3">
+			<div className="shrink-0 space-y-2 border-t px-4 py-3">
 				<VersionNotice />
 				{books.books.productFeedback ? <FeedbackTrigger /> : null}
 				<form method="post" action="/ledger/logout">
@@ -153,7 +153,7 @@ export function Layout({
 	})
 	return (
 		<div className="flex h-full min-h-0 w-full flex-col">
-			<header className="bg-card flex h-14 w-full shrink-0 items-center gap-3 border-b-thin px-4 sm:gap-4 sm:px-6">
+			<header className="bg-card flex h-14 w-full shrink-0 items-center gap-3 border-b px-4 sm:gap-4 sm:px-6">
 				<button
 					type="button"
 					onClick={toggle}

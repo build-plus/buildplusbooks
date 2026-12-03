@@ -1,11 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bot, Copy, User } from 'lucide-react'
+import { Bot, User } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { type AccessGrant, accessQuery, changeRole, type InviteResult, invitePerson, renewInvite, revokeGrant } from '../lib/api'
 import { shortDate } from '../lib/format'
-import { secondaryButton } from '../ui/parts'
+import { CopyField, errorText, inputClass, primaryButton, secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
-import { errorText, inputClass, primaryButton } from './SignInSection'
 
 const ROLES = [
 	{ value: 'viewer', label: 'Viewer', detail: 'reads the Books' },
@@ -261,30 +260,16 @@ function InviteForm({
 
 /** The result of an invite. The link shows here once: the Books keep only its hash. */
 function Invited({ result }: { result: InviteResult }) {
-	const [copied, setCopied] = useState(false)
 	if (!result.invite) {
-		return <p className="mt-3 text-[13px]">{result.grant?.personName ?? result.grant?.name} has the role {result.grant?.role} from their next sign-in.</p>
+		return <p className="mt-3 text-detail">{result.grant?.personName ?? result.grant?.name} has the role {result.grant?.role} from their next sign-in.</p>
 	}
-	const link = result.invite.link
 	return (
-		<div className="bg-muted mt-3 rounded-lg border p-3 text-[13px]">
+		<div className="bg-muted mt-3 rounded-lg border p-3 text-detail">
 			<p className="font-medium">
 				Invite for {result.grant?.name}. {result.emailed ? 'The Books sent the link by email.' : 'Send this link to them.'} It shows once.
 			</p>
 			{result.emailError ? <p className="text-destructive mt-1 text-xs">Email was not sent: {result.emailError}</p> : null}
-			<div className="mt-2 flex items-center gap-2">
-				<input aria-label="Invite link" readOnly value={link} onFocus={(event) => event.target.select()} className={`${inputClass} flex-1 font-mono text-xs`} />
-				<button
-					type="button"
-					className={secondaryButton}
-					onClick={() => {
-						void navigator.clipboard.writeText(link).then(() => setCopied(true))
-					}}
-				>
-					<Copy className="size-3.5" />
-					{copied ? 'Copied' : 'Copy'}
-				</button>
-			</div>
+			<CopyField label="Invite link" value={result.invite.link} copiedMessage="Invite link copied." />
 		</div>
 	)
 }

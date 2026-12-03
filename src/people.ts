@@ -4,7 +4,7 @@ import { type Actor, currentActor, roles } from './actor'
 import { LedgerError } from './core'
 import { emailOf, type MailSender } from './mail'
 import { endMcpOAuthOfGrantStatements } from './mcp-oauth'
-import { randomSecret, sha256 } from './session'
+import { longText, matchDbError, randomSecret, sha256, shortText as text } from './shared'
 
 /**
  * The people who sign in to the Books in the browser. An owner invites a
@@ -19,12 +19,11 @@ const inviteSeconds = 7 * 24 * 60 * 60
 const setupSeconds = 15 * 60
 const setupNote = 'The owner account, made at /ledger/setup with the owner token.'
 
-const text = z.string().trim().min(1).max(200)
 export const invitePersonSchema = z.strictObject({
 	name: text,
 	role: z.enum(roles),
 	email: z.string().trim().max(254).optional(),
-	note: z.string().trim().min(1).max(2000).optional(),
+	note: longText.optional(),
 	personId: text.optional(),
 })
 
@@ -90,29 +89,40 @@ export async function grantOfPerson(db: D1Database, personId: string) {
 	`).bind(personId).first<Actor>()
 }
 
-async function sendInviteEmail(
+async function deliverInvite(
+	db: D1Database,
+	grantId: string,
+	input: { name: string; role: Actor['role']; email: string | null; code: string; expiresAt: string },
 	context: { origin: string; send: MailSender | null },
-	input: { name: string; role: Actor['role']; email: string | null; link: string },
 ) {
-	if (!input.email || !context.send) return { emailed: false, emailError: undefined as string | undefined }
-	try {
-		await context.send({
-			to: input.email,
-			subject: 'Your invite to the Books',
-			text: [
-				`${input.name}, you are invited to the Books at ${context.origin} with the role ${input.role}.`,
-				'',
-				'Open this link to register a passkey and sign in. It works once, for 7 days:',
-				input.link,
-				'',
-				'If you did not expect this invite, ignore this message.',
-			].join('\n'),
-		})
-		return { emailed: true, emailError: undefined as string | undefined }
-	} catch (error) {
-		console.error('The invite email was not sent.', error)
-		const detail = error instanceof Error && error.message.trim() ? error.message.trim().slice(0, 200) : 'The mail provider refused the message.'
-		return { emailed: false, emailError: detail }
+	const link = context.origin + '/ledger/invite/' + input.code
+	let emailed = false
+	let emailError: string | undefined
+	if (input.email && context.send) {
+		try {
+			await context.send({
+				to: input.email,
+				subject: 'Your invite to the Books',
+				text: [
+					`${input.name}, you are invited to the Books at ${context.origin} with the role ${input.role}.`,
+					'',
+					'Open this link to register a passkey and sign in. It works once, for 7 days:',
+					link,
+					'',
+					'If you did not expect this invite, ignore this message.',
+				].join('\n'),
+			})
+			emailed = true
+		} catch (error) {
+			console.error('The invite email was not sent.', error)
+			emailError = error instanceof Error && error.message.trim() ? error.message.trim().slice(0, 200) : 'The mail provider refused the message.'
+		}
+	}
+	return {
+		grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(),
+		invite: { link, expiresAt: input.expiresAt },
+		emailed,
+		...(emailError ? { emailError } : {}),
 	}
 }
 
@@ -132,15 +142,10 @@ export async function invitePerson(
 	const actor = currentActor()
 	const grantId = crypto.randomUUID()
 	const grant = await grantStatement(db, { id: grantId, name: input.name, role: input.role, note: input.note, grantedBy: actor.id })
-	const read = () => db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>()
-	const refused = (error: unknown) => {
-		const message = error instanceof Error ? error.message : ''
-		if (message.includes('access_grant_invalid')) return new LedgerError('Only an owner with access can invite a person.', 403)
-		if (message.includes('person_has_grant')) {
-			return new LedgerError('This person has a grant with access. Revoke it with revoke_access first, then give the new role.', 409)
-		}
-		return error
-	}
+	const inviteErrors = [
+		['access_grant_invalid', 'Only an owner with access can invite a person.', 403],
+		['person_has_grant', 'This person has a grant with access. Revoke it with revoke_access first, then give the new role.'],
+	] as const
 	if (input.personId) {
 		const person = await db.prepare('SELECT id FROM people WHERE id = ?1').bind(input.personId).first()
 		if (!person) throw new LedgerError('This person does not exist. Read list_access for the people of the Books.', 404)
@@ -152,24 +157,17 @@ export async function invitePerson(
 					.bind(grantId, input.personId, new Date().toISOString(), actor.id),
 			])
 		} catch (error) {
-			throw refused(error)
+			matchDbError(error, inviteErrors)
 		}
-		return { grant: await read(), invite: null, emailed: false }
+		return { grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(), invite: null, emailed: false }
 	}
 	const invite = await inviteStatement(db, { grantId, email, createdBy: actor.id, seconds: inviteSeconds })
 	try {
 		await db.batch([grant, invite.statement])
 	} catch (error) {
-		throw refused(error)
+		matchDbError(error, inviteErrors)
 	}
-	const link = context.origin + '/ledger/invite/' + invite.code
-	const delivery = await sendInviteEmail(context, { name: input.name, role: input.role, email, link })
-	return {
-		grant: await read(),
-		invite: { link, expiresAt: invite.expiresAt },
-		emailed: delivery.emailed,
-		...(delivery.emailError ? { emailError: delivery.emailError } : {}),
-	}
+	return deliverInvite(db, grantId, { name: input.name, role: input.role, email, code: invite.code, expiresAt: invite.expiresAt }, context)
 }
 
 export const changeRoleSchema = z.strictObject({ grantId: text, role: z.enum(roles) })
@@ -235,19 +233,9 @@ async function replaceInviteGrant(
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
-		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
-			throw new LedgerError('Only an owner with access changes access.', 403)
-		}
-		throw error
+		matchDbError(error, [[/access_grant_(?:invalid|fixed)/, 'Only an owner with access changes access.', 403]])
 	}
-	const link = context.origin + '/ledger/invite/' + code
-	const delivery = await sendInviteEmail(context, { name: grant.name, role: next.role, email: next.email, link })
-	return {
-		grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(),
-		invite: { link, expiresAt },
-		emailed: delivery.emailed,
-		...(delivery.emailError ? { emailError: delivery.emailError } : {}),
-	}
+	return deliverInvite(db, grantId, { name: grant.name, role: next.role, email: next.email, code, expiresAt }, context)
 }
 
 /**
@@ -285,13 +273,10 @@ export async function changeRole(
 				.bind(grantId, grant.personId, now, actor.id),
 		])
 	} catch (error) {
-		if (error instanceof Error && error.message.includes('person_has_grant')) {
-			throw new LedgerError('This person already received another grant concurrently. Reload access and try again.', 409)
-		}
-		if (error instanceof Error && /access_grant_(?:invalid|fixed)/.test(error.message)) {
-			throw new LedgerError('Only an owner with access changes a role.', 403)
-		}
-		throw error
+		matchDbError(error, [
+			['person_has_grant', 'This person already received another grant concurrently. Reload access and try again.'],
+			[/access_grant_(?:invalid|fixed)/, 'Only an owner with access changes a role.', 403],
+		])
 	}
 	return { grant: await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grantId).first<GrantRow>(), invite: null, emailed: false }
 }
@@ -464,9 +449,6 @@ export async function setEmail(db: D1Database, personId: string, email: string |
 	try {
 		await db.prepare('UPDATE people SET email = ?1 WHERE id = ?2').bind(email, personId).run()
 	} catch (error) {
-		if (error instanceof Error && error.message.includes('UNIQUE')) {
-			throw new LedgerError('Another person of these Books has this email address.', 409)
-		}
-		throw error
+		matchDbError(error, [['UNIQUE', 'Another person of these Books has this email address.']])
 	}
 }

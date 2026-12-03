@@ -7,7 +7,7 @@ import { useBooks } from '../lib/books'
 import { cn, longDate } from '../lib/format'
 import { periodRange } from '../lib/period'
 import { type PageTab, TabbedPage } from '../shell/TabbedPage'
-import { secondaryButton } from '../ui/parts'
+import { inputClass, ProgressBar, secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 
 /** A stored export or its build, with a bar of the rows written against the Journal Lines of its dates. */
@@ -28,7 +28,6 @@ function StoredExport({ item }: { item: StoredExportRow }) {
 					</p>
 				</div>
 				<PromptSuggestion
-					variant="icon"
 					context={{
 						request: 'Check the status of this Build Plus Books export. Explain which closed period it covers and whether the file is available.',
 						subject: `Export ID ${JSON.stringify(item.id)}, period ending ${item.close.periodEnd}`,
@@ -36,18 +35,7 @@ function StoredExport({ item }: { item: StoredExportRow }) {
 				/>
 				{item.status === 'stored' && item.document ? <DownloadButton documentId={item.document.id} fileName={item.fileName} disabled={item.document.purged} /> : null}
 			</div>
-			{item.status === 'building' ? (
-				<div
-					role="progressbar"
-					aria-label={`Build of ${item.fileName}`}
-					aria-valuemin={0}
-					aria-valuemax={100}
-					aria-valuenow={part === null ? undefined : Math.round(part * 100)}
-					className="bg-muted mt-1.5 h-1.5 w-full overflow-hidden rounded-full"
-				>
-					<div className={cn('bg-foreground h-full rounded-full', part === null && 'w-1/3 animate-pulse')} style={part === null ? undefined : { width: `${part * 100}%` }} />
-				</div>
-			) : null}
+			{item.status === 'building' ? <ProgressBar value={part} label={`Build of ${item.fileName}`} className="mt-1.5" /> : null}
 		</li>
 	)
 }
@@ -66,7 +54,7 @@ const REPORTS: Report[] = [
 	{ id: 'payables-aging', label: 'Payables aging', dates: 'asOf' },
 ]
 
-const input = 'bg-card h-8 rounded-md border-thin px-2.5 text-detail tabular-nums'
+const input = `${inputClass} tabular-nums`
 const label = 'text-muted-foreground flex flex-col gap-1 text-xs'
 
 /** The fiscal year that ends in `year`, as its first and last day. */

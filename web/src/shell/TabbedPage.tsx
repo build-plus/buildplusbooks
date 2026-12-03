@@ -25,7 +25,7 @@ export function TabbedPage({ title, path, tabs, width = 'max-w-2xl', actions }: 
 	if (!open) return <Navigate to={path} replace />
 	return (
 		<Layout title={title} titleTo={path} crumbs={open === first ? [] : [{ label: open.label }]} actions={actions}>
-			<nav aria-label={title} className="flex shrink-0 gap-5 overflow-x-auto overflow-y-hidden border-b-thin px-4 whitespace-nowrap [scrollbar-width:none] sm:px-6">
+			<nav aria-label={title} className="flex shrink-0 gap-5 overflow-x-auto overflow-y-hidden border-b px-4 whitespace-nowrap [scrollbar-width:none] sm:px-6">
 				{tabs.map((tab) => (
 					<NavLink
 						key={tab.id}
@@ -33,12 +33,12 @@ export function TabbedPage({ title, path, tabs, width = 'max-w-2xl', actions }: 
 						end
 						replace
 						className={cn(
-							'-mb-(--books-border-width) flex h-10 shrink-0 items-center gap-1.5 border-b-emphasis text-detail transition-colors',
+							'-mb-(--books-border-width) flex h-10 shrink-0 items-center gap-1.5 border-b-2 text-detail transition-colors',
 							tab === open ? 'border-foreground text-foreground font-medium' : 'text-muted-foreground hover:text-foreground border-clear',
 						)}
 					>
 						{tab.label}
-						{tab.count ? <span className="text-muted-foreground tabular text-caption font-normal">{tab.count.toLocaleString()}</span> : null}
+						{tab.count ? <span className="text-muted-foreground tabular-nums text-caption font-normal">{tab.count.toLocaleString()}</span> : null}
 					</NavLink>
 				))}
 			</nav>

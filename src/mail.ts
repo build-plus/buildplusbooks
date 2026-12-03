@@ -1,20 +1,12 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import type { MailProvider, MailView } from './browser-types'
-import { LedgerError } from './core'
+import { decryptAesGcm, deriveHkdfAesKey, encryptAesGcm, LedgerError, matchDbError } from './shared'
 
 /**
- * Email from the Books: sign-in codes and invite links. An owner chooses the
- * provider and the sender address in Settings:
- * - Cloudflare, the default: a `send_email` binding named EMAIL. It needs a
- *   domain on Cloudflare DNS that is set up for Email Sending. On Workers
- *   Free it sends only to addresses that the owner verified at Cloudflare.
- * - Resend: an API key. It works with a domain at any DNS host and sends to
- *   anyone.
- * - Off.
- * Before an owner saves a setting, the Worker reads LEDGER_MAIL_FROM and
- * RESEND_API_KEY from its environment. With no sender, the sign-in page
- * offers no codes, and the owner sends each invite link themself.
+ * Email delivery for sign-in codes and invites. Owners choose Cloudflare
+ * (EMAIL binding), Resend (encrypted API key), or Off in Settings; otherwise
+ * falls back to LEDGER_MAIL_FROM / RESEND_API_KEY env vars.
  */
 
 export type MailEnv = {
@@ -32,7 +24,6 @@ export type Mail = { to: string; subject: string; text: string }
 export type MailSender = (mail: Mail) => Promise<void>
 
 const localHosts = ['127.0.0.1', 'localhost', '[::1]']
-const encoder = new TextEncoder()
 
 /** A trimmed, lower-case email address, or null when the text is not one. */
 export function emailOf(value: unknown) {
@@ -41,34 +32,16 @@ export function emailOf(value: unknown) {
 	return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null
 }
 
-const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
-const fromBase64 = (text: string) => Uint8Array.from(atob(text), (character) => character.charCodeAt(0))
+const secretKey = (ownerToken: string) => deriveHkdfAesKey(ownerToken, 'mail-secret-v1', ['encrypt', 'decrypt'])
 
-/** The AES-GCM key of the saved Resend API key, which HKDF derives from the owner token. */
-async function secretKey(ownerToken: string) {
-	const base = await crypto.subtle.importKey('raw', encoder.encode(ownerToken), 'HKDF', false, ['deriveKey'])
-	return crypto.subtle.deriveKey(
-		{ name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('build-plus-books'), info: encoder.encode('mail-secret-v1') },
-		base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
-	)
-}
-
-async function encryptSecret(ownerToken: string, secret: string) {
-	const iv = crypto.getRandomValues(new Uint8Array(12))
-	const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await secretKey(ownerToken), encoder.encode(secret))
-	return 'v1.' + base64(iv) + '.' + base64(new Uint8Array(cipher))
-}
+const encryptSecret = async (ownerToken: string, secret: string) =>
+	encryptAesGcm(await secretKey(ownerToken), secret, 'v1')
 
 /** The saved secret, or null when the owner token that encrypted it has changed. */
 async function decryptSecret(ownerToken: string, stored: string) {
-	try {
-		const [version, iv, cipher] = stored.split('.')
-		if (version !== 'v1' || !iv || !cipher) return null
-		const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(iv) }, await secretKey(ownerToken), fromBase64(cipher))
-		return new TextDecoder().decode(plain)
-	} catch {
-		return null
-	}
+	const [version, iv, cipher] = stored.split('.')
+	if (version !== 'v1' || !iv || !cipher) return null
+	return decryptAesGcm(await secretKey(ownerToken), iv, cipher)
 }
 
 /** The message of a provider that refused an email, with its error code when it gives one. */
@@ -171,9 +144,6 @@ export async function saveMailSettings(env: MailEnv, input: z.infer<typeof mailS
 				: []),
 		])
 	} catch (error) {
-		if (error instanceof Error && /mail_(?:settings|secret)_actor_invalid/.test(error.message)) {
-			throw new LedgerError('Only an owner with access changes how the Books send email.', 403)
-		}
-		throw error
+		matchDbError(error, [[/mail_(?:settings|secret)_actor_invalid/, 'Only an owner with access changes how the Books send email.', 403]])
 	}
 }

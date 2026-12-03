@@ -9,7 +9,7 @@ import { monthOf, type Period, PERIOD_CHOICES, periodLabel } from '../lib/period
 import { EmptyState } from '../ui/PromptSuggestion'
 import { CLASS_LABELS, type Column, isPinned, type Pins, type View } from './model'
 
-const popup = 'bg-card text-foreground origin-(--transform-origin) rounded-lg border-thin p-1 shadow-lg outline-none data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 transition-opacity duration-100'
+const popup = 'bg-card text-foreground origin-(--transform-origin) rounded-lg border p-1 shadow-lg outline-none data-[starting-style]:opacity-0 data-[ending-style]:opacity-0 transition-opacity duration-100'
 const menuRow = 'flex h-8 w-full cursor-default items-center gap-2 rounded-md px-2 text-left text-detail outline-none select-none data-[highlighted]:bg-accent hover:bg-accent'
 
 /** A word of the sentence that the viewer can change, as in Build Plus: underlined with dashes. */
@@ -79,7 +79,7 @@ function PeriodMenu({ books, period, onPeriod, latestOutsidePeriod }: { books: B
 							) : null}
 						</ul>
 						<form
-							className="mt-1 grid grid-cols-2 gap-2 border-t-thin px-2 pt-3 pb-2"
+							className="mt-1 grid grid-cols-2 gap-2 border-t px-2 pt-3 pb-2"
 							onSubmit={(event) => {
 								event.preventDefault()
 								if (from || to) choose({ id: 'custom', from: from || undefined, to: to || undefined })
@@ -87,11 +87,11 @@ function PeriodMenu({ books, period, onPeriod, latestOutsidePeriod }: { books: B
 						>
 							<label className="text-muted-foreground flex flex-col gap-1 text-caption font-medium">
 								From
-								<input type="date" value={from} max={to || undefined} onChange={(event) => setFrom(event.target.value)} className="text-foreground h-8 rounded-md border-thin px-1.5 text-detail" />
+								<input type="date" value={from} max={to || undefined} onChange={(event) => setFrom(event.target.value)} className="text-foreground h-8 rounded-md border px-1.5 text-detail" />
 							</label>
 							<label className="text-muted-foreground flex flex-col gap-1 text-caption font-medium">
 								Through
-								<input type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} className="text-foreground h-8 rounded-md border-thin px-1.5 text-detail" />
+								<input type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} className="text-foreground h-8 rounded-md border px-1.5 text-detail" />
 							</label>
 							<button type="submit" disabled={!from && !to} className="bg-foreground text-card col-span-2 h-8 rounded-md text-detail font-medium disabled:opacity-40">
 								Show these dates
@@ -151,7 +151,7 @@ export function ViewTabs({
 }) {
 	const tabs = views.filter((item) => item.id === view.id || isPinned(item, pins, defaults))
 	return (
-		<div className="flex shrink-0 items-center gap-2 border-b-thin px-4 sm:px-6">
+		<div className="flex shrink-0 items-center gap-2 border-b px-4 sm:px-6">
 			<nav aria-label="Views" className="flex min-w-0 flex-1 gap-5 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none]">
 				{tabs.map((item) => (
 					<button
@@ -160,7 +160,7 @@ export function ViewTabs({
 						aria-current={item.id === view.id ? 'page' : undefined}
 						onClick={() => onSelect(item)}
 						className={cn(
-							'-mb-(--books-border-width) flex h-10 shrink-0 items-center gap-1.5 border-b-emphasis text-detail transition-colors',
+							'-mb-(--books-border-width) flex h-10 shrink-0 items-center gap-1.5 border-b-2 text-detail transition-colors',
 							item.id === view.id ? 'border-foreground text-foreground font-medium' : 'text-muted-foreground hover:text-foreground border-clear',
 						)}
 					>
@@ -238,7 +238,7 @@ function ViewPicker({
 								}
 								if (event.key === 'Enter' && matches[highlight]) select(matches[highlight])
 							}}
-							className="placeholder:text-muted-foreground h-10 shrink-0 border-b-thin px-3 text-detail outline-none"
+							className="placeholder:text-muted-foreground h-10 shrink-0 border-b px-3 text-detail outline-none"
 						/>
 						<ul id="view-options" role="listbox" aria-label="Views" className={cn('scroll-thin min-h-0 overflow-y-auto p-1', !matches.length && 'hidden')}>
 							{matches.map((item, index) => {
@@ -320,7 +320,7 @@ export function ColumnsMenu({ columns, hidden, onChange }: { columns: Column[]; 
 										onCheckedChange={(checked) => onChange(checked ? hidden.filter((id) => id !== column.id) : [...hidden, column.id])}
 										className={menuRow}
 									>
-										<span className="grid size-4 shrink-0 place-items-center rounded-sm border-thin">
+										<span className="grid size-4 shrink-0 place-items-center rounded-sm border">
 											<Menu.CheckboxItemIndicator>
 												<Check className="text-foreground size-3 [stroke-width:var(--books-icon-stroke-strong)]" />
 											</Menu.CheckboxItemIndicator>

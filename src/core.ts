@@ -2,28 +2,22 @@ import { z } from "zod";
 import { currentActor, hasRole } from "./actor";
 import { type Basis, cashAdjustments, type DocumentEntryLine, unappliedAccounts } from "./cash";
 import { booksEntityId, changeStatement, diff, diffByKey, isEmpty } from "./changes";
+import {
+  boundedBalance, dayBefore, decodeJsonCursor, encodeJsonCursor, identifier, isoDate, label,
+  LedgerError, longText, MAX_LEDGER_AMOUNT, orderedJson, sha256, shortText,
+} from "./shared";
+import { grantNameSql } from "./sql";
 
-export class LedgerError extends Error {
-  constructor(message: string, public readonly status = 400) {
-    super(message);
-    this.name = "LedgerError";
-  }
-}
+export { LedgerError };
 
-const identifier = z.string().trim().min(1).max(160);
-const label = z.string().trim().min(1).max(240);
 export const dimensionId = z.string().min(1).max(80).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
 const codingValue = z.string().trim().min(1).max(240);
 const classification = z.enum(["asset", "liability", "equity", "revenue", "expense"]);
 const normalBalance = z.enum(["debit", "credit"]);
 const currencyCode = z.string().regex(/^[A-Z]{3}$/, "Use a three-letter currency code.");
 const currencyScale = z.number().int().min(0).max(4);
-const source = z.object({
-  type: z.string().max(64).regex(/^[a-z][a-z0-9_-]*$/),
-  id: identifier,
-});
+const source = z.object({ type: z.string().max(64).regex(/^[a-z][a-z0-9_-]*$/), id: identifier });
 
-const shortText = z.string().trim().min(1).max(200);
 export const postalAddress = z.strictObject({
   line1: shortText,
   line2: shortText.optional(),
@@ -56,13 +50,6 @@ const accountSection = z.enum(["cash", "current", "noncurrent", "operating", "co
 const cashFlowActivity = z.enum(["operating", "investing", "financing"]);
 type Section = z.infer<typeof accountSection>;
 type Activity = z.infer<typeof cashFlowActivity>;
-const sectionsOf: Record<z.infer<typeof classification>, Section[]> = {
-  asset: ["cash", "current", "noncurrent"],
-  liability: ["current", "noncurrent"],
-  equity: [],
-  revenue: ["operating", "other"],
-  expense: ["cost_of_sales", "operating", "other"],
-};
 
 /** The section of an account in its statement: the one given, or current for the Balance Sheet and operating for the P&L. */
 export function sectionOf(account: { classification: string; section?: string | null }): Section | null {
@@ -88,29 +75,11 @@ const accountSchema = z.object({
   normalBalance,
   classification,
   description: z.string().max(2000).nullish(),
-  /**
-   * The part of its statement that the account is in. Asset: cash, current, or noncurrent. Liability: current or
-   * noncurrent. Revenue: operating or other. Expense: cost_of_sales, operating, or other. Left out, it keeps its
-   * value. null removes it.
-   */
   section: accountSection.nullable().optional(),
-  /**
-   * The activity of an Asset, Liability, or Equity account in the statement of cash flows. Left out, it keeps its
-   * value. null removes it, and the section of the account gives the activity.
-   */
   cashFlow: cashFlowActivity.nullable().optional(),
-  /** Reconcile this Asset or Liability account with bank statements before each close. Left out, it keeps its value. */
   reconcile: z.boolean().optional(),
-  /**
-   * The day the reconciliation of the account starts. A close of a period that ends before it needs no
-   * reconciliation of the account. Left out, it keeps its value. null removes it.
-   */
-  reconcileFrom: z.iso.date().nullable().optional(),
-  /** The bank balance at the start of reconcileFrom in minor units, debit positive. It defaults to 0. Left out, it keeps its value. */
-  reconcileOpeningBalance: z.string().regex(/^(0|-?[1-9][0-9]{0,15})$/, "Enter the balance in minor units as an integer string.")
-    .refine((value) => BigInt(value) >= -9_000_000_000_000_000n && BigInt(value) <= 9_000_000_000_000_000n,
-      "The balance is outside the supported range.")
-    .optional(),
+  reconcileFrom: isoDate.nullable().optional(),
+  reconcileOpeningBalance: boundedBalance().optional(),
 });
 
 const dimensionSchema = z.object({
@@ -159,50 +128,34 @@ export const configureBooksSchema = z.object({
   requiredCoding: z.array(codingRuleSchema).max(250).optional(),
 });
 
-const maxLineAmount = 9_000_000_000_000_000n;
 const lineAmount = z.string()
   .regex(/^-?[1-9][0-9]{0,15}$/, "Enter a nonzero amount in minor units as an integer string.")
-  .refine(
-    (amount) => {
-      if (!/^-?[1-9][0-9]{0,15}$/.test(amount)) return false;
-      const cents = BigInt(amount);
-      return cents >= -maxLineAmount && cents <= maxLineAmount;
-    },
-    "The amount is outside the supported range.",
-  );
-const postLineSchema = z.object({
-  accountId: identifier,
-  amount: lineAmount,
-  coding: codingSchema.optional(),
-  source: source.optional(),
-});
+  .refine((amount) => {
+    if (!/^-?[1-9][0-9]{0,15}$/.test(amount)) return false;
+    const cents = BigInt(amount);
+    return cents >= -MAX_LEDGER_AMOUNT && cents <= MAX_LEDGER_AMOUNT;
+  }, "The amount is outside the supported range.");
+const postLineSchema = z.object({ accountId: identifier, amount: lineAmount, coding: codingSchema.optional(), source: source.optional() });
 
 export const postJournalEntrySchema = z.object({
-  postingDate: z.iso.date(),
-  eventDate: z.iso.date().optional(),
+  postingDate: isoDate,
+  eventDate: isoDate.optional(),
   memo: z.string().max(2000).optional(),
-  idempotencyKey: z.string().trim().min(1).max(240),
+  idempotencyKey: label,
   source: source.optional(),
   contactId: identifier.optional(),
   lines: z.array(postLineSchema).min(2).max(200),
 });
 
-export const reverseJournalEntrySchema = postJournalEntrySchema.pick({
-  postingDate: true,
-  idempotencyKey: true,
-}).extend({ entryId: identifier });
-
+export const reverseJournalEntrySchema = postJournalEntrySchema.pick({ postingDate: true, idempotencyKey: true }).extend({ entryId: identifier });
 export const listJournalEntriesSchema = z.object({
   accountId: identifier.optional(),
-  from: z.iso.date().optional(),
-  to: z.iso.date().optional(),
+  from: isoDate.optional(),
+  to: isoDate.optional(),
   cursor: z.string().min(1).max(1000).optional(),
   limit: z.number().int().min(1).max(100).optional(),
 });
-
 export const getJournalEntrySchema = z.object({ entryId: identifier });
-
-/** Each line names the dimensions to change. A value sets the dimension, and null removes it. */
 export const recodeJournalEntrySchema = z.object({
   entryId: identifier,
   lines: z.array(z.object({
@@ -211,11 +164,10 @@ export const recodeJournalEntrySchema = z.object({
       .refine((coding) => Object.keys(coding).length >= 1 && Object.keys(coding).length <= 50, "Name 1 to 50 dimensions on a line."),
   })).min(1).max(200)
     .refine((lines) => new Set(lines.map(({ lineId }) => lineId)).size === lines.length, "List each Journal Line once."),
-  /** Also recode the same lines of the reversal of this entry, or of the entry that it reverses. */
   includeReversal: z.boolean().default(true),
 });
-export const profitAndLossSchema = z.object({ from: z.iso.date(), to: z.iso.date() });
-export const balanceSheetSchema = z.object({ asOf: z.iso.date() });
+export const profitAndLossSchema = z.object({ from: isoDate, to: isoDate });
+export const balanceSheetSchema = z.object({ asOf: isoDate });
 
 const booksSchema = z.object({
   name: label,
@@ -690,25 +642,14 @@ function sourceRef(type: string | null, id: string | null): Source | null {
   return type !== null && id !== null ? { type, id } : null;
 }
 
-function orderedJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(orderedJson);
+function canonicalJson(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJson);
   if (value === null || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.keys(value).sort().map((key) => [key, orderedJson(Reflect.get(value, key))]),
-  );
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonicalJson(Reflect.get(value, key))]));
 }
 
-async function requestHash(input: JournalInput, reversesEntryId: string | null) {
-  const bytes = new TextEncoder().encode(JSON.stringify(orderedJson({ input, reversesEntryId })));
-  const hash = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(hash), (part) => part.toString(16).padStart(2, "0")).join("");
-}
-
-/** The SHA-256 of a text as hex. */
-async function sha256(text: string) {
-  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(hash), (part) => part.toString(16).padStart(2, "0")).join("");
-}
+const requestHash = (input: JournalInput, reversesEntryId: string | null) =>
+  sha256(JSON.stringify(canonicalJson({ input, reversesEntryId })));
 
 async function existingEntryId(db: D1Database, idempotencyKey: string, hash: string) {
   const existing = await db.prepare(`
@@ -721,17 +662,10 @@ async function existingEntryId(db: D1Database, idempotencyKey: string, hash: str
   return existing.id;
 }
 
-async function existingEntry(db: D1Database, idempotencyKey: string, hash: string) {
-  const id = await existingEntryId(db, idempotencyKey, hash);
-  return id ? getJournalEntry(db, id) : null;
-}
-
 type PostOptions = { after?: (entryId: string) => D1PreparedStatement[]; skipPrecheck?: boolean };
 
 export async function postJournalEntry(db: D1Database, input: JournalInput, options: PostOptions = {}) {
-  const parsed = postJournalEntrySchema.parse(input);
-  await checkReclassSources(db, parsed);
-  return getJournalEntry(db, await postId(db, parsed, null, options));
+  return getJournalEntry(db, await postJournalEntryId(db, input, options));
 }
 
 /** Posts a Journal Entry and returns its ID without reading the entry back. */
@@ -919,7 +853,7 @@ export const controlAccountError =
 export const reviewJournalEntriesSchema = z.strictObject({
   entryIds: z.array(identifier).min(1).max(200)
     .refine((ids) => new Set(ids).size === ids.length, "List each Journal Entry once."),
-  note: z.string().trim().min(1).max(2000).optional(),
+  note: longText.optional(),
 });
 
 /**
@@ -1001,15 +935,6 @@ export async function replaceJournalEntryId(
   return replacement.id;
 }
 
-export async function replaceJournalEntry(
-  db: D1Database,
-  entryId: string,
-  input: JournalInput,
-  options: PostOptions,
-) {
-  return getJournalEntry(db, await replaceJournalEntryId(db, entryId, input, options));
-}
-
 /**
  * Changes the coding of the lines of a posted entry. Coding is the one part
  * of a posted entry that can change. Each change is a permanent record with
@@ -1088,12 +1013,11 @@ export async function getJournalEntry(db: D1Database, id: string) {
     SELECT entry.id, entry.sequence, entry.posting_date AS postingDate, entry.event_date AS eventDate, entry.memo,
       entry.recorded_at AS recordedAt, entry.source_type AS sourceType, entry.source_id AS sourceId,
       entry.contact_id AS contactId, entry.reverses_entry_id AS reversesEntryId,
-      entry.posted_by AS postedById,
-      (SELECT name FROM access_grants WHERE id = entry.posted_by) AS postedByName,
+      entry.posted_by AS postedById, ${grantNameSql("entry.posted_by")} AS postedByName,
       (SELECT reversal.id FROM journal_entries AS reversal
         WHERE reversal.reverses_entry_id = entry.id AND reversal.posted = 1) AS reversedByEntryId,
       (SELECT json_object('reviewedAt', review.reviewed_at, 'note', review.note, 'reviewedBy', json_object(
-          'id', review.reviewed_by, 'name', (SELECT name FROM access_grants WHERE id = review.reviewed_by)))
+          'id', review.reviewed_by, 'name', ${grantNameSql("review.reviewed_by")}))
         FROM journal_entry_reviews AS review WHERE review.entry_id = entry.id) AS review,
       (SELECT json_group_array(json_object('id', id, 'sequence', sequence, 'postingDate', posting_date)) FROM (
         SELECT reclass.id, reclass.sequence, reclass.posting_date FROM journal_entries AS reclass
@@ -1172,26 +1096,16 @@ const cursorSchema = z.object({
   to: z.iso.date().nullable(),
 });
 
-/**
- * The cursor of the next page of a list: the filters of the list and the sort
- * key of the last row of the page, as base64 JSON.
- */
 export function writeListCursor(filters: Record<string, unknown>, after: Record<string, unknown>) {
-  return btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ filters: orderedJson(filters), after }))));
+  return encodeJsonCursor({ filters: canonicalJson(filters), after });
 }
 
-/**
- * The sort key of the last row of the page before, or null for the first
- * page. A cursor of other filters is refused.
- */
 export function readListCursor<T>(cursor: string | undefined, filters: Record<string, unknown>, after: z.ZodType<T>): T | null {
   if (!cursor) return null;
-  try {
-    const bytes = Uint8Array.from(atob(cursor), (character) => character.charCodeAt(0));
-    const data = z.object({ filters: z.unknown(), after: z.unknown() }).parse(JSON.parse(new TextDecoder().decode(bytes)));
-    if (JSON.stringify(data.filters) === JSON.stringify(orderedJson(filters))) return after.parse(data.after);
-  } catch {
-    // Invalid cursors share one error.
+  const data = decodeJsonCursor(cursor, z.object({ filters: z.unknown(), after: z.unknown() }));
+  if (data && JSON.stringify(data.filters) === JSON.stringify(canonicalJson(filters))) {
+    const parsed = after.safeParse(data.after);
+    if (parsed.success) return parsed.data;
   }
   throw new LedgerError("The page cursor is invalid for these filters.");
 }
@@ -1202,13 +1116,9 @@ export function checkDateRange(from?: string, to?: string) {
 
 function parsePageCursor(input: JournalListInput): z.infer<typeof cursorSchema> | null {
   if (!input.cursor) return null;
-  try {
-    const bytes = Uint8Array.from(atob(input.cursor), (character) => character.charCodeAt(0));
-    const data = cursorSchema.parse(JSON.parse(new TextDecoder().decode(bytes)));
-    if (data.accountId === (input.accountId ?? null) && data.from === (input.from ?? null)
-      && data.to === (input.to ?? null)) return data;
-  } catch {
-    // Invalid cursors share one error.
+  const data = decodeJsonCursor(input.cursor, cursorSchema);
+  if (data && data.accountId === (input.accountId ?? null) && data.from === (input.from ?? null) && data.to === (input.to ?? null)) {
+    return data;
   }
   throw new LedgerError("The page cursor is invalid for these filters.");
 }
@@ -1269,9 +1179,7 @@ export async function listJournalEntries(db: D1Database, input: JournalListInput
   const entries = results.slice(0, limit);
   const last = entries.at(-1);
   const nextCursor = results.length > limit && last
-    ? btoa(String.fromCharCode(...new TextEncoder().encode(
-      JSON.stringify({ ...scope, postingDate: last.postingDate, sequence: last.sequence }),
-    )))
+    ? encodeJsonCursor({ ...scope, postingDate: last.postingDate, sequence: last.sequence })
     : null;
   return { entries, nextCursor };
 }
@@ -1702,14 +1610,7 @@ export async function getBalanceSheet(
   return sheet;
 }
 
-export const cashFlowSchema = z.object({ from: z.iso.date(), to: z.iso.date() });
-
-/** The day before a day. */
-function dayBefore(day: string) {
-  const value = new Date(day + "T00:00:00.000Z");
-  value.setUTCDate(value.getUTCDate() - 1);
-  return value.toISOString().slice(0, 10);
-}
+export const cashFlowSchema = z.object({ from: isoDate, to: isoDate });
 
 /**
  * The statement of cash flows of a date range by the indirect method, on the
@@ -1873,10 +1774,6 @@ export function ledgerBalancesFrom(asOf: string, { currency, accounts }: RangeTo
   const rows: BalanceRow[] = accounts.map(({ accountId, accountName, classification, signedAmount }) =>
     ({ accountId, accountName, classification, ...columns(BigInt(signedAmount)) }));
   return { currency, asOf, accounts: rows };
-}
-
-export async function getLedgerBalances(db: D1Database, { asOf }: z.infer<typeof trialBalanceSchema>) {
-  return ledgerBalancesFrom(asOf, await reportTotals(db, null, asOf, false));
 }
 
 export function trialBalanceFrom(asOf: string, yearStart: string, all: RangeTotal, year: RangeTotal) {

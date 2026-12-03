@@ -3,22 +3,13 @@ import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { BOOK_SLUG, readJsonc, root, runCli, wranglerPath as wrangler } from './cli.mjs'
 
 // Writes a D1 export of one set of Books: one SQL file with the schema, the
-// triggers, and each row. The file holds the accounting records, the contact
-// details, and the hashes of the access tokens. Keep it with your secrets.
-//
-// With --documents it also copies each stored file referenced by the exported
-// snapshot from the R2 bucket to a folder beside the SQL file, named by its
-// hash. Existing local files are verified by SHA-256 and re-downloaded if
-// corrupt; missing files are fetched with bounded concurrency. A backup
-// without the files is still a whole set of records, with the hashes of the
-// files it lacks.
+// triggers, and each row. With --documents it also copies each stored file
+// referenced by the exported snapshot from R2 to a folder beside the SQL file.
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
 const usage = 'Usage: npm run backup -- --book <slug> [--output <file.sql>] [--documents]\n       npm run backup -- --local [--output <file.sql>] [--documents] [--config <wrangler file>]'
 const downloadConcurrency = 4
 
@@ -122,10 +113,10 @@ async function main() {
 		const file = values.config ? resolve(values.config) : join(root, 'wrangler.jsonc')
 		const local = ['--local', ...(values.config ? ['--config', file] : [])]
 		args = ['d1', 'export', 'DB', ...local]
-		const base = JSON.parse(readFileSync(file, 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+		const base = readJsonc(file)
 		documents = { database: 'DB', bucket: base.r2_buckets?.[0]?.bucket_name, target: local }
 	} else {
-		if (!/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(values.book)) throw new Error(usage)
+		if (!BOOK_SLUG.test(values.book)) throw new Error(usage)
 		const path = join(root, '.books', `${values.book}.json`)
 		if (!existsSync(path)) throw new Error(`No Books configuration at ${relative(root, path)}. Deploy the Books first.`)
 		const config = JSON.parse(readFileSync(path, 'utf8'))
@@ -151,9 +142,4 @@ async function main() {
 	}
 }
 
-try {
-	await main()
-} catch (error) {
-	console.error(error instanceof Error ? error.message : error)
-	process.exitCode = 1
-}
+runCli(main)

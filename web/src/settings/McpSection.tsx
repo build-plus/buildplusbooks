@@ -1,10 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Copy } from 'lucide-react'
 import { useState } from 'react'
 import { mcpSettingsQuery, saveMcpSettings } from '../lib/api'
 import { timestamp } from '../lib/format'
-import { secondaryButton } from '../ui/parts'
-import { errorText, inputClass, primaryButton } from './SignInSection'
+import { CopyField, errorText, primaryButton, secondaryButton } from '../ui/parts'
 
 export function McpSection({ owner, timeZone }: { owner: boolean; timeZone: string }) {
 	const client = useQueryClient()
@@ -20,7 +18,6 @@ export function McpSection({ owner, timeZone }: { owner: boolean; timeZone: stri
 		mutationFn: (id: string) => saveMcpSettings({ disconnect: id }),
 		onSuccess: (view) => client.setQueryData(mcpSettingsQuery.queryKey, view),
 	})
-	const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null)
 	const [confirmDisable, setConfirmDisable] = useState(false)
 	const view = settings.data
 	const toggleError = toggle.isError ? errorText(toggle.error) : null
@@ -39,27 +36,7 @@ export function McpSection({ owner, timeZone }: { owner: boolean; timeZone: stri
 				{view ? (
 					<>
 						<label htmlFor="mcp-endpoint" className="mt-4 block text-detail font-medium">MCP endpoint</label>
-						<div className="mt-1 flex gap-2">
-							<input id="mcp-endpoint" readOnly value={view.endpoint} onFocus={(event) => event.target.select()} className={`${inputClass} flex-1 font-mono text-xs`} />
-							<button
-								type="button"
-								className={secondaryButton}
-								onClick={async () => {
-									try {
-										await navigator.clipboard.writeText(view.endpoint)
-										setCopyStatus('copied')
-									} catch {
-										setCopyStatus('failed')
-									}
-								}}
-							>
-								{copyStatus === 'copied' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-								{copyStatus === 'copied' ? 'Copied' : 'Copy'}
-							</button>
-						</div>
-						<p role="status" className={copyStatus === 'failed' ? 'text-destructive mt-1 text-xs' : 'sr-only'}>
-							{copyStatus === 'copied' ? 'Endpoint copied.' : copyStatus === 'failed' ? 'Select the endpoint to copy it manually.' : null}
-						</p>
+						<CopyField id="mcp-endpoint" label="Endpoint" value={view.endpoint} copiedMessage="Endpoint copied." />
 						<div className="bg-muted mt-4 rounded-lg border px-4 py-3">
 							<div className="flex flex-wrap items-center justify-between gap-2">
 								<p className="text-detail font-medium">

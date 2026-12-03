@@ -130,7 +130,7 @@ export function CommandMenu({ children }: { children: ReactNode }) {
 					<Dialog.Viewport className="fixed inset-0 z-[61] flex items-start justify-center overflow-hidden px-2 pt-[min(12vh,6rem)] pb-2">
 						<Dialog.Popup
 							aria-label="Search the Books"
-							className="bg-card flex max-h-[min(36rem,calc(100dvh-4rem))] w-full max-w-xl flex-col overflow-hidden rounded-xl border-thin shadow-xl motion-safe:animate-fade-in"
+							className="bg-card flex max-h-[min(36rem,calc(100dvh-4rem))] w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-xl motion-safe:animate-fade-in"
 						>
 							{open ? <Menu onDone={() => setOpen(false)} /> : null}
 						</Dialog.Popup>
@@ -151,7 +151,7 @@ export function CommandMenuButton() {
 			aria-label="Search the Books"
 			aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'}
 			title={`Search the Books (${SHORTCUT})`}
-			className="text-muted-foreground hover:text-foreground hover:bg-accent -mr-1.5 flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-detail sm:border-thin sm:pr-1.5 sm:pl-2.5"
+			className="text-muted-foreground hover:text-foreground hover:bg-accent -mr-1.5 flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-detail sm:border sm:pr-1.5 sm:pl-2.5"
 		>
 			<Search aria-hidden className="size-4 [stroke-width:var(--books-icon-stroke-fine)]" />
 			<span className="max-sm:hidden">Search</span>
@@ -195,7 +195,7 @@ function Menu({ onDone }: { onDone: () => void }) {
 			autoHighlight="always"
 			keepHighlight
 		>
-			<div className="flex items-center gap-2.5 border-b-thin px-4">
+			<div className="flex items-center gap-2.5 border-b px-4">
 				<Search aria-hidden className="text-muted-foreground size-5 shrink-0 [stroke-width:var(--books-icon-stroke-fine)]" />
 				<Autocomplete.Input
 					aria-label="Search the Books"
@@ -238,7 +238,7 @@ function Menu({ onDone }: { onDone: () => void }) {
 											<span className={cn('block truncate', item.more ? 'text-muted-foreground' : 'font-medium')}>{item.label}</span>
 											{item.detail ? <span className="text-muted-foreground block truncate text-caption">{item.detail}</span> : null}
 										</span>
-										{item.aside ? <span className="text-muted-foreground tabular shrink-0 text-caption">{item.aside}</span> : null}
+										{item.aside ? <span className="text-muted-foreground tabular-nums shrink-0 text-caption">{item.aside}</span> : null}
 									</Autocomplete.Item>
 								)}
 							</Autocomplete.Collection>
@@ -246,7 +246,7 @@ function Menu({ onDone }: { onDone: () => void }) {
 					)}
 				</Autocomplete.List>
 			</div>
-			<div className="text-muted-foreground flex items-center gap-4 border-t-thin px-4 py-2 text-caption">
+			<div className="text-muted-foreground flex items-center gap-4 border-t px-4 py-2 text-caption">
 				<span id={hintId} className="sr-only">
 					The arrow keys move through the results, Enter opens one, and Escape closes the search.
 				</span>

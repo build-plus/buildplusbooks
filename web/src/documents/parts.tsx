@@ -1,7 +1,6 @@
 import { useMutation } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
 import { type DocumentKind, downloadDocument, type RecordDocument } from '../lib/api'
-import { useBooks } from '../lib/books'
 import { plural, shortDate } from '../lib/format'
 import { iconButton, Section } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'

@@ -2,20 +2,11 @@ import { z } from 'zod'
 import { actorOfGrant } from './access'
 import { currentActor, hasRole, runAs } from './actor'
 import { LedgerError } from './core'
+import { hex, shortText } from './shared'
+import { grantNameSql } from './sql'
 import {
-	checkSignedUrl,
-	cleanFileName,
-	documentStatements,
-	hex,
-	type LinkRef,
-	linkStatement,
-	newId,
-	objectKey,
-	readDocumentById,
-	recordLinkSchema,
-	requireBucket,
-	resolveLink,
-	signedUrl,
+	checkSignedUrl, cleanFileName, documentStatements, type LinkRef, linkStatement,
+	newId, objectKey, readDocumentById, recordLinkSchema, requireBucket, resolveLink, signedUrl,
 } from './storage'
 
 /**
@@ -64,13 +55,20 @@ type UploadRow = {
 }
 
 const uploadSelect = `
-	SELECT upload.id, upload.grant_id AS grantId, (SELECT name FROM access_grants WHERE id = upload.grant_id) AS grantName,
+	SELECT upload.id, upload.grant_id AS grantId, ${grantNameSql('upload.grant_id')} AS grantName,
 		upload.kind, upload.file_name AS fileName, upload.content_type AS contentType, upload.size, upload.sha256,
 		upload.link_type AS linkType, upload.link_id AS linkId, upload.status, upload.bytes_received AS bytesReceived,
 		upload.document_id AS documentId, upload.failure, upload.created_at AS createdAt, upload.expires_at AS expiresAt,
 		upload.finished_at AS finishedAt
 	FROM uploads AS upload
 `
+
+const purgedMessage = (doc: { id: string; purgedAt: string }) =>
+	`The Books purged the document of this file (${doc.id}) on ${doc.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`
+
+const findPurged = (db: D1Database, sha256: string) =>
+	db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
+		.bind(sha256).first<{ id: string; purgedAt: string }>()
 
 function readUpload({ grantId, grantName, linkType, linkId, ...row }: UploadRow) {
 	return {
@@ -97,9 +95,7 @@ export async function createUpload(db: D1Database, bucket: R2Bucket | undefined,
 	const existing = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ?')
 		.bind(input.sha256).first<{ id: string; purgedAt: string | null }>()
 	if (existing) {
-		if (existing.purgedAt) {
-			throw new LedgerError(`The Books purged the document of this file (${existing.id}) on ${existing.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409)
-		}
+		if (existing.purgedAt) throw new LedgerError(purgedMessage({ id: existing.id, purgedAt: existing.purgedAt }), 409)
 		if (link) await linkStatement(db, existing.id, link).run()
 		return { stored: true as const, note: 'The Books already hold this file. Nothing to upload.', document: await readDocumentById(db, existing.id) }
 	}
@@ -146,7 +142,7 @@ async function settle(db: D1Database) {
 	])
 }
 
-export const getUploadSchema = z.strictObject({ uploadId: z.string().trim().min(1).max(200) })
+export const getUploadSchema = z.strictObject({ uploadId: shortText })
 
 /** An upload with its status. A bookkeeper reads the uploads of its own grant, and an accountant each one. */
 export async function getUpload(db: D1Database, bucket: R2Bucket | undefined, uploadId: string) {
@@ -226,11 +222,8 @@ export async function receiveUpload(request: Request, url: URL, db: D1Database, 
 	if (length === null || Number(length) !== upload.size || !request.body) {
 		return fail(`Wrong size: the upload is for a file of ${upload.size} bytes, and the Content-Length is ${length ?? 'missing'}.`)
 	}
-	const purgedBefore = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
-		.bind(upload.sha256).first<{ id: string; purgedAt: string }>()
-	if (purgedBefore) {
-		return fail(`The Books purged the document of this file (${purgedBefore.id}) on ${purgedBefore.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409, false)
-	}
+	const purgedBefore = await findPurged(db, upload.sha256)
+	if (purgedBefore) return fail(purgedMessage(purgedBefore), 409, false)
 
 	const reader = request.body.getReader()
 	// The bucket takes a stream of a known length, and checks the SHA-256 of what it stores.
@@ -323,11 +316,10 @@ export async function receiveUpload(request: Request, url: URL, db: D1Database, 
 		return fail('The Books could not record the document.', 500)
 	}
 	if (!recorded) {
-		const purgedDuring = await db.prepare('SELECT id, purged_at AS purgedAt FROM documents WHERE sha256 = ? AND purged_at IS NOT NULL')
-			.bind(upload.sha256).first<{ id: string; purgedAt: string }>()
+		const purgedDuring = await findPurged(db, upload.sha256)
 		if (purgedDuring) {
 			await store.delete(objectKey(upload.sha256)).catch(() => {})
-			return fail(`The Books purged the document of this file (${purgedDuring.id}) on ${purgedDuring.purgedAt.slice(0, 10)}. They keep its record and do not store the file again.`, 409, false)
+			return fail(purgedMessage(purgedDuring), 409, false)
 		}
 		return fail('The Books could not record the document.', 500)
 	}

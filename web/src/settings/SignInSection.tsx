@@ -4,17 +4,8 @@ import { type FormEvent, useState } from 'react'
 import { accountQuery, addPasskey, type AccountView, removePasskey, renamePasskey, saveEmail, signOutEverywhere } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { cn, plural, timestamp } from '../lib/format'
-import { secondaryButton } from '../ui/parts'
+import { errorText, inputClass, primaryButton, secondaryButton } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'
-
-export const inputClass = 'bg-card h-8 min-w-0 rounded-md border border-input px-2.5 text-[13px]'
-export const primaryButton = 'bg-foreground text-card inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-medium disabled:opacity-50'
-
-/** A person who closes the passkey prompt of the browser sees no error. */
-export function errorText(error: unknown) {
-	if (error instanceof Error && ['NotAllowedError', 'AbortError'].includes(error.name)) return null
-	return error instanceof Error ? error.message : 'The Ledger could not save this. Try again.'
-}
 
 /**
  * The sign-in of the person: their passkeys, the email address that takes
