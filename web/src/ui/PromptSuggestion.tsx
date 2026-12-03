@@ -60,11 +60,11 @@ function PromptControl({ prompt, variant }: { prompt: string; variant: Variant }
 				<Tooltip.Portal>
 					<Tooltip.Positioner className="z-[60]" sideOffset={7} collisionPadding={12}>
 						<Tooltip.Popup
-							className="bg-[#202020] text-card w-max max-w-[min(22rem,calc(100vw-1.5rem))] rounded-lg px-3 py-2.5 text-[0.8125rem] leading-[1.45] whitespace-pre-wrap [overflow-wrap:anywhere] shadow-lg"
+							className="bg-(--books-color-tooltip-background) text-card w-max max-w-[min(22rem,calc(100vw-1.5rem))] rounded-lg px-3 py-2.5 text-[0.8125rem] leading-[1.45] whitespace-pre-wrap [overflow-wrap:anywhere] shadow-lg"
 							role="tooltip"
 						>
 							{prompt}
-							{message && <span className="mt-1.5 block text-[#dedede]">{message}</span>}
+							{message && <span className="mt-1.5 block text-(--books-color-tooltip-muted-foreground)">{message}</span>}
 						</Tooltip.Popup>
 					</Tooltip.Positioner>
 				</Tooltip.Portal>

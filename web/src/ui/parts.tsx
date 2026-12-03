@@ -18,7 +18,7 @@ export function errorText(error: unknown) {
 }
 
 /** The bar of a details panel: previous/next row navigation, next row label, and close. */
-export function PanelBar({
+function PanelBar({
 	onPrevious,
 	onNext,
 	next,
@@ -336,7 +336,7 @@ export function SearchInput({
 	)
 }
 
-export function PanelLoading({ error }: { error?: Error | null }) {
+function PanelLoading({ error }: { error?: Error | null }) {
 	if (error)
 		return (
 			<p role="alert" className="text-destructive px-4 py-6 text-sm sm:px-6">

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { databaseError, LedgerError } from './core'
-import { longText, matchDbError, sha256 } from './shared'
+import { findDbError, longText, sha256 } from './shared'
 import { grantNameSql } from './sql'
 
 /**
@@ -143,15 +143,12 @@ export async function sealJournal(db: D1Database, input: z.infer<typeof sealJour
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`).bind(from, through, previous?.hash ?? null, hash, new Date().toISOString(), currentActor().id, input.note ?? null).run()
 	} catch (error) {
-		try {
-			matchDbError(error, [
-				[/journal_seal_not_latest|journal_seals\.through_sequence/, 'Another seal was added at the same time. Run seal_journal again.'],
-				['journal_seal_actor_invalid', 'Your access cannot seal the Journal.', 403],
-			])
-		} catch (unmatched) {
-			if (unmatched instanceof LedgerError) throw unmatched
-			await databaseError(db, unmatched)
-		}
+		const mapped = findDbError(error, [
+			[/journal_seal_not_latest|journal_seals\.through_sequence/, 'Another seal was added at the same time. Run seal_journal again.'],
+			['journal_seal_actor_invalid', 'Your access cannot seal the Journal.', 403],
+		])
+		if (mapped) throw mapped
+		await databaseError(db, error)
 	}
 	return { sealed: true, seal: await latestSeal(db), sealedThrough: through, lastEntryNumber: lastSequence, unsealedEntries: lastSequence - through }
 }

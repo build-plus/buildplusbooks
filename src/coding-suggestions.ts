@@ -1,6 +1,6 @@
 import type { StatementCode, StatementRule } from './scenarios'
 import { subtractMonths } from './shared'
-import { liveUnreversedRowSql, reclassChainTailSql, reclassNetCtesSql } from './sql'
+import { liveUnreversedRowSql } from './sql'
 import { matchStatementRow, payeeKey } from './statement-match'
 
 /**
@@ -55,9 +55,34 @@ export async function loadAccountHistory(db: D1Database, accountId: string, befo
 		),
 		chain(row_id, entry_id, named) AS (
 			SELECT id, journal_entry_id, NULL FROM live_rows
-			${reclassChainTailSql}
+			UNION
+			SELECT chain.row_id, reclass.id, NULL FROM chain CROSS JOIN journal_entries AS reclass
+				ON reclass.source_type = 'reclass' AND reclass.source_id = chain.entry_id AND reclass.posted = 1
+					AND +reclass.reverses_entry_id IS NULL
+			UNION
+			SELECT chain.row_id, reclass.id, chain.entry_id FROM chain CROSS JOIN journal_lines AS named
+				ON named.source_type = 'reclass' AND named.source_id = chain.entry_id
+			JOIN journal_entries AS reclass ON reclass.id = named.entry_id AND reclass.posted = 1
+				AND +reclass.reverses_entry_id IS NULL
+				AND NOT (reclass.source_type IS 'reclass' AND reclass.source_id IS chain.entry_id)
+			UNION
+			SELECT chain.row_id, reversal.id, chain.named FROM chain JOIN journal_entries AS reversal
+				ON reversal.reverses_entry_id = chain.entry_id AND reversal.posted = 1
 		),
-		${reclassNetCtesSql('', '?1')},
+		counted AS (
+			SELECT DISTINCT chain.row_id, line.id, line.account_id, line.amount
+			FROM chain
+			JOIN journal_lines AS line ON line.entry_id = chain.entry_id
+			WHERE NOT EXISTS (SELECT 1 FROM bank_import_rows AS linked WHERE linked.journal_line_id = line.id AND linked.account_id = ?1)
+				AND CASE WHEN chain.named IS NULL
+					THEN line.source_type IS NOT 'reclass'
+						OR line.source_id IN (SELECT entry_id FROM chain AS member WHERE member.row_id = chain.row_id)
+					ELSE line.source_type = 'reclass' AND line.source_id = chain.named END
+		),
+		net AS (
+			SELECT row_id, account_id, SUM(amount) AS amount FROM counted
+			GROUP BY row_id, account_id HAVING SUM(amount) != 0
+		),
 		single_counterpart AS (
 			SELECT row_id, MIN(account_id) AS account_id FROM net GROUP BY row_id HAVING COUNT(*) = 1
 		)
@@ -69,7 +94,11 @@ export async function loadAccountHistory(db: D1Database, accountId: string, befo
 	for (const row of results) {
 		const key = payeeKey(row.description)
 		if (!key) continue
-		const acctMap = counts.get(key) ?? (counts.set(key, new Map()), counts.get(key)!)
+		let acctMap = counts.get(key)
+		if (!acctMap) {
+			acctMap = new Map()
+			counts.set(key, acctMap)
+		}
 		acctMap.set(row.accountId, (acctMap.get(row.accountId) ?? 0) + 1)
 	}
 

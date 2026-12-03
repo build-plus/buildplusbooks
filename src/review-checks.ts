@@ -302,8 +302,18 @@ async function runNewCounterpart(
 		const contactAccounts = new Map<string, Set<string>>()
 		for (const r of lookbackRows) {
 			if (r.postingDate < lookbackStart) continue
-			;(contactEntries.get(r.contactId) ?? (contactEntries.set(r.contactId, new Set()), contactEntries.get(r.contactId)!)).add(r.entryId)
-			;(contactAccounts.get(r.contactId) ?? (contactAccounts.set(r.contactId, new Set()), contactAccounts.get(r.contactId)!)).add(r.accountId)
+			let entries = contactEntries.get(r.contactId)
+			if (!entries) {
+				entries = new Set()
+				contactEntries.set(r.contactId, entries)
+			}
+			entries.add(r.entryId)
+			let accounts = contactAccounts.get(r.contactId)
+			if (!accounts) {
+				accounts = new Set()
+				contactAccounts.set(r.contactId, accounts)
+			}
+			accounts.add(r.accountId)
 		}
 		const { ruleKey, ...meta } = itemMeta(task)
 		const items: CheckItem[] = []

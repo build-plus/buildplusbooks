@@ -13,7 +13,7 @@ import { LedgerError } from './shared'
 import { importBankCsv, importBankCsvSchema, markDuplicateStatementRow, markDuplicateStatementRowSchema } from './csv'
 import * as docs from './documents'
 import * as exports_ from './exports'
-import { appPaths, boundedText, html, jsonBody, jsonError, redirect, scenarioPaths, securityHeaders } from './http'
+import { appPaths, boundedText, html, jsonError, redirect, scenarioPaths, securityHeaders } from './http'
 import { type MailEnv, mailSender } from './mail'
 import { actorOfOAuthToken, isMcpOAuthPath, isOAuthAccessToken, mcpChallenge, serveMcpOAuth } from './mcp-oauth'
 import { changeRole, changeRoleSchema, invitePerson, invitePersonSchema } from './people'
@@ -354,8 +354,22 @@ async function serveApi(url: URL, env: Env, actor: Actor) {
 
 const documentsConfig = (env: Env) => ({ stored: Boolean(env.DOCUMENTS), maxUploadBytes: uploads.maxUploadBytes })
 
-async function parseJsonBody<Schema extends z.ZodType>(request: Request, schema: Schema, maxSize = 8192, invalidMessage?: string) {
-	const parsed = schema.safeParse(await jsonBody(request, maxSize))
+async function parseJsonBody<Schema extends z.ZodType>(
+	request: Request,
+	schema: Schema,
+	{ maxSize = 8192, contentTypeError = 'Send JSON.', invalidMessage }: { maxSize?: number; contentTypeError?: string; invalidMessage?: string } = {},
+) {
+	if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
+		throw new LedgerError(contentTypeError, 415)
+	}
+	let input: unknown
+	try {
+		input = JSON.parse(await boundedText(request, maxSize))
+	} catch (error) {
+		if (error instanceof LedgerError) throw error
+		throw new LedgerError('Invalid JSON request.', 400)
+	}
+	const parsed = schema.safeParse(input)
 	if (!parsed.success) throw new LedgerError(invalidMessage ?? parsed.error.issues.map((i) => i.message).join(' '), 400)
 	return parsed.data as z.infer<Schema>
 }
@@ -546,8 +560,15 @@ async function serveScenarioFile(url: URL, env: Env) {
 }
 
 async function saveBrowserSettings(request: Request, env: Env, actor: Actor) {
+	if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
+		return jsonError('Send the settings as JSON.', 415)
+	}
 	if (!hasRole(actor, 'accountant')) return jsonError('Only an accountant or an owner changes the settings.', 403)
-	const data = await parseJsonBody(request, browser.browserSettingsSchema, 4096, 'Choose a valid setting.')
+	const data = await parseJsonBody(request, browser.browserSettingsSchema, {
+		maxSize: 4096,
+		contentTypeError: 'Send the settings as JSON.',
+		invalidMessage: 'Choose a valid setting.',
+	})
 	await runAs(actor, () => core.configureBooks(env.DB, data))
 	return Response.json(await browser.readConfig(env.DB, actor, documentsConfig(env)), { headers: securityHeaders })
 }

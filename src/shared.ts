@@ -18,7 +18,13 @@ export function hex(bytes: ArrayBuffer | Uint8Array): string {
 	return Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export const toBase64 = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes))
+function toBase64(bytes: Uint8Array): string {
+	let binary = ''
+	for (let i = 0; i < bytes.length; i += 0x8000) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+	}
+	return btoa(binary)
+}
 
 export const fromBase64 = (text: string): Uint8Array<ArrayBuffer> =>
 	Uint8Array.from(atob(text), (c) => c.charCodeAt(0)) as Uint8Array<ArrayBuffer>
@@ -158,7 +164,7 @@ export function boundedBalance(message = 'Enter the balance in minor units as an
 
 // --- Database error mapping --------------------------------------------------
 
-export function errorDetail(error: unknown): string {
+function errorDetail(error: unknown): string {
 	return error instanceof Error
 		? `${error.message} ${error.cause instanceof Error ? error.cause.message : ''}`
 		: ''
@@ -166,12 +172,19 @@ export function errorDetail(error: unknown): string {
 
 export type DbErrorRule = readonly [pattern: string | RegExp, message: string, status?: number]
 
-/** Translates known SQLite trigger / constraint messages into LedgerError; rethrows unknown errors. */
-export function matchDbError(error: unknown, rules: readonly DbErrorRule[]): never {
+/** Returns the matching LedgerError for a SQLite trigger / constraint error, or null when unmatched. */
+export function findDbError(error: unknown, rules: readonly DbErrorRule[]): LedgerError | null {
 	const detail = errorDetail(error)
 	for (const [pattern, message, status = 409] of rules) {
 		const hit = typeof pattern === 'string' ? detail.includes(pattern) : pattern.test(detail)
-		if (hit) throw new LedgerError(message, status)
+		if (hit) return new LedgerError(message, status)
 	}
+	return null
+}
+
+/** Translates known SQLite trigger / constraint messages into LedgerError; rethrows unknown errors. */
+export function matchDbError(error: unknown, rules: readonly DbErrorRule[]): never {
+	const mapped = findDbError(error, rules)
+	if (mapped) throw mapped
 	throw error
 }

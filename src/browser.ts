@@ -196,7 +196,12 @@ export async function readLedgerPage(db: D1Database, query: LedgerQuery): Promis
 	])
 	const linesOf = new Map<string, PageLine[]>()
 	for (const line of lineResult!.results as PageLine[]) {
-		;(linesOf.get(line.entryId) ?? (linesOf.set(line.entryId, []), linesOf.get(line.entryId)!)).push(line)
+		let entryLines = linesOf.get(line.entryId)
+		if (!entryLines) {
+			entryLines = []
+			linesOf.set(line.entryId, entryLines)
+		}
+		entryLines.push(line)
 	}
 
 	let balance = withBalance ? fromExact(balanceResult!.results[0] ?? {}, 'balance_') : 0n
@@ -360,7 +365,12 @@ export const readBills = (db: D1Database, q: z.infer<typeof listQuerySchema>): P
 type StoredContact = { id: string; name: string; details: string; tax_last_four: string | null }
 type ParsedDetails = { businessName?: string; email?: string; phone?: string; billingAddress?: Record<string, string>; tax?: Record<string, string> }
 const detailsOf = (row: StoredContact): ParsedDetails => {
-	try { return JSON.parse(row.details) as ParsedDetails } catch { return {} }
+	try {
+		const parsed: unknown = JSON.parse(row.details)
+		return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as ParsedDetails : {}
+	} catch {
+		return {}
+	}
 }
 
 export async function readContacts(db: D1Database, query: z.infer<typeof listQuerySchema>): Promise<ListPage<ContactRow>> {

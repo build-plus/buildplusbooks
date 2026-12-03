@@ -4,8 +4,6 @@ import { dayIn, fiscalYearStart, LedgerError } from './core'
 import { constantTimeEqual, hex, isoDate, longText as reason, matchDbError, randomSecret, shortText as identifier } from './shared'
 import { grantNameSql } from './sql'
 
-export { hex }
-
 /**
  * Document storage. A document is a file that the Books keep: a statement
  * CSV that an import read, the PDF of a statement, a receipt, a source file

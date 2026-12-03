@@ -2,11 +2,12 @@ import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } from './core'
 import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv'
-import { addDays, boundedBalance, daysBetween, identifier, isoDate as date, longText as text, matchDbError } from './shared'
-import { grantNameSql, liveRowSql as liveRow, statementDateSql as statementDate, unreversedByIdSql } from './sql'
+import { addDays, boundedBalance, daysBetween, findDbError, identifier, isoDate as date, longText as text, matchDbError } from './shared'
+import { grantNameSql, liveRowSql as liveRow, unreversedByIdSql } from './sql'
 import { putStatementCsv, statementCsvStatements } from './storage'
 
-export { liveRow, statementDate }
+/** The effective date of a statement row on its bank statement: post date when present, else bank date. */
+const statementDate = (alias: string) => `COALESCE(${alias}.post_date, ${alias}.bank_date)`
 
 /**
  * Bank reconciliation. A statement balance is the balance that a bank or card
@@ -1093,18 +1094,15 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
-		try {
-			matchDbError(error, [
-				[/reconciliation_ledger_changed|reconciliation_unexplained/, 'The Journal or the statement rows changed during the reconciliation. Run it again.'],
-				['reconciliation_statement_invalid', `The statement balance of ${input.through} changed during the reconciliation. Read it and run the reconciliation again.`],
-				[/reconciliation_not_latest|bank_reconciliations\.account_id/, 'Another reconciliation of this account completed at the same time. Read it with list_reconciliations.'],
-				['reconciliation_actor_invalid', 'Your access cannot complete a reconciliation.', 403],
-				['reconciliation_dual_control_poster', `These Books use dual control. A grant that posted no entries of ${report.account.name} in this period completes the reconciliation.`, 403],
-			])
-		} catch (unmatched) {
-			if (unmatched instanceof LedgerError) throw unmatched
-			await databaseError(db, unmatched)
-		}
+		const mapped = findDbError(error, [
+			[/reconciliation_ledger_changed|reconciliation_unexplained/, 'The Journal or the statement rows changed during the reconciliation. Run it again.'],
+			['reconciliation_statement_invalid', `The statement balance of ${input.through} changed during the reconciliation. Read it and run the reconciliation again.`],
+			[/reconciliation_not_latest|bank_reconciliations\.account_id/, 'Another reconciliation of this account completed at the same time. Read it with list_reconciliations.'],
+			['reconciliation_actor_invalid', 'Your access cannot complete a reconciliation.', 403],
+			['reconciliation_dual_control_poster', `These Books use dual control. A grant that posted no entries of ${report.account.name} in this period completes the reconciliation.`, 403],
+		])
+		if (mapped) throw mapped
+		await databaseError(db, error)
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(id).first<ReconciliationRow>()
 	if (!row) throw new Error('The reconciliation is missing after the insert.')

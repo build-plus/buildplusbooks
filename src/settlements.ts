@@ -4,7 +4,7 @@ import {
 	postJournalEntry, postJournalEntrySchema,
 } from './core'
 import { documentWriteError, getBill, getBillPayable, getInvoice } from './documents'
-import { daysBetween, docId as id, isoDate as date, LedgerError, positiveAmount, sameJson } from './shared'
+import { daysBetween, docId as id, isoDate as date, LedgerError, nonNegativeAmount, positiveAmount, sameJson } from './shared'
 
 /**
  * Post-issue / post-approval document settlements (payments, credits,
@@ -27,7 +27,7 @@ export const recordInvoicePaymentSchema = z.strictObject({
 export const creditInvoiceSchema = z.strictObject({
 	...invoiceBase,
 	amount: positiveAmount,
-	taxAmount: z.string().regex(/^(0|[1-9]\d{0,15})$/).default('0'),
+	taxAmount: nonNegativeAmount.default('0'),
 	revenueAccountId: accountId.optional(),
 	coding: coding.optional(),
 	reason: z.string().trim().min(1).max(500),

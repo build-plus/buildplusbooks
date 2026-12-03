@@ -63,21 +63,25 @@ const alert = (error?: string) => `<p class="error" id="error" role="alert"${err
 const script = '<script type="module" src="/ledger/assets/auth.js"></script>'
 const noScript = '<noscript><p class="error">A passkey needs JavaScript. Turn it on for this page.</p></noscript>'
 
-/** Shared single-column card layout used by sign-in, setup, enroll, invite, consent, and notice pages. */
-function renderCard({ title, heading = title, lead, body, attrs = '', error, withScript = false }: {
-	title: string; heading?: string; lead: string; body: string; attrs?: string; error?: string; withScript?: boolean
+/**
+ * Shared single-column card layout used by sign-in, setup, enroll, invite, consent, and notice pages.
+ * `title` and `heading` are plain text (escaped here); `leadHtml` and `body` are trusted HTML
+ * whose callers must escape any dynamic values with `escapeHtml`.
+ */
+function renderCard({ title, heading = title, leadHtml, body, attrs = '', error, withScript = false }: {
+	title: string; heading?: string; leadHtml: string; body: string; attrs?: string; error?: string; withScript?: boolean
 }) {
 	return renderDocument({
 		title,
 		styles: loginCss,
-		body: `\n\t<main${attrs}>\n\t\t${mark}\n\t\t<h1>${escapeHtml(heading)}</h1>\n\t\t<p>${lead}</p>\n\t\t${error !== undefined ? alert(error) : ''}${body}\n\t</main>${withScript ? '\n\t' + script : ''}`,
+		body: `\n\t<main${attrs}>\n\t\t${mark}\n\t\t<h1>${escapeHtml(heading)}</h1>\n\t\t<p>${leadHtml}</p>\n\t\t${error !== undefined ? alert(error) : ''}${body}\n\t</main>${withScript ? '\n\t' + script : ''}`,
 	})
 }
 
 export function renderLogin({ error, next, codes = false, passkeyOnly = false }: { error?: string; next?: string; codes?: boolean; passkeyOnly?: boolean } = {}) {
 	return renderCard({
 		title: passkeyOnly ? 'Confirm with your passkey' : 'Sign in',
-		lead: passkeyOnly ? 'Confirm with your passkey to approve this connection.' : 'Sign in to these Books with your passkey.',
+		leadHtml: passkeyOnly ? 'Confirm with your passkey to approve this connection.' : 'Sign in to these Books with your passkey.',
 		attrs: ` data-auth="login"${next ? ` data-next="${escapeHtml(next)}"` : ''}`,
 		error: error ?? '',
 		withScript: true,
@@ -103,7 +107,7 @@ export function renderLogin({ error, next, codes = false, passkeyOnly = false }:
 export function renderSetup({ error, recovery = false }: { error?: string; recovery?: boolean } = {}) {
 	return renderCard({
 		title: recovery ? 'Recover owner sign-in' : 'Set up the owner account',
-		lead: recovery
+		leadHtml: recovery
 			? 'Enter the owner token of this deployment and the name of your owner account. You then register a new passkey.'
 			: 'Enter the owner token of this deployment and your name. You then register a passkey, and your work in the browser is recorded with your name.',
 		error: error ?? '',
@@ -124,7 +128,7 @@ export function renderSetup({ error, recovery = false }: { error?: string; recov
 export function renderEnroll({ error }: { error?: string } = {}) {
 	return renderCard({
 		title: 'Register a passkey',
-		lead: 'Enter the token of your access once. You then register a passkey, and sign in with it from now on.',
+		leadHtml: 'Enter the token of your access once. You then register a passkey, and sign in with it from now on.',
 		error: error ?? '',
 		body: `
 		<form action="/ledger/enroll" method="post">
@@ -142,7 +146,7 @@ export function renderInvite({ code, name, role, returning, emailTo = null }: {
 	return renderCard({
 		title: 'Register a passkey',
 		heading: returning ? 'Register a new passkey' : 'Join these Books',
-		lead: returning
+		leadHtml: returning
 			? `Register a passkey for ${escapeHtml(name)} on this device.`
 			: `You are invited with the role ${escapeHtml(role)}. Confirm your name and register a passkey: your fingerprint, your face, or the PIN of this device signs you in.`,
 		attrs: ` data-auth="invite" data-code="${escapeHtml(code)}"`,
@@ -172,7 +176,7 @@ export function renderMcpConsent({ clientName, callback, personName, role, books
 	return renderCard({
 		title: 'Connect an MCP client',
 		heading: `Connect ${clientName}?`,
-		lead: `You’re signed in as ${escapeHtml(personName)}. This client can use the MCP tools available to your ${escapeHtml(role)} role in ${booksName ? escapeHtml(booksName) : 'these Books'}.`,
+		leadHtml: `You’re signed in as ${escapeHtml(personName)}. This client can use the MCP tools available to your ${escapeHtml(role)} role in ${booksName ? escapeHtml(booksName) : 'these Books'}.`,
 		body: `
 		<p>The client receives approval at <strong>${escapeHtml(callback.host)}</strong>.${callback.protocol === 'http:' ? ' This is a callback on your device.' : ''} Only approve a client you recognize.</p>
 		<form action="${mcpConsentPath}" method="post">
@@ -185,5 +189,5 @@ export function renderMcpConsent({ clientName, callback, personName, role, books
 }
 
 export function renderNotice({ title, text }: { title: string; text: string }) {
-	return renderCard({ title, lead: escapeHtml(text), body: '\n\t\t<p class="help"><a href="/ledger">Go to sign-in</a></p>' })
+	return renderCard({ title, leadHtml: escapeHtml(text), body: '\n\t\t<p class="help"><a href="/ledger">Go to sign-in</a></p>' })
 }

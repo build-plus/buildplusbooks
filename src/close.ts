@@ -3,7 +3,7 @@ import { currentActor, hasRole } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, manualEntrySql, rangeTotals } from './core'
 import { unreconciledAccounts } from './reconcile'
 import { checkAccountingScenarios, type CheckItem, type CheckSeverity, MAX_CHECK_ITEMS, recordRuns } from './scenarios'
-import { isoDate as date, LedgerError, longText, matchDbError, nextDay } from './shared'
+import { findDbError, isoDate as date, LedgerError, longText, matchDbError, nextDay } from './shared'
 import { grantNameSql } from './sql'
 import { verifyPeriodDocuments } from './storage'
 
@@ -461,17 +461,14 @@ export async function closePeriod(db: D1Database, input: z.infer<typeof closePer
 			if (concurrent) return readClose(concurrent)
 			throw new LedgerError('The Books closed through a later date during this close.', 409)
 		}
-		try {
-			matchDbError(error, [
-				['period_not_ended', notEnded(periodEnd, timeZone).message, 400],
-				['close_actor_invalid', 'Your access cannot close a period.', 403],
-				['close_review_items_unacknowledged', 'The period cannot close while review items lack a current acknowledgment.', 409],
-				['close_dual_control_owner_required', 'These Books use dual control. A close with failed checks needs an owner.', 403],
-			])
-		} catch (mapped) {
-			if (mapped instanceof LedgerError) throw mapped
-			await databaseError(db, mapped)
-		}
+		const mapped = findDbError(error, [
+			['period_not_ended', notEnded(periodEnd, timeZone).message, 400],
+			['close_actor_invalid', 'Your access cannot close a period.', 403],
+			['close_review_items_unacknowledged', 'The period cannot close while review items lack a current acknowledgment.', 409],
+			['close_dual_control_owner_required', 'These Books use dual control. A close with failed checks needs an owner.', 403],
+		])
+		if (mapped) throw mapped
+		await databaseError(db, error)
 	}
 	const record = await active(id)
 	if (!record) throw new Error('The close record is missing after the close.')

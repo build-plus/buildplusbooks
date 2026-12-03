@@ -3,8 +3,6 @@ import { currentActor } from './actor'
 import { checkDateRange } from './core'
 import { decodeJsonCursor, encodeJsonCursor, identifier, isoDate, LedgerError, orderedJson, sameJson } from './shared'
 
-export { orderedJson }
-
 /**
  * Audit change log for non-posting records (migrations/0002_change_log.sql).
  * Writes include `changeStatement` in the same D1 batch as the record update.

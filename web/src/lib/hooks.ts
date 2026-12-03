@@ -81,7 +81,9 @@ export function useUrlSearch(param = 'q') {
 /** Runs `onEscape` when Escape is pressed outside inputs, dialogs, and menus. */
 export function useEscape(active: boolean, onEscape: () => void) {
 	const handler = useRef(onEscape)
-	handler.current = onEscape
+	useEffect(() => {
+		handler.current = onEscape
+	})
 	useEffect(() => {
 		if (!active) return
 		const onKeyDown = (event: KeyboardEvent) => {
