@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { Lock, Maximize2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { Link, useSearchParams } from 'react-router'
+import { Link } from 'react-router'
 import { entriesQuery, entryQuery, type LedgerFilters, type LedgerRow, summaryQuery } from '../lib/api'
 import { useBooks } from '../lib/books'
 import { monthLabel, plural, shortDate } from '../lib/format'
@@ -14,20 +14,8 @@ import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 import { CloseLine, ColumnsMenu, Sentence, ViewTabs } from './Controls'
 import { EntryPanel } from './EntryPanel'
 import {
-	cellAmount,
-	cellText,
-	type Column,
-	defaultPinned,
-	documentHref,
-	documentLabel,
-	JOURNAL,
-	ledgerColumns,
-	otherAccounts,
-	parseHidden,
-	parsePins,
-	rowWords,
-	type View,
-	viewOfAccount,
+	cellAmount, cellText, type Column, defaultPinned, documentHref, documentLabel, JOURNAL,
+	ledgerColumns, otherAccounts, parseHidden, parsePins, rowWords, type View, viewOfAccount,
 } from './model'
 import { Sheet } from './Sheet'
 
@@ -39,7 +27,7 @@ import { Sheet } from './Sheet'
  */
 export function LedgerPage() {
 	const books = useBooks()
-	const [params, setParams] = useSearchParams()
+	const { text: search, setText: setSearch, q, params, setParams } = useUrlSearch()
 	const accountId = params.get('account')
 	const account = accountId ? books.accountsById.get(accountId) : undefined
 	const view = account ? viewOfAccount(account) : JOURNAL
@@ -48,20 +36,13 @@ export function LedgerPage() {
 
 	const update = useCallback(
 		(change: (next: URLSearchParams) => void, replace = false) =>
-			setParams(
-				(current) => {
-					const next = new URLSearchParams(current)
-					change(next)
-					return next
-				},
-				{ replace },
-			),
+			setParams((current) => {
+				const next = new URLSearchParams(current)
+				change(next)
+				return next
+			}, { replace }),
 		[setParams],
 	)
-
-	// The search goes to the URL after a pause in the typing, and a link with a search fills the box.
-	const q = params.get('q') ?? ''
-	const [search, setSearch] = useUrlSearch(q, (settled) => update((next) => (settled ? next.set('q', settled) : next.delete('q')), true))
 
 	const filters: LedgerFilters = { account: account?.id, from: period.from, to: period.to, q: q || undefined }
 	const entries = useInfiniteQuery(entriesQuery(filters))
@@ -248,7 +229,7 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 	if (id === 'sequence')
 		return (
 			<>
-				<span className="text-muted-foreground tabular flex-1">{row.sequence}</span>
+				<span className="text-muted-foreground tabular-nums flex-1">{row.sequence}</span>
 				<button
 					type="button"
 					tabIndex={-1}
@@ -264,7 +245,7 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 	if (id === 'date')
 		return (
 			<>
-				<span className="tabular truncate">{shortDate(row.postingDate)}</span>
+				<span className="tabular-nums truncate">{shortDate(row.postingDate)}</span>
 				{books.isClosed(row.postingDate) ? <Lock aria-label="Closed period" className="text-muted-foreground size-3 shrink-0" /> : null}
 			</>
 		)
@@ -314,5 +295,5 @@ function LedgerCell({ row, column, accountId, onOpen }: { row: LedgerRow; column
 }
 
 function Tag({ children }: { children: string }) {
-	return <span className="text-muted-foreground shrink-0 rounded-sm border-thin px-1 text-micro leading-4 font-medium uppercase">{children}</span>
+	return <span className="text-muted-foreground shrink-0 rounded-sm border px-1 text-micro leading-4 font-medium uppercase">{children}</span>
 }

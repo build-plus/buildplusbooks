@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { dayIn, fiscalYearStart, LedgerError } from './core'
+import { constantTimeEqual, hex, isoDate, longText as reason, matchDbError, randomSecret, shortText as identifier } from './shared'
+import { grantNameSql } from './sql'
 
 /**
  * Document storage. A document is a file that the Books keep: a statement
@@ -26,31 +28,18 @@ export const downloadSeconds = 5 * 60
 
 const encoder = new TextEncoder()
 
-export function hex(bytes: ArrayBuffer | Uint8Array) {
-	return Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
 function unhex(value: string) {
 	const bytes = new Uint8Array(value.length / 2)
 	for (let index = 0; index < bytes.length; index++) bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16)
 	return bytes
 }
 
-function equal(left: string, right: string) {
-	if (left.length !== right.length) return false
-	let difference = 0
-	for (let index = 0; index < left.length; index++) difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
-	return difference === 0
-}
-
 export async function sha256Hex(bytes: Uint8Array) {
 	return hex(await crypto.subtle.digest('SHA-256', bytes))
 }
 
-const randomHex = (length: number) => hex(crypto.getRandomValues(new Uint8Array(length)))
-
 /** A new ID with a prefix, such as `doc_…`. */
-export const newId = (prefix: string) => prefix + '_' + randomHex(12)
+export const newId = (prefix: string) => prefix + '_' + randomSecret(12)
 
 /** The R2 key of a document: its hash. */
 export const objectKey = (sha256: string) => 'sha256/' + sha256
@@ -103,7 +92,7 @@ async function signingKey(db: D1Database): Promise<SigningKey> {
 		SELECT id, secret, created_at AS createdAt FROM document_signing_keys ORDER BY created_at DESC, id DESC LIMIT 1
 	`).first<SigningKey>()
 	if (latest && Date.parse(latest.createdAt) > now - keyDays * 86_400_000) return latest
-	const key = { id: randomHex(8), secret: randomHex(32), createdAt: new Date(now).toISOString() }
+	const key = { id: randomSecret(8), secret: randomSecret(32), createdAt: new Date(now).toISOString() }
 	await db.batch([
 		db.prepare('INSERT INTO document_signing_keys (id, secret, created_at) VALUES (?, ?, ?)').bind(key.id, key.secret, key.createdAt),
 		// The key before this one still checks the URLs of its last minutes. Each key before that one goes.
@@ -140,7 +129,7 @@ export async function checkSignedUrl(db: D1Database, url: URL, parts: (string | 
 	const invalid = new LedgerError('The signature of this URL is not valid. Ask for a new URL.', 403)
 	if (!/^[0-9a-f]{16}$/.test(keyId) || !/^\d{1,12}$/.test(expires) || !/^[0-9a-f]{64}$/.test(signature)) throw invalid
 	const key = await db.prepare('SELECT secret FROM document_signing_keys WHERE id = ?').bind(keyId).first<{ secret: string }>()
-	if (!key || !equal(signature, await hmacHex(key.secret, [...parts, expires].join('\n')))) throw invalid
+	if (!key || !constantTimeEqual(signature, await hmacHex(key.secret, [...parts, expires].join('\n')))) throw invalid
 	if (Number(expires) * 1000 <= Date.now()) throw new LedgerError('This URL has expired. Ask for a new URL.', 403)
 }
 
@@ -165,12 +154,12 @@ END`
 const documentSelect = `
 	SELECT doc.id, doc.sha256, doc.size, doc.kind, doc.content_type AS contentType, doc.file_name AS fileName,
 		doc.stored_at AS storedAt, doc.stored_by AS storedById,
-		(SELECT name FROM access_grants WHERE id = doc.stored_by) AS storedByName,
+		${grantNameSql('doc.stored_by')} AS storedByName,
 		doc.retain_until AS retainUntil, doc.hold, doc.purged_at AS purgedAt, doc.purge_reason AS purgeReason,
-		(SELECT name FROM access_grants WHERE id = doc.purged_by) AS purgedByName,
+		${grantNameSql('doc.purged_by')} AS purgedByName,
 		(SELECT json_group_array(json_object(
 			'type', link.entity_type, 'id', link.entity_id, 'label', ${linkLabel}, 'linkedAt', link.linked_at,
-			'linkedBy', (SELECT name FROM access_grants WHERE id = link.linked_by)
+			'linkedBy', ${grantNameSql('link.linked_by')}
 		)) FROM (SELECT * FROM document_links WHERE document_id = doc.id ORDER BY id) AS link) AS links
 	FROM documents AS doc
 `
@@ -202,16 +191,14 @@ export async function readDocumentById(db: D1Database, documentId: string) {
 	return readDocument(row)
 }
 
-const identifier = z.string().trim().min(1).max(200)
-
 export const listDocumentsSchema = z.strictObject({
 	kind: z.enum(documentKinds).optional(),
 	/** The documents of one record. Give both. */
 	entityType: z.enum(linkTypes).optional(),
 	entityId: identifier.optional(),
 	/** The UTC dates that the documents were stored between, inclusive. */
-	from: z.iso.date().optional(),
-	to: z.iso.date().optional(),
+	from: isoDate.optional(),
+	to: isoDate.optional(),
 	/** true: only the documents with no link, such as a receipt that waits for its entry. false: only those with a link. */
 	unlinked: z.boolean().optional(),
 	cursor: z.string().regex(/^\d{1,7}$/).optional(),
@@ -532,8 +519,6 @@ export const linkDate = (link: string) => `CASE ${link}.entity_type
 	WHEN 'export' THEN (SELECT last_date FROM stored_exports WHERE id = ${link}.entity_id)
 END`
 
-const reason = z.string().trim().min(1).max(2000)
-
 export const holdDocumentSchema = z.strictObject({
 	documentId: identifier,
 	hold: z.boolean().describe('true sets a legal hold, and false lifts it.'),
@@ -545,7 +530,7 @@ type HoldRow = { hold: number; reason: string; setAt: string; setBy: string | nu
 /** Each time a hold of a document was set or lifted, first one first. */
 async function holdsOf(db: D1Database, documentId: string) {
 	const { results } = await db.prepare(`
-		SELECT hold, reason, set_at AS setAt, (SELECT name FROM access_grants WHERE id = set_by) AS setBy
+		SELECT hold, reason, set_at AS setAt, ${grantNameSql('set_by')} AS setBy
 		FROM document_holds WHERE document_id = ? ORDER BY id
 	`).bind(documentId).all<HoldRow>()
 	return results.map(({ hold, ...row }) => ({ hold: Boolean(hold), ...row }))
@@ -591,11 +576,11 @@ export async function purgeDocument(db: D1Database, bucket: R2Bucket | undefined
 			await db.prepare('UPDATE documents SET purged_at = ?, purged_by = ?, purge_reason = ? WHERE id = ? AND purged_at IS NULL')
 				.bind(new Date().toISOString(), currentActor().id, input.reason, document.id).run()
 		} catch (error) {
-			const message = error instanceof Error ? error.message : ''
-			if (message.includes('document_retained')) throw retained
-			if (message.includes('document_on_hold')) throw new LedgerError('This document is on a legal hold.', 409)
-			if (message.includes('document_actor_invalid')) throw new LedgerError('Only an owner purges a document.', 403)
-			throw error
+			matchDbError(error, [
+				['document_retained', retained.message],
+				['document_on_hold', 'This document is on a legal hold.'],
+				['document_actor_invalid', 'Only an owner purges a document.', 403],
+			])
 		}
 	}
 	// A purge that marked the row and lost the bucket removes the bytes when it runs again.

@@ -1,30 +1,22 @@
 import { z } from 'zod'
 import { type Actor, currentActor, roles } from './actor'
-import { LedgerError } from './core'
 import { endMcpOAuthOfGrantStatements } from './mcp-oauth'
+import { LedgerError, longText, matchDbError, randomSecret, sha256, shortText } from './shared'
 
 /**
- * Access to the Books. An owner grants a role to a person or an agent and
- * gets a token for it once. The Worker keeps the hash of the token. A revoke
- * ends the access and stays on the grant. The grants are the audit trail of
- * access. See the access_grants table in migrations/0001_schema.sql.
+ * Access grants and revocations for people and agents. The Worker stores only
+ * the SHA-256 of each grant token. See migrations/0001_schema.sql.
  */
 
 export const rootActor: Actor = { id: 'root', name: 'Owner token of the deployment', kind: 'person', role: 'owner' }
 
-const text = z.string().trim().min(1).max(200)
 export const grantAccessSchema = z.strictObject({
-	name: text,
+	name: shortText,
 	kind: z.enum(['person', 'agent']),
 	role: z.enum(roles),
-	note: z.string().trim().min(1).max(2000).optional(),
+	note: longText.optional(),
 })
-export const revokeAccessSchema = z.strictObject({ grantId: text, reason: z.string().trim().min(1).max(2000) })
-
-async function sha256(value: string) {
-	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
+export const revokeAccessSchema = z.strictObject({ grantId: shortText, reason: longText })
 
 export type GrantRow = {
 	id: string
@@ -105,8 +97,7 @@ export async function listAccess(db: D1Database) {
  */
 export async function grantAccess(db: D1Database, input: z.infer<typeof grantAccessSchema>) {
 	const id = crypto.randomUUID()
-	const random = crypto.getRandomValues(new Uint8Array(32))
-	const token = 'bpb_' + Array.from(random, (byte) => byte.toString(16).padStart(2, '0')).join('')
+	const token = 'bpb_' + randomSecret()
 	try {
 		await db.prepare(`
 			INSERT INTO access_grants (id, name, kind, role, token_hash, note, granted_at, granted_by)
@@ -116,10 +107,7 @@ export async function grantAccess(db: D1Database, input: z.infer<typeof grantAcc
 			new Date().toISOString(), currentActor().id,
 		).run()
 	} catch (error) {
-		if (error instanceof Error && error.message.includes('access_grant_invalid')) {
-			throw new LedgerError('Only an owner with access can grant access.', 403)
-		}
-		throw error
+		matchDbError(error, [['access_grant_invalid', 'Only an owner with access can grant access.', 403]])
 	}
 	const grant = await db.prepare(grantSelect + ' WHERE grant.id = ?').bind(id).first<GrantRow>()
 	return { grant, token }
@@ -148,10 +136,7 @@ export async function revokeAccess(db: D1Database, input: z.infer<typeof revokeA
 			...endMcpOAuthOfGrantStatements(db, grant.id),
 		])
 	} catch (error) {
-		if (error instanceof Error && error.message.includes('access_grant_fixed')) {
-			throw new LedgerError('Only an owner with access can revoke access.', 403)
-		}
-		throw error
+		matchDbError(error, [['access_grant_fixed', 'Only an owner with access can revoke access.', 403]])
 	}
 	return db.prepare(grantSelect + ' WHERE grant.id = ?').bind(grant.id).first<GrantRow>()
 }

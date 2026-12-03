@@ -1,14 +1,14 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Check, Lock } from 'lucide-react'
+import { Lock } from 'lucide-react'
 import { configQuery, saveSettings, type Settings } from '../lib/api'
 import { useBooks } from '../lib/books'
-import { cn, longDate } from '../lib/format'
+import { longDate } from '../lib/format'
 import { type PageTab, TabbedPage } from '../shell/TabbedPage'
 import { AccessSection } from './AccessSection'
 import { EmailSection } from './EmailSection'
 import { McpSection } from './McpSection'
 import { SignInSection } from './SignInSection'
-import { Facts } from '../ui/parts'
+import { Facts, RadioList } from '../ui/parts'
 import { PromptSuggestion } from '../ui/PromptSuggestion'
 
 const CODING_CHOICES: { value: Settings['postedCoding']; label: string; detail: (closedThrough: string | null) => string }[] = [
@@ -62,7 +62,7 @@ function FeedbackSetting() {
 				These Books send nothing to Build Plus Books while this is off. With it on, the sidebar shows Feedback, and a person can send a bug report or a feature request that they wrote to
 				buildplusbooks.com. No record of the Books goes with it.
 			</p>
-			<label className="mt-4 flex items-start gap-3 rounded-lg border-thin px-4 py-3">
+			<label className="mt-4 flex items-start gap-3 rounded-lg border px-4 py-3">
 				<input
 					type="checkbox"
 					className="mt-0.5 size-4 shrink-0"
@@ -119,36 +119,18 @@ function BooksSettings() {
 					When the coding of a posted Journal Entry can change, such as its Project or Department. The amounts, accounts, and dates of a posted entry never change. The entry keeps a record of
 					each change and who made it.
 				</p>
-				<div role="radiogroup" aria-labelledby="coding-title" className="mt-4 flex flex-col overflow-hidden rounded-lg border-thin">
-					{CODING_CHOICES.map((choice) => {
-						const checked = current === choice.value
-						return (
-							<button
-								key={choice.value}
-								type="button"
-								role="radio"
-								aria-checked={checked}
-								disabled={!canEdit || save.isPending}
-								onClick={() => !checked && save.mutate({ postedCoding: choice.value })}
-								className={cn(
-									'flex items-start gap-3 border-b-thin px-4 py-3 text-left last:border-b-0 disabled:cursor-default',
-									checked ? 'bg-selection' : canEdit && 'hover:bg-muted',
-								)}
-							>
-								<span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-pill border-thin', checked && 'border-foreground bg-foreground text-card')}>
-									{checked ? <Check className="size-3 [stroke-width:var(--books-icon-stroke-bold)]" /> : null}
-								</span>
-								<span className="min-w-0">
-									<span className="block text-sm font-medium">
-										{choice.label}
-										{choice.value === 'open_periods' ? <span className="text-muted-foreground ml-1.5 text-xs font-normal">Default</span> : null}
-									</span>
-									<span className="text-muted-foreground block text-detail">{choice.detail(books.closedThrough)}</span>
-								</span>
-							</button>
-						)
-					})}
-				</div>
+				<RadioList
+					labelledBy="coding-title"
+					value={current}
+					disabled={!canEdit || save.isPending}
+					onChange={(postedCoding) => save.mutate({ postedCoding })}
+					choices={CODING_CHOICES.map((choice) => ({
+						value: choice.value!,
+						label: choice.label,
+						detail: choice.detail(books.closedThrough),
+						badge: choice.value === 'open_periods' ? 'Default' : undefined,
+					}))}
+				/>
 				<p role="status" className="mt-2 min-h-5 text-detail">
 					{!canEdit ? (
 						<span className="text-muted-foreground flex items-center gap-1.5">

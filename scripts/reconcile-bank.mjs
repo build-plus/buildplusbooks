@@ -1,35 +1,18 @@
 import { readFile } from 'node:fs/promises'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { callTool, runCli, withMcp } from './cli.mjs'
 import { fitsOneCall, MAX_CHARS, MAX_ROWS, readStatementCsv, statementRowsBetween } from './statement-file.mjs'
 
-// Reconciles a bank or card account with its statement file. The options file
-// gives accountId, the mapping of the import, and through (the statement date),
-// and can give complete, acceptWarnings, and note. The CSV goes to the Books,
-// not to the chat. The result lists each row of the statement period that is
-// not imported. A file too large for one call sends only the rows of the
-// statement period: after the previous reconciliation, through the date.
-async function run() {
+// Reconciles a bank or card account with its statement file. A file too large for one call sends only
+// the rows of the statement period (after the previous reconciliation, through the date).
+runCli(async () => {
 	const [csvPath, optionsPath] = process.argv.slice(2)
 	if (!csvPath || !optionsPath || !process.env.LEDGER_URL || !process.env.LEDGER_AGENT_TOKEN) {
 		throw new Error('Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run reconcile -- statement.csv options.json.')
 	}
-	const url = new URL('/mcp', process.env.LEDGER_URL)
-	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) {
-		throw new Error('Use an HTTPS Ledger URL.')
-	}
 	const [csv, optionsText] = await Promise.all([readFile(csvPath, 'utf8'), readFile(optionsPath, 'utf8')])
 	const { mapping, ...options } = JSON.parse(optionsText)
-	const client = new Client({ name: 'ledger-reconcile', version: '0.1.0' })
-	await client.connect(new StreamableHTTPClientTransport(url, {
-		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
-	}))
-	const reconcile = async (args) => {
-		const response = await client.callTool({ name: 'reconcile_account', arguments: args })
-		if (response.isError) throw new Error(response.content[0]?.text ?? 'The reconciliation failed.')
-		return response.structuredContent?.result
-	}
-	try {
+	await withMcp('ledger-reconcile', async (client) => {
+		const reconcile = (args) => callTool(client, 'reconcile_account', args, 'The reconciliation failed.')
 		let file = { csv, rowNumbers: null }
 		let period
 		if (!fitsOneCall(csv, readStatementCsv(csv).rows.length)) {
@@ -64,12 +47,5 @@ async function run() {
 		}
 		process.stdout.write(JSON.stringify(result, null, 2) + '\n')
 		if (result.status !== 'reconciled') process.exitCode = 2
-	} finally {
-		await client.close()
-	}
-}
-
-run().catch((error) => {
-	process.stderr.write(error.message + '\n')
-	process.exitCode = 1
+	})
 })

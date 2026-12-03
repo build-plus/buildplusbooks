@@ -1,12 +1,12 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
+import { Link, useNavigate, useParams } from 'react-router'
 import { type Details, detailQuery, type ListKind, type Lists, listQuery } from '../lib/api'
 import { cn, plural } from '../lib/format'
-import { useUrlSearch } from '../lib/hooks'
+import { useEscape, useUrlSearch } from '../lib/hooks'
 import { Layout } from '../shell/AppShell'
 import { TwoColumn } from '../shell/TwoColumn'
-import { PanelBar, PanelLoading, SearchInput } from '../ui/parts'
+import { DetailPanel, SearchInput } from '../ui/parts'
 import { EmptyState, type PromptContext, PromptSuggestion } from '../ui/PromptSuggestion'
 
 export type ListColumn<Row> = {
@@ -24,33 +24,18 @@ type RowOf<Kind extends ListKind> = Lists[Kind]
 type DetailOf<Kind extends ListKind> = Details[Kind]
 
 /**
- * A list of Invoices, Bills, or Contacts, black on white, with the details of
- * the open row at the right. The arrow keys move between rows, and the
- * details follow while they are open. The next page reads when the end of
- * the list comes in sight.
+ * A list of Invoices, Bills, or Contacts with the open row's details at the right.
+ * Arrow keys move between rows; the next page loads as the list nears its end.
  */
 export function DocumentList<Kind extends ListKind>({
-	kind,
-	title,
-	path,
-	noun,
-	placeholder,
-	columns,
-	rowLabel,
-	detailLabel,
-	renderDetail,
-	listPrompt,
-	detailPrompt,
-	empty,
+	kind, title, path, noun, placeholder, columns, rowLabel, detailLabel, renderDetail, listPrompt, detailPrompt, empty,
 }: {
 	kind: Kind
 	title: string
-	/** The path of the list, such as /invoices. */
 	path: string
 	noun: [one: string, many: string]
 	placeholder: string
 	columns: ListColumn<RowOf<Kind>>[]
-	/** The row in words, for the bar of the details. */
 	rowLabel: (row: RowOf<Kind>) => string
 	detailLabel: (detail: DetailOf<Kind>) => string
 	renderDetail: (detail: DetailOf<Kind>) => ReactNode
@@ -60,16 +45,7 @@ export function DocumentList<Kind extends ListKind>({
 }) {
 	const { id } = useParams()
 	const navigate = useNavigate()
-	const [params, setParams] = useSearchParams()
-	const q = params.get('q') ?? ''
-	const [search, setSearch] = useUrlSearch(q, (next) =>
-		setParams((current) => {
-			const updated = new URLSearchParams(current)
-			if (next) updated.set('q', next)
-			else updated.delete('q')
-			return updated
-		}, { replace: true }),
-	)
+	const { text: search, setText: setSearch, q, params } = useUrlSearch()
 
 	const list = useInfiniteQuery(listQuery(kind, q))
 	const rows = useMemo(() => (list.data?.pages.flatMap((page) => page.rows) ?? []) as RowOf<Kind>[], [list.data])
@@ -95,14 +71,7 @@ export function DocumentList<Kind extends ListKind>({
 		return () => observer.disconnect()
 	}, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, rows.length])
 
-	useEffect(() => {
-		if (!id) return
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === 'Escape' && !event.defaultPrevented && event.target instanceof Element && !event.target.closest('input, [role="dialog"], [role="menu"]')) go(null)
-		}
-		window.addEventListener('keydown', onKeyDown)
-		return () => window.removeEventListener('keydown', onKeyDown)
-	})
+	useEscape(Boolean(id), () => go(null))
 
 	const searchContext = {
 		request: `Help me find ${noun[1]} related to this search. Try broader matches and summarize what you find.`,
@@ -112,7 +81,7 @@ export function DocumentList<Kind extends ListKind>({
 	const listView = (
 		<div className="flex min-h-0 flex-1 flex-col">
 			<SearchInput value={search} onChange={setSearch} label={`Search the ${noun[1]}`} placeholder={placeholder}>
-				<PromptSuggestion variant="icon" context={q ? searchContext : { request: listPrompt }} />
+				<PromptSuggestion context={q ? searchContext : { request: listPrompt }} />
 			</SearchInput>
 			<div className="scroll-thin relative min-h-0 flex-1 overflow-auto [container-type:inline-size]">
 				<ListTable
@@ -121,20 +90,14 @@ export function DocumentList<Kind extends ListKind>({
 					rows={rows}
 					href={(row) => `${path}/${encodeURIComponent(row.id)}${suffix}`}
 					selectedId={id ?? null}
-					onMove={(rowId) => {
-						if (id) go(rowId)
-					}}
+					onMove={(rowId) => { if (id) go(rowId) }}
 				/>
 				{list.isPending ? (
 					<p className="text-muted-foreground px-4 py-8 text-sm sm:px-6">Reading the {noun[1]}…</p>
 				) : list.error ? (
-					<p role="alert" className="text-destructive px-4 py-8 text-sm sm:px-6">
-						{list.error.message}
-					</p>
+					<p role="alert" className="text-destructive px-4 py-8 text-sm sm:px-6">{list.error.message}</p>
 				) : !rows.length ? (
-					q ? (
-						<EmptyState title={`No matching ${noun[1]}`} description={`No ${noun[0]} matches “${q}”.`} context={searchContext} />
-					) : <EmptyState {...empty} />
+					q ? <EmptyState title={`No matching ${noun[1]}`} description={`No ${noun[0]} matches “${q}”.`} context={searchContext} /> : <EmptyState {...empty} />
 				) : null}
 				<div ref={end} className="text-muted-foreground px-4 py-3 text-xs sm:px-6">
 					{isFetchNextPageError ? (
@@ -156,25 +119,25 @@ export function DocumentList<Kind extends ListKind>({
 				backLabel={title}
 				detail={
 					id ? (
-						<aside aria-label={title} className="flex min-h-0 flex-1 flex-col">
-							<div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-								<PanelBar
-									onClose={() => go(null)}
-									onPrevious={previous ? () => go(previous.id) : null}
-									onNext={next ? () => go(next.id) : null}
-									next={next ? rowLabel(next) : null}
-								>
-									<PromptSuggestion
-										variant="icon"
-										context={record ? detailPrompt(record) : {
-											request: `Find this ${noun[0]} in Build Plus Books and summarize it for me.`,
-											subject: `${noun[0]} ID ${JSON.stringify(id)}`,
-										}}
-									/>
-								</PanelBar>
-								{record ? renderDetail(record) : <PanelLoading error={detail.error} />}
-							</div>
-						</aside>
+						<DetailPanel
+							label={title}
+							onClose={() => go(null)}
+							onPrevious={previous ? () => go(previous.id) : null}
+							onNext={next ? () => go(next.id) : null}
+							next={next ? rowLabel(next) : null}
+							loaded={Boolean(record)}
+							error={detail.error}
+							bar={
+								<PromptSuggestion
+									context={record ? detailPrompt(record) : {
+										request: `Find this ${noun[0]} in Build Plus Books and summarize it for me.`,
+										subject: `${noun[0]} ID ${JSON.stringify(id)}`,
+									}}
+								/>
+							}
+						>
+							{record ? renderDetail(record) : null}
+						</DetailPanel>
 					) : null
 				}
 			/>
@@ -183,17 +146,11 @@ export function DocumentList<Kind extends ListKind>({
 }
 
 /**
- * The rows of a list, black on white, each a link that opens its details. A
- * narrow list leaves out the wide columns. The arrow keys move between rows,
- * and `onMove` hears of each move, so open details can follow.
+ * The rows of a list, each a link that opens its details. A narrow list hides
+ * wide columns, and arrow keys move between rows with `onMove` following open details.
  */
 export function ListTable<Row extends { id: string }>({
-	label,
-	columns,
-	rows,
-	href,
-	selectedId,
-	onMove,
+	label, columns, rows, href, selectedId, onMove,
 }: {
 	label: string
 	columns: ListColumn<Row>[]
@@ -209,7 +166,7 @@ export function ListTable<Row extends { id: string }>({
 	return (
 		<div role="table" aria-label={label} className="min-w-full text-detail">
 			<div role="rowgroup" className="bg-card sticky top-0 z-10">
-				<div role="row" className="list-row text-muted-foreground grid h-9 items-center border-b-thin px-4 text-compact font-medium sm:px-6" style={templates}>
+				<div role="row" className="list-row text-muted-foreground grid h-9 items-center border-b px-4 text-compact font-medium sm:px-6" style={templates}>
 					{columns.map((column) => (
 						<span key={column.id} role="columnheader" className={cn('truncate px-2 first:pl-0', column.align === 'end' && 'text-right', column.wide && 'list-wide')}>
 							{column.label}
@@ -242,13 +199,13 @@ export function ListTable<Row extends { id: string }>({
 							to={href(row)}
 							replace={Boolean(selectedId)}
 							className={cn(
-								'list-row grid h-11 items-center border-b-thin px-4 outline-none sm:px-6',
+								'list-row grid h-11 items-center border-b px-4 outline-none sm:px-6',
 								selected ? 'bg-selection shadow-selection' : 'hover:bg-muted/70 focus-visible:bg-muted',
 							)}
 							style={templates}
 						>
 							{columns.map((column) => (
-								<span key={column.id} role="cell" className={cn('min-w-0 truncate px-2 first:pl-0', column.align === 'end' && 'tabular text-right', column.wide && 'list-wide')}>
+								<span key={column.id} role="cell" className={cn('min-w-0 truncate px-2 first:pl-0', column.align === 'end' && 'tabular-nums text-right', column.wide && 'list-wide')}>
 									{column.render(row)}
 								</span>
 							))}

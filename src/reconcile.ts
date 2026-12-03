@@ -2,7 +2,12 @@ import { z } from 'zod'
 import { currentActor } from './actor'
 import { currentBooks, databaseError, dayIn, getClosedThrough, LedgerError } from './core'
 import { importBankCsv, statementCsvSchema, statementMappingSchema } from './csv'
+import { addDays, boundedBalance, daysBetween, findDbError, identifier, isoDate as date, longText as text, matchDbError } from './shared'
+import { grantNameSql, liveRowSql as liveRow, unreversedByIdSql } from './sql'
 import { putStatementCsv, statementCsvStatements } from './storage'
+
+/** The effective date of a statement row on its bank statement: post date when present, else bank date. */
+const statementDate = (alias: string) => `COALESCE(${alias}.post_date, ${alias}.bank_date)`
 
 /**
  * Bank reconciliation. A statement balance is the balance that a bank or card
@@ -37,16 +42,7 @@ import { putStatementCsv, statementCsvStatements } from './storage'
  * migrations/0003_bank_reconciliation.sql and migrations/0004_statement_row_order.sql.
  */
 
-const date = z.iso.date()
-const identifier = z.string().trim().min(1).max(160)
-const text = z.string().trim().min(1).max(2000)
-const maxBalance = 9_000_000_000_000_000n
-const balance = z.string()
-	.regex(/^(0|-?[1-9][0-9]{0,15})$/, 'Enter the balance in minor units as an integer string. Debits are positive.')
-	.refine((value) => {
-		const amount = BigInt(/^-?[0-9]+$/.test(value) ? value : '0')
-		return amount >= -maxBalance && amount <= maxBalance
-	}, 'The balance is outside the supported range.')
+const balance = boundedBalance('Enter the balance in minor units as an integer string. Debits are positive.')
 
 export const recordStatementBalanceSchema = z.strictObject({
 	accountId: identifier,
@@ -92,19 +88,6 @@ type ReviewOptions = { file?: StatementFile; outstandingAtStart?: string[] }
 
 export const reopenReconciliationSchema = z.strictObject({ accountId: identifier, through: date, reason: text })
 export const listReconciliationsSchema = z.strictObject({ accountId: identifier.optional() })
-
-/**
- * The SQL date of a statement row on the bank statement: the post date when
- * the import had one, else the bank date. A statement cycles by post date,
- * so a reconciliation places each row in its period by this date.
- */
-export const statementDate = (alias: string) => `COALESCE(${alias}.post_date, ${alias}.bank_date)`
-
-/** The SQL condition of a statement row that no later row replaces and no duplicate record withdraws. */
-export const liveRow = (alias: string) => `(
-	NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ${alias}.source_key)
-	AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates AS withdrawn WHERE withdrawn.source_key = ${alias}.source_key)
-)`
 
 /**
  * The SQL condition of a completed reconciliation (`alias`) that something
@@ -239,9 +222,9 @@ const reconciliationSelect = `
 		CAST(done.ledger_balance AS TEXT) AS ledgerBalance, done.last_sequence AS lastSequence,
 		done.last_row_id AS lastRowId, done.last_duplicate_id AS lastDuplicateId,
 		done.outstanding, done.result, done.note, done.completed_at AS completedAt,
-		done.completed_by AS completedById, (SELECT name FROM access_grants WHERE id = done.completed_by) AS completedByName,
+		done.completed_by AS completedById, ${grantNameSql('done.completed_by')} AS completedByName,
 		done.reopened_at AS reopenedAt, done.reopened_by AS reopenedById,
-		(SELECT name FROM access_grants WHERE id = done.reopened_by) AS reopenedByName, done.reopen_reason AS reopenReason,
+		${grantNameSql('done.reopened_by')} AS reopenedByName, done.reopen_reason AS reopenReason,
 		${staleThrough('done', 'done.through_date')} AS stale
 	FROM bank_reconciliations AS done
 `
@@ -253,7 +236,7 @@ function readReconciliation(row: ReconciliationRow) {
 	} = row
 	return {
 		...rest,
-		outstandingLineIds: z.array(z.string()).parse(JSON.parse(outstanding)),
+		outstandingLineIds: JSON.parse(outstanding) as string[],
 		result: JSON.parse(result) as unknown,
 		completedBy: { id: completedById, name: completedByName },
 		reopenedBy: reopenedById ? { id: reopenedById, name: reopenedByName } : null,
@@ -265,13 +248,7 @@ function readReconciliation(row: ReconciliationRow) {
 type Reconciliation = ReturnType<typeof readReconciliation>
 type ActiveReconciliation = Reconciliation & { lastSequence: number; lastRowId: number | null; lastDuplicateId: number | null }
 
-function addDays(day: string, days: number) {
-	const next = new Date(day + 'T00:00:00.000Z')
-	next.setUTCDate(next.getUTCDate() + days)
-	return next.toISOString().slice(0, 10)
-}
-
-const dayGap = (left: string, right: string) => Math.abs(Date.parse(left) - Date.parse(right)) / 86_400_000
+const dayGap = (left: string, right: string) => Math.abs(daysBetween(left, right))
 
 async function readAccount(db: D1Database, accountId: string) {
 	const account = await db.prepare(`
@@ -446,10 +423,10 @@ type Change = {
 	journalEntryId: string
 }
 
-const reversedRowSchema = z.object({
-	bankDate: z.string(), postDate: z.string().nullable().transform((value) => value ?? undefined), description: z.string(), amount: z.string(), journalEntryId: z.string(), journalLineId: z.string(),
-	repeatsRow: z.union([z.boolean(), z.number()]).transform(Boolean),
-})
+type ReversedRowJson = {
+	bankDate: string; postDate: string | null; description: string; amount: string
+	journalEntryId: string; journalLineId: string; repeatsRow: boolean | number
+}
 
 const money = (amount: bigint | string, scale: number) => {
 	const value = BigInt(amount)
@@ -472,7 +449,7 @@ const lineColumns = `
 				'repeatsRow', EXISTS (SELECT 1 FROM bank_import_rows AS other
 					WHERE other.account_id = r.account_id AND other.source_key != r.source_key
 						AND other.bank_date = r.bank_date AND other.amount = r.amount AND ${liveRow('other')}
-						AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE reverses_entry_id = other.journal_entry_id AND posted = 1)))
+						AND ${unreversedByIdSql('other.journal_entry_id')}))
 			FROM journal_lines AS original JOIN bank_import_rows AS r ON r.journal_line_id = original.id
 			WHERE original.entry_id = e.reverses_entry_id AND original.line_number = l.line_number
 				AND original.account_id = l.account_id AND ${statementDate('r')} <= ?2 AND ${liveRow('r')}) AS reversedRow
@@ -484,7 +461,7 @@ const rowColumns = `
 		${statementDate('r')} AS statementDate, r.description, r.amount,
 		r.file_fingerprint AS fileFingerprint, r.journal_entry_id AS journalEntryId, r.journal_line_id AS journalLineId,
 		e.sequence, e.posting_date AS lineDate, e.event_date AS lineEventDate,
-		(SELECT name FROM access_grants WHERE id = r.linked_by) AS linkedBy
+		${grantNameSql('r.linked_by')} AS linkedBy
 	FROM bank_import_rows AS r JOIN journal_entries AS e ON e.id = r.journal_entry_id
 `
 
@@ -780,8 +757,11 @@ async function reviewOnce(
 		if (dropped.has(line.journalLineId)) continue
 		// The reversal of an entry with a statement row leaves that row with no journal line.
 		if (line.reversedRow) {
-			const row = reversedRowSchema.parse(JSON.parse(line.reversedRow))
-			rowsWithoutLine.push({ reason: 'entry_reversed', ...row, reversalEntryId: line.journalEntryId })
+			const { postDate, repeatsRow, ...row } = JSON.parse(line.reversedRow) as ReversedRowJson
+			rowsWithoutLine.push({
+				reason: 'entry_reversed', ...row, ...(postDate ? { postDate } : {}), repeatsRow: Boolean(repeatsRow),
+				reversalEntryId: line.journalEntryId,
+			})
 			continue
 		}
 		outstanding.push({
@@ -1114,22 +1094,14 @@ export async function reconcileAccount(db: D1Database, input: z.infer<typeof rec
 		}
 	} catch (error) {
 		if (error instanceof LedgerError) throw error
-		const message = error instanceof Error ? error.message : ''
-		if (/reconciliation_ledger_changed|reconciliation_unexplained/.test(message)) {
-			throw new LedgerError('The Journal or the statement rows changed during the reconciliation. Run it again.', 409)
-		}
-		if (message.includes('reconciliation_statement_invalid')) {
-			throw new LedgerError(`The statement balance of ${input.through} changed during the reconciliation. Read it and run the reconciliation again.`, 409)
-		}
-		if (/reconciliation_not_latest|bank_reconciliations\.account_id/.test(message)) {
-			throw new LedgerError('Another reconciliation of this account completed at the same time. Read it with list_reconciliations.', 409)
-		}
-		if (message.includes('reconciliation_actor_invalid')) {
-			throw new LedgerError('Your access cannot complete a reconciliation.', 403)
-		}
-		if (message.includes('reconciliation_dual_control_poster')) {
-			throw new LedgerError(`These Books use dual control. A grant that posted no entries of ${report.account.name} in this period completes the reconciliation.`, 403)
-		}
+		const mapped = findDbError(error, [
+			[/reconciliation_ledger_changed|reconciliation_unexplained/, 'The Journal or the statement rows changed during the reconciliation. Run it again.'],
+			['reconciliation_statement_invalid', `The statement balance of ${input.through} changed during the reconciliation. Read it and run the reconciliation again.`],
+			[/reconciliation_not_latest|bank_reconciliations\.account_id/, 'Another reconciliation of this account completed at the same time. Read it with list_reconciliations.'],
+			['reconciliation_actor_invalid', 'Your access cannot complete a reconciliation.', 403],
+			['reconciliation_dual_control_poster', `These Books use dual control. A grant that posted no entries of ${report.account.name} in this period completes the reconciliation.`, 403],
+		])
+		if (mapped) throw mapped
 		await databaseError(db, error)
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(id).first<ReconciliationRow>()
@@ -1159,10 +1131,8 @@ export async function reopenReconciliation(db: D1Database, input: z.infer<typeof
 		`).bind(new Date().toISOString(), currentActor().id, input.reason, latest.id).run()
 		if (!result.meta.changes) throw new LedgerError('This reconciliation is no longer the latest one.', 409)
 	} catch (error) {
-		if (error instanceof Error && error.message.includes('reconciliation_fixed')) {
-			throw new LedgerError('This reconciliation is no longer the latest one, or its period is closed.', 409)
-		}
-		throw error
+		if (error instanceof LedgerError) throw error
+		matchDbError(error, [['reconciliation_fixed', 'This reconciliation is no longer the latest one, or its period is closed.']])
 	}
 	const row = await db.prepare(reconciliationSelect + ' WHERE done.id = ?').bind(latest.id).first<ReconciliationRow>()
 	if (!row) throw new Error('The reconciliation is missing after the reopen.')

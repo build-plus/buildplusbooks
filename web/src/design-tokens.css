@@ -20,7 +20,6 @@
 	--books-font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
 	--books-font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
 	--books-font-features: 'cv11', 'ss01';
-	--books-numerals-tabular: tabular-nums;
 	--books-text-micro: 10px;
 	--books-text-caption: 11px;
 	--books-text-compact: 12px;
@@ -57,7 +56,6 @@
 	--books-border-width: 1px;
 	--books-border-width-emphasis: 2px;
 	--books-border-style: solid;
-	--books-border-style-dashed: dashed;
 	--books-focus-width: var(--books-border-width-emphasis);
 	--books-focus-offset: var(--books-border-width);
 	--books-underline-offset-link: 3px;
@@ -97,13 +95,7 @@
 	--books-padding-login-field: calc(var(--books-space) * 2.2) calc(var(--books-space) * 2.8);
 	--books-padding-login-button: calc(var(--books-space) * 2.2) calc(var(--books-space) * 3.2);
 
-	/* Prompts and empty states appear in both the app and the scenarios page. */
+	/* Tooltip surface used by agent prompt hints. */
 	--books-color-tooltip-background: #202020;
 	--books-color-tooltip-muted-foreground: #dedede;
-	--books-shadow-tooltip: 0 2px 8px color-mix(in srgb, var(--books-color-shadow) 18%, var(--books-color-transparent));
-	--books-text-prompt: 0.8125rem;
-	--books-leading-prompt: 1.4;
-	--books-text-empty-state-title: 0.9375rem;
-	--books-size-prompt-icon: calc(var(--books-space) * 4);
-	--books-layer-tooltip: 60;
 }

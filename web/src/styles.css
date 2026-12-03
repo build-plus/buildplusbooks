@@ -85,6 +85,12 @@
 	::after {
 		border-color: var(--books-color-border);
 	}
+	/* The app is a fixed shell, not a document: nothing rubber-bands at a
+	   scroll edge, and a scroller at its edge never drags its parent or the
+	   page along. Set on every element because the property is not inherited. */
+	* {
+		overscroll-behavior: none;
+	}
 	:focus-visible {
 		outline: var(--books-focus-width) var(--books-border-style) var(--books-color-ring);
 		outline-offset: var(--books-focus-offset);
@@ -100,39 +106,6 @@
 	}
 }
 
-@utility border-thin {
-	border-style: var(--books-border-style);
-	border-width: var(--books-border-width);
-}
-@utility border-b-thin {
-	border-bottom-style: var(--books-border-style);
-	border-bottom-width: var(--books-border-width);
-}
-@utility border-l-thin {
-	border-left-style: var(--books-border-style);
-	border-left-width: var(--books-border-width);
-}
-@utility border-r-thin {
-	border-right-style: var(--books-border-style);
-	border-right-width: var(--books-border-width);
-}
-@utility border-t-thin {
-	border-top-style: var(--books-border-style);
-	border-top-width: var(--books-border-width);
-}
-@utility border-b-emphasis {
-	border-bottom-style: var(--books-border-style);
-	border-bottom-width: var(--books-border-width-emphasis);
-}
-@utility border-style-dashed {
-	border-style: var(--books-border-style-dashed);
-}
-@utility divide-y-thin {
-	& > :not(:last-child) {
-		border-bottom-style: var(--books-border-style);
-		border-bottom-width: var(--books-border-width);
-	}
-}
 @utility ring-focus {
 	box-shadow: 0 0 0 var(--books-focus-width) var(--books-color-ring);
 }
@@ -144,10 +117,6 @@
 }
 @utility decoration-trigger {
 	text-decoration-thickness: var(--books-decoration-thickness-trigger);
-}
-
-@utility tabular {
-	font-variant-numeric: var(--books-numerals-tabular);
 }
 
 /* A thin scrollbar that stays out of the way of the rows. */

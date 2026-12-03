@@ -1,10 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check } from 'lucide-react'
 import { type FormEvent, useState } from 'react'
 import { accountQuery, type MailInput, mailQuery, type MailProvider, type MailView, saveMail, sendTestMail } from '../lib/api'
 import { cn } from '../lib/format'
-import { secondaryButton } from '../ui/parts'
-import { errorText, inputClass, primaryButton } from './SignInSection'
+import { errorText, inputClass, primaryButton, RadioList, secondaryButton } from '../ui/parts'
 
 const PROVIDERS: { value: MailProvider; label: string; detail: string; limits: string[] }[] = [
 	{
@@ -90,32 +88,17 @@ function EmailForm({ view }: { view: MailView }) {
 						: `The Books send no email yet. ${view.problem ?? ''}`}
 				{view.source === 'environment' ? ' These values come from the environment of the Worker. A save here replaces them.' : ''}
 			</p>
-			<div role="radiogroup" aria-labelledby="email-title" className="mt-4 flex flex-col overflow-hidden rounded-lg border">
-				{PROVIDERS.map((item) => {
-					const checked = provider === item.value
-					return (
-						<button
-							key={item.value}
-							type="button"
-							role="radio"
-							aria-checked={checked}
-							onClick={() => setProvider(item.value)}
-							className={cn('flex items-start gap-3 border-b px-4 py-3 text-left last:border-b-0', checked ? 'bg-selection' : 'hover:bg-muted')}
-						>
-							<span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border', checked && 'border-foreground bg-foreground text-card')}>
-								{checked ? <Check className="size-3" strokeWidth={3} /> : null}
-							</span>
-							<span className="min-w-0">
-								<span className="block text-sm font-medium">
-									{item.label}
-									{item.value === 'cloudflare' ? <span className="text-muted-foreground ml-1.5 text-xs font-normal">Default</span> : null}
-								</span>
-								<span className="text-muted-foreground block text-detail">{item.detail}</span>
-							</span>
-						</button>
-					)
-				})}
-			</div>
+			<RadioList
+				labelledBy="email-title"
+				value={provider}
+				onChange={setProvider}
+				choices={PROVIDERS.map((item) => ({
+					value: item.value,
+					label: item.label,
+					detail: item.detail,
+					badge: item.value === 'cloudflare' ? 'Default' : undefined,
+				}))}
+			/>
 			{chosen.limits.length ? (
 				<ul className="text-muted-foreground mt-3 list-disc space-y-1 pl-5 text-detail">
 					{chosen.limits.map((limit) => (

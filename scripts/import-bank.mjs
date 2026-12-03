@@ -1,18 +1,12 @@
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { callTool, runCli, uploadDocument, withMcp } from './cli.mjs'
 import { MAX_POST_ROWS, splitStatementCsv, statementFingerprint } from './statement-file.mjs'
-import { uploadDocument } from './upload.mjs'
 
-async function run() {
+runCli(async () => {
 	const [csvPath, optionsPath] = process.argv.slice(2)
 	if (!csvPath || !optionsPath || !process.env.LEDGER_URL || !process.env.LEDGER_AGENT_TOKEN) {
 		throw new Error('Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run import:bank -- file.csv options.json.')
-	}
-	const url = new URL('/mcp', process.env.LEDGER_URL)
-	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) {
-		throw new Error('Use an HTTPS Ledger URL.')
 	}
 	const [bytes, optionsText] = await Promise.all([readFile(csvPath), readFile(optionsPath, 'utf8')])
 	const csv = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
@@ -37,17 +31,12 @@ async function run() {
 			for (let start = 0; start < group.length; start += MAX_POST_ROWS) calls.push({ part: parts[index], rows: group.slice(start, start + MAX_POST_ROWS) })
 		})
 	} else calls.push(...parts.map((part) => ({ part, rows: undefined })))
-	const client = new Client({ name: 'ledger-csv-import', version: '0.1.0' })
-	await client.connect(new StreamableHTTPClientTransport(url, {
-		requestInit: { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } },
-	}))
-	try {
+
+	await withMcp('ledger-csv-import', async (client) => {
 		const sourceDocumentIds = [...new Set(options.sourceDocumentIds ?? [])]
 		let original
 		if (!isPreview && calls.length) {
-			original = await uploadDocument(client, {
-				bytes, kind: 'statement_csv', fileName: basename(csvPath), contentType: 'text/csv',
-			})
+			original = await uploadDocument(client, { bytes, kind: 'statement_csv', fileName: basename(csvPath), contentType: 'text/csv' })
 			if (!sourceDocumentIds.includes(original.id)) sourceDocumentIds.push(original.id)
 		}
 		let currency
@@ -58,19 +47,14 @@ async function run() {
 		for (let batchIndex = 0; batchIndex < calls.length; batchIndex++) {
 			const { part, rows: group } = calls[batchIndex]
 			try {
-				const response = await client.callTool({
-					name: 'import_bank_csv',
-					arguments: {
-						mode: group ? 'post' : 'preview',
-						csv: part.csv,
-						accountId: options.accountId,
-						mapping: options.mapping,
-						rows: group,
-						...(group ? { sourceDocumentIds } : {}),
-					},
-				})
-				if (response.isError) throw new Error(response.content[0]?.text ?? 'CSV import failed.')
-				const result = response.structuredContent?.result
+				const result = await callTool(client, 'import_bank_csv', {
+					mode: group ? 'post' : 'preview',
+					csv: part.csv,
+					accountId: options.accountId,
+					mapping: options.mapping,
+					rows: group,
+					...(group ? { sourceDocumentIds } : {}),
+				}, 'CSV import failed.')
 				currency = result.currency
 				fingerprint = result.fingerprint
 				for (const run of result.scenarioRuns ?? []) scenarioRuns.set(run.id, run)
@@ -108,12 +92,5 @@ async function run() {
 			currency, ...file, counts, rows: visible, ...(scenarioRuns.size ? { scenarioRuns: [...scenarioRuns.values()] } : {}),
 		}, null, 2) + '\n')
 		if (rows.some((row) => row.status === 'needs_review')) process.exitCode = 2
-	} finally {
-		await client.close()
-	}
-}
-
-run().catch((error) => {
-	process.stderr.write(error.message + '\n')
-	process.exitCode = 1
+	})
 })

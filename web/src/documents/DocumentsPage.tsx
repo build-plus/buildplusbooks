@@ -7,11 +7,10 @@ import { useBooks } from '../lib/books'
 import { cn, plural, shortDate, timestamp } from '../lib/format'
 import { Layout } from '../shell/AppShell'
 import { type PageTab, TabbedPage } from '../shell/TabbedPage'
-import { secondaryButton } from '../ui/parts'
+import { inputClass as input, ProgressBar, secondaryButton } from '../ui/parts'
 import { EmptyState, PromptSuggestion } from '../ui/PromptSuggestion'
 import { DocumentPrompt, DownloadButton, fileSize, KIND_LABEL } from './parts'
 
-const input = 'bg-card h-8 rounded-md border px-2.5 text-[13px] focus-visible:outline-2 focus-visible:outline-offset-1'
 const label = 'text-muted-foreground flex flex-col gap-1 text-xs'
 
 const UPLOAD_KINDS: { kind: DocumentKind; label: string; accept: string; types: string[] }[] = [
@@ -32,15 +31,6 @@ const LINK_TYPES: { type: DocumentLinkType; label: string; hint: string }[] = [
 
 /** A file that this page sends, with how far it has come. */
 type Sending = { key: number; name: string; size: number; sent: number; state: 'sending' | 'stored' | 'failed'; message?: string }
-
-function Bar({ value, max, labelText }: { value: number; max: number; labelText: string }) {
-	const part = max > 0 ? Math.min(1, value / max) : 0
-	return (
-		<div role="progressbar" aria-label={labelText} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(part * 100)} className="bg-muted h-1.5 w-full overflow-hidden rounded-full">
-			<div className="bg-foreground h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none" style={{ width: `${part * 100}%` }} />
-		</div>
-	)
-}
 
 /**
  * The files that the Books keep: an upload with its progress, the uploads of
@@ -170,7 +160,7 @@ function Stored() {
 												{item.state === 'stored' ? 'Stored' : item.state === 'failed' ? 'Not stored' : item.sent < item.size ? `${fileSize(item.sent)} of ${fileSize(item.size)}` : 'The Books check the file…'}
 											</span>
 										</div>
-										{item.state === 'sending' ? <div className="mt-1.5"><Bar value={item.sent} max={item.size} labelText={`Upload of ${item.name}`} /></div> : null}
+										{item.state === 'sending' ? <ProgressBar value={item.size > 0 ? item.sent / item.size : 0} label={`Upload of ${item.name}`} className="mt-1.5" /> : null}
 										{item.message ? <p role="alert" className="text-destructive mt-1 text-xs break-words">{item.message}</p> : null}
 									</li>
 								))}
@@ -273,7 +263,7 @@ function UploadRow({ upload, timeZone }: { upload: UploadState; timeZone: string
 			<p className="text-muted-foreground text-xs">
 				{KIND_LABEL[upload.kind]} · {upload.requestedBy.name ?? 'Unknown access'} · {timestamp(upload.createdAt, timeZone)}
 			</p>
-			{upload.status === 'receiving' ? <div className="mt-1.5"><Bar value={upload.bytesReceived} max={upload.size} labelText={`Upload of ${upload.fileName}`} /></div> : null}
+			{upload.status === 'receiving' ? <ProgressBar value={upload.size > 0 ? upload.bytesReceived / upload.size : 0} label={`Upload of ${upload.fileName}`} className="mt-1.5" /> : null}
 			{upload.failure ? <p className="text-destructive mt-1 text-xs break-words">{upload.failure}</p> : null}
 		</li>
 	)

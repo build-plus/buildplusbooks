@@ -1,6 +1,8 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
 import { databaseError, LedgerError } from './core'
+import { findDbError, longText, sha256 } from './shared'
+import { grantNameSql } from './sql'
 
 /**
  * Seals of the Journal: tamper evidence for the posted entries.
@@ -27,7 +29,7 @@ import { databaseError, LedgerError } from './core'
  * manifest of a year-end package.
  */
 
-export const sealJournalSchema = z.strictObject({ note: z.string().trim().min(1).max(2000).optional() })
+export const sealJournalSchema = z.strictObject({ note: longText.optional() })
 export const verifyJournalSchema = z.strictObject({})
 
 /** The most entries that one seal covers. A call seals the next run, and `unsealedEntries` says what is left. */
@@ -49,7 +51,7 @@ type SealRow = {
 const sealSelect = `
 	SELECT seal.id, seal.from_sequence AS fromSequence, seal.through_sequence AS throughSequence,
 		seal.previous_hash AS previousHash, seal.hash, seal.sealed_at AS sealedAt, seal.sealed_by AS sealedById,
-		(SELECT name FROM access_grants WHERE id = seal.sealed_by) AS sealedByName, seal.note
+		${grantNameSql('seal.sealed_by')} AS sealedByName, seal.note
 	FROM journal_seals AS seal
 `
 
@@ -62,11 +64,6 @@ type LineRow = {
 	sourceType: string | null; sourceId: string | null; contactId: string | null; reversesEntryId: string | null
 	postedBy: string; idempotencyKey: string
 	lineNumber: number; lineId: string; accountId: string; amount: string; lineSourceType: string | null; lineSourceId: string | null
-}
-
-async function sha256(text: string) {
-	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 /**
@@ -146,11 +143,11 @@ export async function sealJournal(db: D1Database, input: z.infer<typeof sealJour
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`).bind(from, through, previous?.hash ?? null, hash, new Date().toISOString(), currentActor().id, input.note ?? null).run()
 	} catch (error) {
-		const message = error instanceof Error ? error.message : ''
-		if (/journal_seal_not_latest|journal_seals\.through_sequence/.test(message)) {
-			throw new LedgerError('Another seal was added at the same time. Run seal_journal again.', 409)
-		}
-		if (message.includes('journal_seal_actor_invalid')) throw new LedgerError('Your access cannot seal the Journal.', 403)
+		const mapped = findDbError(error, [
+			[/journal_seal_not_latest|journal_seals\.through_sequence/, 'Another seal was added at the same time. Run seal_journal again.'],
+			['journal_seal_actor_invalid', 'Your access cannot seal the Journal.', 403],
+		])
+		if (mapped) throw mapped
 		await databaseError(db, error)
 	}
 	return { sealed: true, seal: await latestSeal(db), sealedThrough: through, lastEntryNumber: lastSequence, unsealedEntries: lastSequence - through }

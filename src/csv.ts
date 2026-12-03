@@ -1,16 +1,16 @@
 import { z } from 'zod'
 import { controlAccountError, controlAccounts, databaseError, getBooksConfig, getJournalEntry, LedgerError, postJournalEntryId, postJournalEntrySchema, replaceJournalEntryId } from './core'
 import { currentActor, hasRole } from './actor'
-import { getBillPayable } from './bills'
 import { type CodingTier, loadAccountHistory, type PayeeHistory, type RowSuggestion, suggestForRow } from './coding-suggestions'
-import { getInvoiceReceivable } from './documents'
-import { overpaymentLine } from './receivables'
+import { getBillPayable, getInvoiceReceivable } from './documents'
+import { overpaymentLine } from './settlements'
 import { ruleCovers, runAccountingScenarios, statementRules } from './scenarios'
+import { addDays, docId as label, isoDate, longText } from './shared'
+import { liveRowSql } from './sql'
 import { payeeKey } from './statement-match'
 import { hashStatementText, MAX_CHARS, MAX_POST_ROWS, MAX_ROWS, parseStatementDate, readStatementCsv, StatementFileError } from './statement-csv.mjs'
 import { checkStatementSources, linkStatement, putStatementCsv, recordStatementCsv, requireBucket } from './storage'
 
-const label = z.string().trim().min(1).max(128)
 const scenarioRef = z.string().min(1).max(64)
 /** The text of a statement CSV. */
 export const statementCsvSchema = z.string().min(1).max(MAX_CHARS)
@@ -45,7 +45,7 @@ export const importBankCsvSchema = z.object({
 		/** The Contact of a row posted to an offset account. An Invoice or a Bill gives its own Contact. */
 		contactId: label.optional(),
 		coding: z.record(label, label).optional(),
-		postingDate: z.iso.date().optional(),
+		postingDate: isoDate.optional(),
 		acceptPossibleDuplicate: z.boolean().optional(),
 		postAsSeparate: z.boolean().optional(),
 		matchJournalLineId: label.optional(),
@@ -187,10 +187,6 @@ function importedCandidate(kind: 'duplicate' | 'correction', row: ImportedRow): 
 		kind, journalEntryId: row.journal_entry_id, journalLineId: row.journal_line_id,
 		date: row.bank_date, description: row.description, amount: row.amount,
 	}
-}
-
-function addDays(date: string, days: number) {
-	return new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10)
 }
 
 async function classifyRows(db: D1Database, accountId: string, fingerprint: string, rows: ValidRow[]) {
@@ -355,9 +351,7 @@ async function recordPostDate(db: D1Database, sourceKey: string, postDate: strin
 	try {
 		const result = await db.prepare(`
 			UPDATE bank_import_rows SET post_date = ?1, post_date_recorded_by = ?2
-			WHERE source_key = ?3 AND post_date IS NULL
-				AND NOT EXISTS (SELECT 1 FROM bank_import_rows AS later WHERE later.supersedes_source_key = ?3)
-				AND NOT EXISTS (SELECT 1 FROM bank_import_duplicates WHERE source_key = ?3)
+			WHERE source_key = ?3 AND post_date IS NULL AND ${liveRowSql('bank_import_rows')}
 		`).bind(postDate, currentActor().id, sourceKey).run()
 		return result.meta.changes === 1
 	} catch (error) {
@@ -528,8 +522,55 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			if (selection.replaceJournalEntryId !== previous?.journal_entry_id) {
 				throw new LedgerError('Review the changed bank transaction and confirm the current Journal Entry to replace.')
 			}
+			if (selection.matchJournalLineId) {
+				if (selection.acceptSuggestion !== undefined) {
+					throw new LedgerError('Use acceptSuggestion in place of offsetAccountId, invoiceId, billId, contactId, coding, and matchJournalLineId.')
+				}
+				if (selection.invoiceId || selection.billId || selection.offsetAccountId || previous) {
+					throw new LedgerError('Choose an existing Journal Line or a new posting.')
+				}
+				if (selection.contactId) {
+					throw new LedgerError('A matched row keeps the Contact of the Journal Entry that it matches. Leave out contactId.')
+				}
+				const match = row.candidates.find((candidate) =>
+					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
+				if (!match) throw new LedgerError('Preview again and choose a current match.')
+				await keepFile()
+				try {
+					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, reposted).run()
+				} catch (error) {
+					await databaseError(db, error)
+				}
+				row.status = 'already_posted'
+				row.journalEntryId = match.journalEntryId
+				for (const { scenarioId } of rulesOf(row)) touched.add(scenarioId)
+				outcomes.push({ rowNumber: row.rowNumber, status: reposted ? 'rematched' : 'matched', journalEntryId: match.journalEntryId })
+				continue
+			}
+
+			// Validate offset accounts against self-offset, control-account role, and scenario statement rules.
+			const rowRules = rulesOf(row)
+			const accepted = [selection.acceptScenarioMismatch ?? []].flat()
+			const checkOffsetAccounts = (accountIds: string[], enforceControlRole: boolean) => {
+				for (const acctId of accountIds) {
+					if (acctId === input.accountId) throw new LedgerError('Choose a different offset account.')
+					if (enforceControlRole && controls.includes(acctId) && !hasRole(currentActor(), 'accountant')) {
+						throw new LedgerError(controlAccountError, 403)
+					}
+					const mismatched = rowRules.filter(({ scenarioId, allowedAccountIds }) =>
+						!allowedAccountIds.includes(acctId) && !accepted.includes(scenarioId))
+					if (mismatched.length) throw new ScenarioMismatchError(acctId, mismatched)
+				}
+			}
+
+			let memo = row.description
+			let contactId: string | undefined
+			let lines: { accountId: string; amount: string; coding?: Record<string, string>; source?: { type: string; id: string } }[]
+			let provenance: RowProvenance | undefined
+			let extraOutcome: Record<string, unknown> = {}
+
 			if (selection.acceptSuggestion !== undefined) {
-				if (selection.matchJournalLineId || selection.invoiceId || selection.billId || selection.offsetAccountId || selection.contactId || selection.coding) {
+				if (selection.invoiceId || selection.billId || selection.offsetAccountId || selection.contactId || selection.coding) {
 					throw new LedgerError('Use acceptSuggestion in place of offsetAccountId, invoiceId, billId, contactId, coding, and matchJournalLineId.')
 				}
 				if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {
@@ -552,149 +593,90 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 				if (current.contactId && !knownContacts.has(current.contactId)) {
 					throw new LedgerError('Contact does not exist', 404)
 				}
-				const rowRules = rulesOf(row)
-				const accepted = [selection.acceptScenarioMismatch ?? []].flat()
-				for (const line of current.lines!) {
-					if (line.accountId === input.accountId) throw new LedgerError('Choose a different offset account.')
-					if (controls.includes(line.accountId) && !hasRole(currentActor(), 'accountant')) {
-						throw new LedgerError(controlAccountError, 403)
-					}
-					const mismatched = rowRules.filter(({ scenarioId, allowedAccountIds }) =>
-						!allowedAccountIds.includes(line.accountId) && !accepted.includes(scenarioId))
-					if (mismatched.length) throw new ScenarioMismatchError(line.accountId, mismatched)
-				}
-				const journal = postJournalEntrySchema.parse({
-					postingDate: selection.postingDate ?? row.postingDate,
-					eventDate: selection.postingDate ? row.postingDate : undefined,
-					memo: current.memo ?? row.description,
-					idempotencyKey: 'bank-csv:' + row.sourceKey,
-					source: { type: 'bank_csv', id: row.sourceKey },
-					contactId: current.contactId,
-					lines: [
-						{ accountId: input.accountId, amount: row.amount, coding: current.coding },
-						...current.lines!.map((line) => ({
-							accountId: line.accountId,
-							amount: line.amount,
-							coding: line.coding ?? current.coding,
-						})),
-					],
-				})
-				const provenance: RowProvenance = {
+				checkOffsetAccounts(current.lines!.map((line) => line.accountId), true)
+				memo = current.memo ?? row.description
+				contactId = current.contactId
+				lines = [
+					{ accountId: input.accountId, amount: row.amount, coding: current.coding },
+					...current.lines!.map((line) => ({
+						accountId: line.accountId, amount: line.amount, coding: line.coding ?? current.coding,
+					})),
+				]
+				provenance = {
 					scenarioId: current.scenarioId ?? null,
 					ruleKey: current.ruleKey ?? null,
 					revision: current.scenarioRevision ?? null,
 					codingTier: current.tier,
 				}
-				await keepFile()
-				const options = {
-					after: (entryId: string) => [
-						saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate, provenance),
-					],
-				}
-				const entryId = previous
-					? await replaceJournalEntryId(db, previous.journal_entry_id, journal, options)
-					: await postJournalEntryId(db, journal, { ...options, skipPrecheck: true })
-				row.status = 'already_posted'
-				row.journalEntryId = entryId
-				for (const { scenarioId } of rowRules) touched.add(scenarioId)
-				outcomes.push({
-					rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entryId,
+				extraOutcome = {
 					codingTier: current.tier,
 					...(current.rule ? { rule: current.rule, scenarioRevision: current.scenarioRevision } : {}),
-					...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
-				})
-				continue
-			}
-			if (selection.matchJournalLineId) {
-				if (selection.invoiceId || selection.billId || selection.offsetAccountId || previous) {
-					throw new LedgerError('Choose an existing Journal Line or a new posting.')
 				}
-				if (selection.contactId) {
-					throw new LedgerError('A matched row keeps the Contact of the Journal Entry that it matches. Leave out contactId.')
+			} else {
+				if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {
+					throw new LedgerError('Match this row to the existing Journal Line or confirm that this is a separate transaction.')
 				}
-				const match = row.candidates.find((candidate) =>
-					candidate.kind === 'match' && candidate.journalLineId === selection.matchJournalLineId)
-				if (!match) throw new LedgerError('Preview again and choose a current match.')
-				await keepFile()
-				try {
-					await saveStatementRow(db, row, input.accountId, fingerprint, match.journalEntryId, match.journalLineId, reposted).run()
-				} catch (error) {
-					await databaseError(db, error)
+				if ([selection.invoiceId, selection.billId, selection.offsetAccountId].filter(Boolean).length > 1) {
+					throw new LedgerError('Choose one of an Invoice, a Bill, or an offset account.')
 				}
-				row.status = 'already_posted'
-				row.journalEntryId = match.journalEntryId
-				for (const { scenarioId } of rulesOf(row)) touched.add(scenarioId)
-				outcomes.push({ rowNumber: row.rowNumber, status: reposted ? 'rematched' : 'matched', journalEntryId: match.journalEntryId })
-				continue
-			}
-			if (row.candidates.some((candidate) => candidate.kind === 'match') && !selection.postAsSeparate) {
-				throw new LedgerError('Match this row to the existing Journal Line or confirm that this is a separate transaction.')
-			}
-			if ([selection.invoiceId, selection.billId, selection.offsetAccountId].filter(Boolean).length > 1) {
-				throw new LedgerError('Choose one of an Invoice, a Bill, or an offset account.')
-			}
-			if (selection.contactId && (selection.invoiceId || selection.billId)) {
-				throw new LedgerError('A row with an Invoice or a Bill takes the Contact of the document. Leave out contactId.')
-			}
-			if (selection.contactId && !knownContacts.has(selection.contactId)) {
-				throw new LedgerError('Contact does not exist', 404)
-			}
+				if (selection.contactId && (selection.invoiceId || selection.billId)) {
+					throw new LedgerError('A row with an Invoice or a Bill takes the Contact of the document. Leave out contactId.')
+				}
+				if (selection.contactId && !knownContacts.has(selection.contactId)) {
+					throw new LedgerError('Contact does not exist', 404)
+				}
 
-			const amount = BigInt(row.amount)
-			if (selection.invoiceId && amount < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
-			if (selection.billId && amount > 0n) throw new LedgerError('Match a Bill to a money-out transaction.')
-			const receipt = selection.invoiceId ? await getInvoiceReceivable(db, selection.invoiceId) : undefined
-			const payment = selection.billId ? await getBillPayable(db, selection.billId) : undefined
-			const priorEntry = previous ? await getJournalEntry(db, previous.journal_entry_id) : undefined
-			const priorApplication = priorEntry?.lines.reduce((sum, line) => {
-				if ((selection.invoiceId && line.source?.type === 'invoice' && line.source.id === selection.invoiceId) ||
-					(selection.billId && line.source?.type === 'bill' && line.source.id === selection.billId)) {
-					return sum + BigInt(line.amount)
+				const amount = BigInt(row.amount)
+				if (selection.invoiceId && amount < 0n) throw new LedgerError('Match an Invoice to a money-in transaction.')
+				if (selection.billId && amount > 0n) throw new LedgerError('Match a Bill to a money-out transaction.')
+				const receipt = selection.invoiceId ? await getInvoiceReceivable(db, selection.invoiceId) : undefined
+				const payment = selection.billId ? await getBillPayable(db, selection.billId) : undefined
+				const priorEntry = previous ? await getJournalEntry(db, previous.journal_entry_id) : undefined
+				const priorApplication = priorEntry?.lines.reduce((sum, line) => {
+					if ((selection.invoiceId && line.source?.type === 'invoice' && line.source.id === selection.invoiceId) ||
+						(selection.billId && line.source?.type === 'bill' && line.source.id === selection.billId)) {
+						return sum + BigInt(line.amount)
+					}
+					return sum
+				}, 0n) ?? 0n
+				const receivableDue = receipt ? receipt.balanceDue - priorApplication : 0n
+				const payableDue = payment ? payment.balanceDue + priorApplication : 0n
+				if (receipt && receivableDue <= 0n) {
+					throw new LedgerError('The receipt is more than the balance due on the Invoice.')
 				}
-				return sum
-			}, 0n) ?? 0n
-			const receivableDue = receipt ? receipt.balanceDue - priorApplication : 0n
-			const payableDue = payment ? payment.balanceDue + priorApplication : 0n
-			if (receipt && receivableDue <= 0n) {
-				throw new LedgerError('The receipt is more than the balance due on the Invoice.')
-			}
-			if (payment && -amount > payableDue) {
-				throw new LedgerError('The payment is more than the balance due on the Bill.')
-			}
-			const offsetAccountId = receipt?.accountId ?? payment?.accountId ?? selection.offsetAccountId
-			if (!offsetAccountId || offsetAccountId === input.accountId) throw new LedgerError('Choose a different offset account.')
-			// A line of a control account with no document needs the role that posts such a line by hand.
-			if (!receipt && !payment && controlAccounts(books).includes(offsetAccountId) && !hasRole(currentActor(), 'accountant')) {
-				throw new LedgerError(controlAccountError, 403)
-			}
-			// A row of a statement rule posts to an account of the rule, unless the request names the scenario to break.
-			const rowRules = rulesOf(row)
-			const accepted = [selection.acceptScenarioMismatch ?? []].flat()
-			const mismatched = rowRules.filter(({ scenarioId, allowedAccountIds }) =>
-				!allowedAccountIds.includes(offsetAccountId) && !accepted.includes(scenarioId))
-			if (mismatched.length) throw new ScenarioMismatchError(offsetAccountId, mismatched)
-			// The part of a receipt above the balance due of its Invoice is a credit of the customer.
-			const excess = receipt && amount > receivableDue ? amount - receivableDue : 0n
-			const document = selection.invoiceId
-				? { type: 'invoice', id: selection.invoiceId }
-				: selection.billId ? { type: 'bill', id: selection.billId } : undefined
-			const journal = postJournalEntrySchema.parse({
-				postingDate: selection.postingDate ?? row.postingDate,
-				eventDate: selection.postingDate ? row.postingDate : undefined,
-				memo: row.description,
-				idempotencyKey: 'bank-csv:' + row.sourceKey,
-				source: { type: 'bank_csv', id: row.sourceKey },
-				contactId: receipt?.contactId ?? payment?.contactId ?? selection.contactId,
-				lines: [
+				if (payment && -amount > payableDue) {
+					throw new LedgerError('The payment is more than the balance due on the Bill.')
+				}
+				const offsetAccountId = receipt?.accountId ?? payment?.accountId ?? selection.offsetAccountId
+				if (!offsetAccountId) throw new LedgerError('Choose a different offset account.')
+				// A line of a control account with no document needs the role that posts such a line by hand.
+				checkOffsetAccounts([offsetAccountId], !receipt && !payment)
+				// The part of a receipt above the balance due of its Invoice is a credit of the customer.
+				const excess = receipt && amount > receivableDue ? amount - receivableDue : 0n
+				const document = selection.invoiceId
+					? { type: 'invoice', id: selection.invoiceId }
+					: selection.billId ? { type: 'bill', id: selection.billId } : undefined
+				contactId = receipt?.contactId ?? payment?.contactId ?? selection.contactId
+				lines = [
 					{ accountId: input.accountId, amount: row.amount, coding: selection.coding },
 					{ accountId: offsetAccountId, amount: String(excess - amount), coding: selection.coding, source: document },
 					...(excess && receipt ? [await overpaymentLine(db, receipt.contactId, excess)] : []),
-				],
+				]
+			}
+
+			const journal = postJournalEntrySchema.parse({
+				postingDate: selection.postingDate ?? row.postingDate,
+				eventDate: selection.postingDate ? row.postingDate : undefined,
+				memo,
+				idempotencyKey: 'bank-csv:' + row.sourceKey,
+				source: { type: 'bank_csv', id: row.sourceKey },
+				contactId,
+				lines,
 			})
 			await keepFile()
 			const options = {
 				after: (entryId: string) => [
-					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate),
+					saveStatementRow(db, row, input.accountId, fingerprint, entryId, null, previous ?? reposted, !selection.postAsSeparate, provenance),
 				],
 			}
 			const entryId = previous
@@ -705,6 +687,7 @@ export async function importBankCsv(db: D1Database, input: ImportInput, bucket?:
 			for (const { scenarioId } of rowRules) touched.add(scenarioId)
 			outcomes.push({
 				rowNumber: row.rowNumber, status: previous ? 'corrected' : reposted ? 'reposted' : 'posted', journalEntryId: entryId,
+				...extraOutcome,
 				...(previous ? { replacedJournalEntryId: previous.journal_entry_id } : {}),
 			})
 		} catch (error) {
@@ -733,7 +716,7 @@ export const markDuplicateStatementRowSchema = z.strictObject({
 	journalEntryId: label,
 	/** The Journal Entry of the row that it repeats. */
 	duplicateOfJournalEntryId: label,
-	note: z.string().trim().min(1).max(2000).optional(),
+	note: longText.optional(),
 })
 
 type StatementRowRef = { sourceKey: string; bankDate: string; description: string; amount: string; journalEntryId: string }

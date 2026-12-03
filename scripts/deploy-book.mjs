@@ -3,11 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { BOOK_SLUG, readJsonc, root, runCli, wranglerPath as wrangler } from './cli.mjs'
 
-const root = fileURLToPath(new URL('../', import.meta.url))
-const wrangler = join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js')
 const usage = 'Usage: npm run deploy:book -- --book <slug> --account <Cloudflare account ID> [--secrets-file <path>] [--no-documents] [--email]'
 const databaseId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
@@ -65,7 +63,7 @@ function requireNewWorker(name, env) {
 }
 
 function initialConfig(account, name, dbName) {
-	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+	const base = readJsonc(join(root, 'wrangler.jsonc'))
 	const binding = base.d1_databases.find((item) => item.binding === 'DB')
 	const fromBookConfig = (path) => relative(join(root, '.books'), resolve(root, path))
 	// The bucket of the documents joins the configuration once it exists.
@@ -86,7 +84,7 @@ function initialConfig(account, name, dbName) {
  * Saved configurations also pick up the browser assets and required text modules.
  */
 function withBrowserApp(config) {
-	const base = JSON.parse(readFileSync(join(root, 'wrangler.jsonc'), 'utf8').replace(/^\s*\/\/.*$/gm, ''))
+	const base = readJsonc(join(root, 'wrangler.jsonc'))
 	const { build: _build, ...rest } = config
 	const textGlobs = base.rules.flatMap((rule) => rule.type === 'Text' ? rule.globs : [])
 	const customRules = (rest.rules ?? []).flatMap((rule) => {
@@ -150,7 +148,7 @@ function main() {
 		return
 	}
 	const account = values.account?.toLowerCase()
-	if (!values.book || !/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(values.book) || !account || !/^[a-f0-9]{32}$/.test(account)) {
+	if (!values.book || !BOOK_SLUG.test(values.book) || !account || !/^[a-f0-9]{32}$/.test(account)) {
 		throw new Error(`${usage}\nUse a 1 to 40 character Books slug and a 32-character Cloudflare account ID.`)
 	}
 	const secretPath = values['secrets-file'] ? resolve(values['secrets-file']) : null
@@ -235,9 +233,4 @@ function main() {
 	}
 }
 
-try {
-	main()
-} catch (error) {
-	console.error(error instanceof Error ? error.message : error)
-	process.exitCode = 1
-}
+runCli(main)

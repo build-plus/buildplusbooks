@@ -1,15 +1,11 @@
 import { ArrowLeft } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Group, type Layout, Panel, Separator } from 'react-resizable-panels'
-import { useDesktop } from '../lib/hooks'
+import { readStorage, useDesktop, writeStorage } from '../lib/hooks'
 
 const readLayout = (key: string): Layout | undefined => {
-	try {
-		const saved = JSON.parse(localStorage.getItem(`ledger:layout:${key}`) ?? 'null') as unknown
-		return saved && typeof saved === 'object' ? (saved as Layout) : undefined
-	} catch {
-		return undefined
-	}
+	const saved = readStorage(`ledger:layout:${key}`)
+	return saved && typeof saved === 'object' ? (saved as Layout) : undefined
 }
 
 /**
@@ -58,12 +54,7 @@ export function TwoColumn({
 			defaultLayout={readLayout(layoutKey)}
 			resizeTargetMinimumSize={{ fine: 8, coarse: 24 }}
 			onLayoutChanged={(layout) => {
-				if (!layout[ids.detail]) return
-				try {
-					localStorage.setItem(`ledger:layout:${layoutKey}`, JSON.stringify(layout))
-				} catch {
-					// The sizes do not depend on browser storage.
-				}
+				if (layout[ids.detail]) writeStorage(`ledger:layout:${layoutKey}`, layout)
 			}}
 		>
 			<Panel id={ids.list} minSize="35" className="flex min-h-0 min-w-0 flex-col">

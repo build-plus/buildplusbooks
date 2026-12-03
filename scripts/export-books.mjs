@@ -3,15 +3,12 @@ import { mkdir, open, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { ledgerUrl, runCli } from './cli.mjs'
 
-// Downloads an export of the Books with the token in LEDGER_AGENT_TOKEN, the
-// owner token or the token of a grant with the role viewer or higher.
-//
+// Downloads an export of the Books with the token in LEDGER_AGENT_TOKEN.
 //   npm run export -- csv journal --from 2026-01-01 --to 2026-12-31
 //   npm run export -- csv trial-balance --as-of 2026-12-31
-//   npm run export -- csv profit-and-loss --from 2026-01-01 --to 2026-12-31 --basis cash
 //   npm run export -- year-end --fiscal-year 2026 --threshold 200000 --basis cash
-//
 // Add --out <file> to choose the file. The default is exports/<name>.
 
 const usage = 'Set LEDGER_URL and LEDGER_AGENT_TOKEN. Run npm run export -- csv <report> [--from D --to D | --as-of D] [--basis cash] or npm run export -- year-end --fiscal-year YYYY --threshold <minor units> [--basis cash].'
@@ -39,7 +36,7 @@ async function checkZip(path) {
 	}
 }
 
-async function run() {
+runCli(async () => {
 	const [kind, ...rest] = process.argv.slice(2)
 	if (!process.env.LEDGER_URL || !process.env.LEDGER_AGENT_TOKEN || !['csv', 'year-end'].includes(kind)) throw new Error(usage)
 	const report = kind === 'csv' ? rest.shift() : null
@@ -50,12 +47,10 @@ async function run() {
 		if (!['from', 'to', 'asOf', 'fiscalYear', 'threshold', 'basis'].includes(name)) throw new Error('Unknown option --' + flag + '. ' + usage)
 		query.set(name, value)
 	}
-	const url = new URL('/exports/' + (kind === 'csv' ? 'csv/' + encodeURIComponent(report ?? '') : 'year-end'), process.env.LEDGER_URL)
-	if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('Use an HTTPS Ledger URL.')
+	const url = ledgerUrl('/exports/' + (kind === 'csv' ? 'csv/' + encodeURIComponent(report ?? '') : 'year-end'))
 	url.search = query.toString()
 	let response
-	// An export of a closed period is stored at its first download. While another request builds it, the
-	// Books answer 202 with the progress of the build.
+	// An export of a closed period is stored at its first download; while building, the Worker answers 202.
 	for (let attempt = 0; ; attempt++) {
 		response = await fetch(url, { headers: { Authorization: 'Bearer ' + process.env.LEDGER_AGENT_TOKEN } })
 		if (response.status !== 202) break
@@ -79,9 +74,4 @@ async function run() {
 		throw error
 	}
 	process.stdout.write(path + '\n')
-}
-
-run().catch((error) => {
-	process.stderr.write(error.message + '\n')
-	process.exitCode = 1
 })

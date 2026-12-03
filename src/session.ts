@@ -1,47 +1,19 @@
 import type { Actor } from './actor'
+import { constantTimeEqual as equal, hex, hmac, randomSecret, sha256 } from './shared'
+
+export { equal, hex, hmac, randomSecret, sha256 }
 
 /**
- * The sessions of the browser. Sign-in gives the browser a random session
- * token in a cookie, and the browser_sessions table keeps its SHA-256. A
- * session names a person and the grant that its writes run as. See
- * migrations/0017_people.sql.
+ * Browser sessions. Sign-in gives the browser a random session token in a
+ * cookie, and browser_sessions keeps its SHA-256. Each session names a person
+ * and the grant that its writes run as. See migrations/0017_people.sql.
  */
 
-const encoder = new TextEncoder()
-
-export function hex(bytes: ArrayBuffer | Uint8Array) {
-	return Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-export async function sha256(value: string) {
-	return hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)))
-}
-
-/** Compares two strings in a time that depends only on their length. */
-export function equal(left: string, right: string) {
-	if (left.length !== right.length) return false
-	let difference = 0
-	for (let index = 0; index < left.length; index++) {
-		difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
-	}
-	return difference === 0
-}
-
-/** True when a candidate is the secret. It compares hashes, so the time does not depend on the secret. */
+/** True when a candidate matches the secret using hash comparison so timing does not leak length. */
 export async function matchesSecret(candidate: string, secret: string | undefined) {
 	if (!secret || candidate.length > 1024) return false
 	const [candidateHash, secretHash] = await Promise.all([sha256(candidate), sha256(secret)])
 	return equal(candidateHash, secretHash)
-}
-
-export async function hmac(secret: string, message: string) {
-	const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-	return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(message)))
-}
-
-/** A random secret of 32 bytes in hex. */
-export function randomSecret() {
-	return hex(crypto.getRandomValues(new Uint8Array(32)))
 }
 
 /** A session ends this long after sign-in. */
@@ -164,12 +136,6 @@ export async function sessionStatements(
 export async function endSession(db: D1Database, token: string) {
 	await db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE token_hash = ?2 AND ended_at IS NULL')
 		.bind(new Date().toISOString(), await sha256(token)).run()
-}
-
-/** Ends each session of a person: Sign out everywhere. */
-export async function endSessionsOfPerson(db: D1Database, personId: string) {
-	await db.prepare('UPDATE browser_sessions SET ended_at = ?1 WHERE person_id = ?2 AND ended_at IS NULL')
-		.bind(new Date().toISOString(), personId).run()
 }
 
 /**

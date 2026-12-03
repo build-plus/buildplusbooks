@@ -60,21 +60,32 @@ export function renderDocument({ title, styles, body }: { title: string; styles:
 
 const mark = '<p class="mark">BUILD+BOOKS</p>'
 const alert = (error?: string) => `<p class="error" id="error" role="alert"${error ? '' : ' hidden'}>${error ? escapeHtml(error) : ''}</p>`
-// The one script of the sign-in pages: the passkey ceremony of web/src/auth/auth.ts.
 const script = '<script type="module" src="/ledger/assets/auth.js"></script>'
 const noScript = '<noscript><p class="error">A passkey needs JavaScript. Turn it on for this page.</p></noscript>'
 
 /**
- * The sign-in page: a passkey, and a code by email when the Books send
- * email. `next` is the page of the Ledger to open after sign-in.
+ * Shared single-column card layout used by sign-in, setup, enroll, invite, consent, and notice pages.
+ * `title` and `heading` are plain text (escaped here); `leadHtml` and `body` are trusted HTML
+ * whose callers must escape any dynamic values with `escapeHtml`.
  */
+function renderCard({ title, heading = title, leadHtml, body, attrs = '', error, withScript = false }: {
+	title: string; heading?: string; leadHtml: string; body: string; attrs?: string; error?: string; withScript?: boolean
+}) {
+	return renderDocument({
+		title,
+		styles: loginCss,
+		body: `\n\t<main${attrs}>\n\t\t${mark}\n\t\t<h1>${escapeHtml(heading)}</h1>\n\t\t<p>${leadHtml}</p>\n\t\t${error !== undefined ? alert(error) : ''}${body}\n\t</main>${withScript ? '\n\t' + script : ''}`,
+	})
+}
+
 export function renderLogin({ error, next, codes = false, passkeyOnly = false }: { error?: string; next?: string; codes?: boolean; passkeyOnly?: boolean } = {}) {
-	return renderDocument({ title: passkeyOnly ? 'Confirm with your passkey' : 'Sign in', styles: loginCss, body: `
-	<main data-auth="login"${next ? ` data-next="${escapeHtml(next)}"` : ''}>
-		${mark}
-		<h1>${passkeyOnly ? 'Confirm with your passkey' : 'Sign in'}</h1>
-		<p>${passkeyOnly ? 'Confirm with your passkey to approve this connection.' : 'Sign in to these Books with your passkey.'}</p>
-		${alert(error)}
+	return renderCard({
+		title: passkeyOnly ? 'Confirm with your passkey' : 'Sign in',
+		leadHtml: passkeyOnly ? 'Confirm with your passkey to approve this connection.' : 'Sign in to these Books with your passkey.',
+		attrs: ` data-auth="login"${next ? ` data-next="${escapeHtml(next)}"` : ''}`,
+		error: error ?? '',
+		withScript: true,
+		body: `
 		${noScript}
 		<button id="passkey" type="button">${passkeyOnly ? 'Continue with a passkey' : 'Sign in with a passkey'}</button>
 		${codes && !passkeyOnly ? `<p class="or">or</p>
@@ -89,70 +100,59 @@ export function renderLogin({ error, next, codes = false, passkeyOnly = false }:
 			<button type="submit">Sign in</button>
 		</form>` : ''}
 		<p class="help">New here? Open the invite link from the owner of the Books.<br>
-			<a href="/ledger/enroll">I have a token of access</a> · <a href="/ledger/setup">I hold the owner token</a></p>
-	</main>
-	${script}` })
+			<a href="/ledger/enroll">I have a token of access</a> · <a href="/ledger/setup">I hold the owner token</a></p>`,
+	})
 }
 
-/**
- * The page of the owner token. Before the Books have an owner account, it
- * makes one. After that it is the way back in for an owner who lost their
- * passkeys.
- */
 export function renderSetup({ error, recovery = false }: { error?: string; recovery?: boolean } = {}) {
-	return renderDocument({ title: recovery ? 'Recover owner sign-in' : 'Set up the owner account', styles: loginCss, body: `
-	<main>
-		${mark}
-		<h1>${recovery ? 'Recover owner sign-in' : 'Set up the owner account'}</h1>
-		<p>${recovery
+	return renderCard({
+		title: recovery ? 'Recover owner sign-in' : 'Set up the owner account',
+		leadHtml: recovery
 			? 'Enter the owner token of this deployment and the name of your owner account. You then register a new passkey.'
-			: 'Enter the owner token of this deployment and your name. You then register a passkey, and your work in the browser is recorded with your name.'}</p>
-		${alert(error)}
+			: 'Enter the owner token of this deployment and your name. You then register a passkey, and your work in the browser is recorded with your name.',
+		error: error ?? '',
+		body: `
 		<form action="/ledger/setup" method="post">
 			<label for="token">Owner token</label>
 			<input id="token" name="token" type="password" autocomplete="off" required autofocus>
 			<label for="name">Your name</label>
 			<input id="name" name="name" autocomplete="name" maxlength="200" required>
-			${recovery ? '' : `<label for="email">Email <span class="optional">optional</span></label>
-			<input id="email" name="email" type="email" autocomplete="email" maxlength="254">`}
+			${recovery ? '' : '<label for="email">Email <span class="optional">optional</span></label><input id="email" name="email" type="email" autocomplete="email" maxlength="254">'}
 			<button type="submit">Continue</button>
 		</form>
 		<p class="help">${recovery ? '<a href="/ledger">Back to sign-in</a>' : 'Not the owner? Open the invite link from the owner of the Books.'}<br>
-			<a href="/ledger/enroll">I have a token of access</a></p>
-	</main>` })
+			<a href="/ledger/enroll">I have a token of access</a></p>`,
+	})
 }
 
-/** The page for a person with a token of access from before sign-in with a passkey. The token opens it once. */
 export function renderEnroll({ error }: { error?: string } = {}) {
-	return renderDocument({ title: 'Register a passkey', styles: loginCss, body: `
-	<main>
-		${mark}
-		<h1>Register a passkey</h1>
-		<p>Enter the token of your access once. You then register a passkey, and sign in with it from now on.</p>
-		${alert(error)}
+	return renderCard({
+		title: 'Register a passkey',
+		leadHtml: 'Enter the token of your access once. You then register a passkey, and sign in with it from now on.',
+		error: error ?? '',
+		body: `
 		<form action="/ledger/enroll" method="post">
 			<label for="token">Token of your access</label>
 			<input id="token" name="token" type="password" autocomplete="off" required autofocus>
 			<button type="submit">Continue</button>
 		</form>
-		<p class="help"><a href="/ledger">Back to sign-in</a></p>
-	</main>` })
+		<p class="help"><a href="/ledger">Back to sign-in</a></p>`,
+	})
 }
 
-/** The page of an invite link: the person confirms their name and registers a passkey, or joins with a code by email when the invite allows it. */
 export function renderInvite({ code, name, role, returning, emailTo = null }: {
-	code: string; name: string; role: string; returning: boolean
-	/** The address of the invite with its name hidden, when the person can join with a code by email in place of a passkey. */
-	emailTo?: string | null
+	code: string; name: string; role: string; returning: boolean; emailTo?: string | null
 }) {
-	return renderDocument({ title: 'Register a passkey', styles: loginCss, body: `
-	<main data-auth="invite" data-code="${escapeHtml(code)}">
-		${mark}
-		<h1>${returning ? 'Register a new passkey' : 'Join these Books'}</h1>
-		<p>${returning
+	return renderCard({
+		title: 'Register a passkey',
+		heading: returning ? 'Register a new passkey' : 'Join these Books',
+		leadHtml: returning
 			? `Register a passkey for ${escapeHtml(name)} on this device.`
-			: `You are invited with the role ${escapeHtml(role)}. Confirm your name and register a passkey: your fingerprint, your face, or the PIN of this device signs you in.`}</p>
-		${alert()}
+			: `You are invited with the role ${escapeHtml(role)}. Confirm your name and register a passkey: your fingerprint, your face, or the PIN of this device signs you in.`,
+		attrs: ` data-auth="invite" data-code="${escapeHtml(code)}"`,
+		error: '',
+		withScript: true,
+		body: `
 		${noScript}
 		<form id="invite-form">
 			<label for="name">Your name</label>
@@ -166,38 +166,28 @@ export function renderInvite({ code, name, role, returning, emailTo = null }: {
 			<input id="join-code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required>
 			<button type="submit">Join with the code</button>
 		</form>
-		<p class="help">With a code, you sign in by email each time. A passkey is faster and safer, and you can add one later in Settings. A change of the access to the Books needs a passkey.</p>` : ''}
-	</main>
-	${script}` })
+		<p class="help">With a code, you sign in by email each time. A passkey is faster and safer, and you can add one later in Settings. A change of the access to the Books needs a passkey.</p>` : ''}`,
+	})
 }
 
-/** The consent page where a signed-in person approves or denies an MCP client connection. */
 export function renderMcpConsent({ clientName, callback, personName, role, booksName, request, csrf }: {
 	clientName: string; callback: URL; personName: string; role: string; booksName: string | undefined; request: string; csrf: string
 }) {
-	const books = booksName ? escapeHtml(booksName) : 'these Books'
-	return renderDocument({ title: 'Connect an MCP client', styles: loginCss, body: `
-	<main>
-		${mark}
-		<h1>Connect ${escapeHtml(clientName)}?</h1>
-		<p>You’re signed in as ${escapeHtml(personName)}. This client can use the MCP tools available to your ${escapeHtml(role)} role in ${books}.</p>
+	return renderCard({
+		title: 'Connect an MCP client',
+		heading: `Connect ${clientName}?`,
+		leadHtml: `You’re signed in as ${escapeHtml(personName)}. This client can use the MCP tools available to your ${escapeHtml(role)} role in ${booksName ? escapeHtml(booksName) : 'these Books'}.`,
+		body: `
 		<p>The client receives approval at <strong>${escapeHtml(callback.host)}</strong>.${callback.protocol === 'http:' ? ' This is a callback on your device.' : ''} Only approve a client you recognize.</p>
 		<form action="${mcpConsentPath}" method="post">
 			<input type="hidden" name="request" value="${escapeHtml(request)}">
 			<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
 			<button type="submit" name="decision" value="allow">Allow connection</button>
 			<button type="submit" class="secondary" name="decision" value="deny">Deny</button>
-		</form>
-	</main>` })
+		</form>`,
+	})
 }
 
-/** A page with one message, such as an invite link that no longer opens. */
 export function renderNotice({ title, text }: { title: string; text: string }) {
-	return renderDocument({ title, styles: loginCss, body: `
-	<main>
-		${mark}
-		<h1>${escapeHtml(title)}</h1>
-		<p>${escapeHtml(text)}</p>
-		<p class="help"><a href="/ledger">Go to sign-in</a></p>
-	</main>` })
+	return renderCard({ title, leadHtml: escapeHtml(text), body: '\n\t\t<p class="help"><a href="/ledger">Go to sign-in</a></p>' })
 }

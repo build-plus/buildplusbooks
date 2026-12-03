@@ -1,42 +1,25 @@
 import { z } from 'zod'
 import { type Actor, hasRole } from './actor'
 import { type BeancountAccount, BeancountWriter, decimal } from './beancount'
-import { getPayablesAging } from './bills'
-import { getCloseStatus } from './close'
 import type { Basis } from './cash'
+import { getCloseStatus } from './close'
+import { contactDetails, decryptTaxIdentifier, type TaxKeys } from './contacts'
 import {
-	balanceSheetFrom,
-	basisSchema,
-	type Books,
-	cashFlowFrom,
-	checkDateRange,
-	currentBooks,
-	dayIn,
-	getBalanceSheet,
-	getBooksConfig,
-	getCashFlow,
-	getProfitAndLoss,
-	getTrialBalance,
-	ledgerBalancesFrom,
-	LedgerError,
-	profitAndLossFrom,
-	rangeTotals,
-	trialBalanceFrom,
+	balanceSheetFrom, basisSchema, type Books, cashFlowFrom, checkDateRange, currentBooks, dayIn,
+	getBalanceSheet, getBooksConfig, getCashFlow, getProfitAndLoss, getTrialBalance,
+	ledgerBalancesFrom, profitAndLossFrom, rangeTotals, trialBalanceFrom,
 } from './core'
-import { contactDetails, decryptTaxIdentifier, type TaxKeys } from './documents'
-import { getReceivablesAging } from './receivables'
 import { latestSeal } from './seal'
+import { getPayablesAging, getReceivablesAging } from './settlements'
+import { dayBefore, isoDate as date, LedgerError, nonNegativeAmount as threshold } from './shared'
+import { exactSumSql, parseExactSum } from './sql'
 import { CountingSink, type ExportSink, type FileWriter } from './zip'
 
 /**
- * The exports of the Books: a CSV file of the Journal, the general ledger, or
- * a report, and the year-end package for a tax preparer. Each file reads the
- * same functions as the live reports, so its amounts are the amounts of those
- * reports. The Journal and the general ledger stream in pages, so a large
- * ledger holds one page in memory at a time.
+ * Streaming CSV exports (Journal, general ledger, and financial/aging reports)
+ * and the year-end tax preparer zip package. Reads the same report functions
+ * as the MCP tools so exported numbers match live reports identically.
  */
-
-const date = z.iso.date()
 
 export const csvReports = [
 	'journal', 'general-ledger', 'trial-balance', 'profit-and-loss', 'balance-sheet', 'cash-flow', 'receivables-aging', 'payables-aging',
@@ -52,7 +35,6 @@ export const exportCsvSchema = z.strictObject({
 		.describe('accrual (the default) or cash, for profit-and-loss and balance-sheet. The Journal, the general ledger, and the trial balance are accrual. Pass the reportBasis of the Books.'),
 })
 
-const threshold = z.string().regex(/^(0|[1-9]\d{0,15})$/, 'Use a non-negative integer amount in minor units.')
 export const yearEndPackageSchema = z.strictObject({
 	fiscalYear: z.number().int().min(1900).max(9998)
 		.describe('The calendar year in which the fiscal year ends. With a fiscal year that starts in July, 2026 is 2025-07-01 to 2026-06-30.'),
@@ -61,7 +43,6 @@ export const yearEndPackageSchema = z.strictObject({
 	basis: basisSchema.optional()
 		.describe('With cash, the package also holds the P&L and the Balance Sheet on the cash basis. Its other files stay accrual, so they tie to the Journal. Left out, the package follows the reportBasis of the Books.'),
 })
-/** The year-end package from the search parameters of a download. */
 export const yearEndQuerySchema = yearEndPackageSchema.extend({ fiscalYear: z.coerce.number().int().min(1900).max(9998) })
 
 /**
@@ -151,19 +132,12 @@ async function requireBooks(db: D1Database) {
 /** Signed balances by account through the day before `from`, read through one entry number. */
 async function balancesBefore(db: D1Database, from: string, through: number) {
 	const { results } = await db.prepare(`
-		SELECT line.account_id AS accountId,
-			CAST(SUM(line.amount / 1000000) AS TEXT) AS high, CAST(SUM(line.amount % 1000000) AS TEXT) AS low
+		SELECT line.account_id AS accountId, ${exactSumSql('line.amount')}
 		FROM journal_lines AS line JOIN journal_entries AS entry ON entry.id = line.entry_id
 		WHERE entry.posted = 1 AND entry.sequence <= ?1 AND entry.posting_date < ?2
 		GROUP BY line.account_id
 	`).bind(through, from).all<{ accountId: string; high: string; low: string }>()
-	return new Map(results.map(({ accountId, high, low }) => [accountId, BigInt(high) * 1_000_000n + BigInt(low)]))
-}
-
-function dayBefore(day: string) {
-	const value = new Date(day + 'T00:00:00.000Z')
-	value.setUTCDate(value.getUTCDate() - 1)
-	return value.toISOString().slice(0, 10)
+	return new Map(results.map(({ accountId, high, low }) => [accountId, parseExactSum(high, low)]))
 }
 
 // --- The Journal, in pages ---------------------------------------------------
@@ -461,14 +435,16 @@ async function writeProfitAndLoss(file: FileWriter, report: ProfitAndLoss, scale
 		}
 		line('total', section, label, total)
 	}
-	line('subtotal', 'operating_revenue', 'Operating revenue', report.operatingRevenue)
-	line('subtotal', 'cost_of_sales', 'Cost of sales', report.costOfSales)
-	line('subtotal', 'gross_profit', 'Gross profit', report.grossProfit)
-	line('subtotal', 'operating_expenses', 'Operating expenses', report.operatingExpenses)
-	line('subtotal', 'operating_income', 'Operating income', report.operatingIncome)
-	line('subtotal', 'other_income', 'Other income', report.otherIncome)
-	line('subtotal', 'other_expenses', 'Other expenses', report.otherExpenses)
-	line('total', 'net_profit', 'Net profit', report.netProfit)
+	for (const [type, section, label, amount] of [
+		['subtotal', 'operating_revenue', 'Operating revenue', report.operatingRevenue],
+		['subtotal', 'cost_of_sales', 'Cost of sales', report.costOfSales],
+		['subtotal', 'gross_profit', 'Gross profit', report.grossProfit],
+		['subtotal', 'operating_expenses', 'Operating expenses', report.operatingExpenses],
+		['subtotal', 'operating_income', 'Operating income', report.operatingIncome],
+		['subtotal', 'other_income', 'Other income', report.otherIncome],
+		['subtotal', 'other_expenses', 'Other expenses', report.otherExpenses],
+		['total', 'net_profit', 'Net profit', report.netProfit],
+	] as const) line(type, section, label, amount)
 	await file.write(out)
 	return { rows }
 }
@@ -615,9 +591,8 @@ async function contactsPaid(
 			)
 		GROUP BY entry.contact_id
 	`).bind(scope.through, scope.from, scope.to).all<PaidRow>()
-	const big = (high: string, low: string) => BigInt(high) * 1_000_000n + BigInt(low)
 	const paid = results
-		.map((row) => ({ contactId: row.contactId, paidOut: big(row.outHigh, row.outLow), received: big(row.inHigh, row.inLow) }))
+		.map((r) => ({ contactId: r.contactId, paidOut: parseExactSum(r.outHigh, r.outLow), received: parseExactSum(r.inHigh, r.inLow) }))
 		.filter(({ paidOut }) => paidOut > 0n && paidOut >= scope.threshold)
 	if (!paid.length) return []
 	const { results: contacts } = await db.prepare(`

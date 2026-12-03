@@ -1,11 +1,11 @@
 import { z } from 'zod'
 import { currentActor } from './actor'
-import { checkDateRange, LedgerError } from './core'
+import { checkDateRange } from './core'
+import { decodeJsonCursor, encodeJsonCursor, identifier, isoDate, LedgerError, orderedJson, sameJson } from './shared'
 
 /**
- * The change log of the records that a posting does not cover. See the
- * change_log table in migrations/0002_change_log.sql. A write adds its row
- * with `changeStatement` in the same batch as the change.
+ * Audit change log for non-posting records (migrations/0002_change_log.sql).
+ * Writes include `changeStatement` in the same D1 batch as the record update.
  */
 
 export const entityTypes = ['contact', 'invoice', 'bill', 'books', 'accounting_scenario'] as const
@@ -16,36 +16,24 @@ type Values = Record<string, unknown>
 /** The id of the Books in the change log. The Books have one settings row. */
 export const booksEntityId = 'books'
 
-/** A value with its object keys in order, so two equal values have the same JSON. */
-export function orderedJson(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(orderedJson)
-	if (value === null || value === undefined || typeof value !== 'object') return value ?? null
-	return Object.fromEntries(Object.keys(value).sort().map((key) => [key, orderedJson(Reflect.get(value, key))]))
-}
-
-const same = (left: unknown, right: unknown) => JSON.stringify(orderedJson(left)) === JSON.stringify(orderedJson(right))
-
 /** The old and new values of each top-level field that differs. A missing field is null. */
 export function diff(before: Values, after: Values) {
 	const changed = { before: {} as Values, after: {} as Values }
 	for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
-		if (same(before[key], after[key])) continue
+		if (sameJson(before[key], after[key])) continue
 		changed.before[key] = orderedJson(before[key])
 		changed.after[key] = orderedJson(after[key])
 	}
 	return changed
 }
 
-/**
- * The old and new members of two keyed collections that differ: a member
- * that is new has null before, and a member that is gone has null after.
- */
+/** Diffs two keyed collections; added items have null before, removed items have null after. */
 export function diffByKey<Item>(before: Item[], after: Item[], key: (item: Item) => string) {
 	const old = new Map(before.map((item) => [key(item), item]))
 	const next = new Map(after.map((item) => [key(item), item]))
 	const changed = { before: {} as Values, after: {} as Values }
 	for (const id of new Set([...old.keys(), ...next.keys()])) {
-		if (same(old.get(id), next.get(id))) continue
+		if (sameJson(old.get(id), next.get(id))) continue
 		changed.before[id] = orderedJson(old.get(id))
 		changed.after[id] = orderedJson(next.get(id))
 	}
@@ -76,15 +64,13 @@ export function changeStatement(
 	)
 }
 
-const identifier = z.string().trim().min(1).max(160)
-
 export const listChangesSchema = z.strictObject({
 	entityType: z.enum(entityTypes).optional(),
 	entityId: identifier.optional(),
 	grantId: identifier.optional(),
 	/** The first and the last day of the range, inclusive, in UTC. */
-	from: z.iso.date().optional(),
-	to: z.iso.date().optional(),
+	from: isoDate.optional(),
+	to: isoDate.optional(),
 	cursor: z.string().min(1).max(1000).optional(),
 	limit: z.number().int().min(1).max(100).optional(),
 })
@@ -94,8 +80,8 @@ const cursorSchema = z.object({
 	entityType: z.enum(entityTypes).nullable(),
 	entityId: identifier.nullable(),
 	grantId: identifier.nullable(),
-	from: z.iso.date().nullable(),
-	to: z.iso.date().nullable(),
+	from: isoDate.nullable(),
+	to: isoDate.nullable(),
 })
 
 type ChangeRow = {
@@ -146,13 +132,7 @@ export async function listChanges(db: D1Database, input: z.infer<typeof listChan
 	}
 	let after: number | null = null
 	if (input.cursor) {
-		let cursor: z.infer<typeof cursorSchema> | null = null
-		try {
-			const bytes = Uint8Array.from(atob(input.cursor), (character) => character.charCodeAt(0))
-			cursor = cursorSchema.parse(JSON.parse(new TextDecoder().decode(bytes)))
-		} catch {
-			// Invalid cursors share one error.
-		}
+		const cursor = decodeJsonCursor(input.cursor, cursorSchema)
 		if (!cursor || Object.entries(scope).some(([key, value]) => Reflect.get(cursor, key) !== value)) {
 			throw new LedgerError('The page cursor is invalid for these filters.')
 		}
@@ -168,8 +148,5 @@ export async function listChanges(db: D1Database, input: z.infer<typeof listChan
 	`).bind(scope.entityType, scope.entityId, scope.grantId, scope.from, scope.to, after, limit + 1).all<ChangeRow>()
 	const changes = results.slice(0, limit).map(readChange)
 	const last = changes.at(-1)
-	const nextCursor = results.length > limit && last
-		? btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify({ ...scope, id: last.id }))))
-		: null
-	return { changes, nextCursor }
+	return { changes, nextCursor: results.length > limit && last ? encodeJsonCursor({ ...scope, id: last.id }) : null }
 }

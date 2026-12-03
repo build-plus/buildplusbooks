@@ -21,7 +21,7 @@ const feedbackPrompt = {
 	request: 'Help me draft a Build Plus Books bug report or feature request. Use fictional examples and leave out private bookkeeping details. Show me the exact text for approval. After I approve, use submit_feedback on the feedback MCP server at https://buildplusbooks.com/mcp and give me the ticket ID.',
 }
 
-const fieldClassName = 'bg-card border-input w-full rounded-md border-thin px-3 py-2 text-sm disabled:bg-muted'
+const fieldClassName = 'bg-card border-input w-full rounded-md border px-3 py-2 text-sm disabled:bg-muted'
 const primaryButton = 'bg-foreground text-card inline-flex h-9 items-center rounded-md px-3.5 text-detail font-medium hover:opacity-85 disabled:opacity-45'
 
 async function sendFeedback(request: FeedbackRequest) {
@@ -85,7 +85,7 @@ export function FeedbackDialog({ children }: { children: ReactNode }) {
 			<Dialog.Portal>
 				<Dialog.Backdrop className="fixed inset-0 z-[60] bg-foreground/30 motion-safe:animate-fade-in" />
 				<Dialog.Viewport className="fixed inset-0 z-[61] flex justify-center overflow-y-auto p-4 sm:p-6">
-					<Dialog.Popup className="bg-card my-auto w-full max-w-md rounded-xl border-thin shadow-xl motion-safe:animate-fade-in">
+					<Dialog.Popup className="bg-card my-auto w-full max-w-md rounded-xl border shadow-xl motion-safe:animate-fade-in">
 						<div className="flex items-start justify-between gap-3 px-5 pt-5 sm:px-6">
 							<Dialog.Title className="text-lg font-semibold">Send feedback</Dialog.Title>
 							<Dialog.Close type="button" className={iconButton} aria-label="Close feedback">
@@ -97,7 +97,7 @@ export function FeedbackDialog({ children }: { children: ReactNode }) {
 						</p>
 						{submission.isSuccess ? (
 							<div className="grid gap-4 px-5 py-5 sm:px-6">
-								<div className="bg-muted rounded-lg border-thin px-4 py-3">
+								<div className="bg-muted rounded-lg border px-4 py-3">
 									<p className="flex items-center gap-2 font-medium">
 										<Check aria-hidden className="size-4" /> Feedback received
 									</p>
@@ -149,7 +149,7 @@ export function FeedbackDialog({ children }: { children: ReactNode }) {
 								</div>
 							</form>
 						)}
-						<div className="border-t-thin px-5 py-4 sm:px-6">
+						<div className="border-t px-5 py-4 sm:px-6">
 							<p className="text-muted-foreground mb-2 text-detail">Ask your agent to send feedback</p>
 							<PromptSuggestion variant="collapsed" context={feedbackPrompt} />
 						</div>
